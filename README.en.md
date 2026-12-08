@@ -85,6 +85,7 @@ The public repository does not include the Apple private interface analysis reco
 - **The binaries are unsigned.** The kext, bundle, settings pane and agent have no Apple developer signature or notarization.
 - **It uses private interfaces.** For interoperability, the Metal driver uses macOS interfaces that are not public. The analysis is limited to public symbols, SDK headers, run-time observation and Objective-C runtime metadata; no disassembled code is used (REQUIREMENT NFR-020, docs/METAL-ANALYSIS.en.md). Only macOS build `24H241` is supported; on other builds no Metal device is created.
 - It is provided **without warranty** under the MIT license. You use it at your own risk.
+- Please report security problems as described in [SECURITY.en.md](SECURITY.en.md), not in public issues.
 
 ## Trademarks
 
