@@ -47,7 +47,7 @@ For the guest Vulkan (Mesa) build, follow [docs/VULKAN.en.md](docs/VULKAN.en.md)
 | Document | Content |
 | -------- | ------- |
 | [docs/METAL.en.md](docs/METAL.en.md) | Metal compute guide: what works, turning it on, limitations, diagnostics, rollback |
-| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.6 (Metal: §2.7, §5.10) |
+| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.7 (Metal: §2.7, §5.10) |
 | [docs/METAL-DESIGN.en.md](docs/METAL-DESIGN.en.md) | Metal driver design (K2 default, M6 decision) |
 | [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P25 Metal) |
 | [docs/VENUS-DESIGN.en.md](docs/VENUS-DESIGN.en.md) | Venus transport design |

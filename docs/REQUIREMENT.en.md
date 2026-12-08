@@ -9,7 +9,7 @@ English | [한국어](REQUIREMENT.md)
 | Document  | `docs/REQUIREMENT.md`                                        |
 | Version   | 3.0                                                          |
 | Created   | 2026-11-23                                                   |
-| Status    | Final (v4.6). Q-22 to 26 are confirmed with the recommendations; Q-23 and 24 are decided again at M8 from the P14 results. M7 (v0.10.0) completed. Changes are recorded in the change history |
+| Status    | Final (v4.7). Q-22 to 26 are confirmed with the recommendations; Q-23 and 24 are decided again at M8 from the P14 results. M7 (v0.10.0) completed. Changes are recorded in the change history |
 | Target    | virtio-gpu 2D framebuffer driver (kext) for macOS guests on OSX-KVM, guest Vulkan over Venus, Metal driver (v2.0, in development) |
 
 ### 1.1 Change history
@@ -58,6 +58,7 @@ English | [한국어](REQUIREMENT.md)
 | 4.4  | 2026-12-08 | ENHANCE | **M9i decision** (WI-23.005, user decision "A. finish M9 with the current state" (지금 상태로 M9 마무리)): the cause of screen compositing leaving our device after login narrowed down to CoreDisplay finding no display pipe for our framebuffer (METAL-ANALYSIS MA-90, 93), black-box experiments on types 0 and 4 changed nothing, and there is no way to implement the display output path within NFR-020 (METAL-DESIGN §10.6). Fixing the linear and IOSurface texture alignment answer made the shutdown confirmation modal contents appear (MA-91). AC-20 (transparency effects) is recorded as not achievable within NFR-020. Added phase candidate P24 (stability and defect cleanup, M9 verdict). Q-27 stays A |
 | 4.5  | 2026-12-08 | ADD | **M9 verdict** (WI-24.006, user decision): AC-19, 21 and 22 passed with the release bundle and AC-20 is not achievable → M9 partially achieved. The `main` merge and `v0.11.0` (no binary release) come at the end of P25. Q-06 stays personal use (making the GitHub repository public to be considered later). Q-27 is closed with C (real use defaults to M7), and at the user's request a settings pane (REQ-121) and a host recovery script (REQ-122) are added. Phase candidate P25 (wrap-up: settings pane, recovery script, documents, merge); boot logo, remaining shaders and performance improvements are on hold |
 | 4.6  | 2026-12-08 | ADD | **P25 planning request** (user): REQ-121 enhanced (the pane also shows a detailed explanation and how to return to M7), REQ-123 added (show "vvresize" in Login Items as "VirtioVGA Dynamic Resize") |
+| 4.7  | 2026-12-08 | ENHANCE | **Source made public** (user decision): Q-06 changed to "source only, public on GitHub". The development history stays in the private development repository; the public copy made with `scripts/export-public.py` (without the working instructions, METAL-ANALYSIS, Work Item and Phase documents, with example values for VM identifiers) was published with a new history in the public repository `good-ghost/OSX-VirtioMETAL`. The `v0.11.0` GitHub release has notes only, with no binaries attached (before the R-15 and R-21 judgment). SECURITY.md (GitHub private vulnerability reporting) added |
 
 ### 1.2 Terms
 
@@ -239,7 +240,7 @@ Facts confirmed in M7 (P9 to P13, v0.10.0) (v3.0, evidence in `docs/METAL-ANALYS
 - Apple Silicon guests, Apple Virtualization.framework
 - Modifying host (QEMU) code. On the host side, only changes to launch options are required (§8)
 - DriverKit (dext) implementation: DriverKit has no display/framebuffer family
-- Public distribution and Apple kext signing and notarization (Q-06 finalized: personal use. Public release on GitHub to be reconsidered after stabilization)
+- Binary distribution and Apple kext signing and notarization (Q-06 v4.7: source only, public on GitHub. Binary distribution to be reconsidered after the R-15 and R-21 judgment)
 
 ## 5. Functional requirements
 
@@ -617,7 +618,7 @@ Answer format example: `Q-01: A`, `Q-03: recommended` (`Q-03: 권장안`). Per t
 | Q-03 | Final | What is the default size of the framebuffer memory pool (= reported VRAM)?              | A) current mode size only B) 64 MiB C) 128 MiB D) 256 MiB                                       | C. Two buffers of the maximum mode + headroom. 128 MiB wired out of 32 GiB of memory is a small burden |
 | Q-04 | Final | Host launch information: device options in the OSX-KVM launch script, QEMU version, display backend (GTK/SPICE/VNC), whether VM sleep is used | Share the launch script contents | Received: QEMU 10.0.13, `-device` list (§8.1), `virtio-vga` defaults (§8.1.1), GTK backend (§8.1.2), sleep not used and login screen after some time (§8.1.3) |
 | Q-05 | Final | Should macOS 14 and earlier also be supported?                                          | A) 15 only B) 14 and 15 C) 13 and later                                                         | A. The current VM is 15 and there is one test environment. Extend when needed |
-| Q-06 | Final | What is the distribution scope?                                                          | A) personal use B) public on GitHub (build artifacts, unsigned, assumes OC injection) C) public with Apple kext signing | Start with A, consider B after stabilization. C requires an Apple kext signing certificate. (v4.5) Still A after the M9 verdict; making the GitHub repository public to be considered later |
+| Q-06 | Final | What is the distribution scope?                                                          | A) personal use B) public on GitHub (build artifacts, unsigned, assumes OC injection) C) public with Apple kext signing | Start with A, consider B after stabilization. C requires an Apple kext signing certificate. (v4.5) Still A after the M9 verdict; making the GitHub repository public to be considered later. (v4.7) 2026-12-08 source made public in the public repository; the GitHub release has notes only (no binaries) |
 | Q-07 | Final | Implement the virtio transport layer ourselves, or attach to Apple `AppleVirtIOTransport`? | A) own implementation (public API only) B) use Apple private API                              | A. The private API has no headers and may break with updates |
 | Q-08 | Answered | What exactly does "the wallpaper and so on are not displayed correctly" look like? | black background / does not change / no blur·transparency effects / corruption, etc. | Answered with the user capture and report. A photo was set but a solid color is shown, a 16 px border when a solid color is shown, opaque menu bar and Dock (§2.5) |
 | Q-09 | Final | Verification recording method                                                            | A) record System Settings operations with `screencapture -v` + subtitles B) screenshots only   | A. Apply the global rule (screenshots, video, subtitles) in a way suited to a driver project |

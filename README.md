@@ -47,7 +47,7 @@ scripts/test.sh
 | 문서 | 내용 |
 | ---- | ---- |
 | [docs/METAL.md](docs/METAL.md) | Metal compute 사용 안내: 되는 것, 켜는 법, 한계, 진단, 롤백 |
-| [docs/REQUIREMENT.md](docs/REQUIREMENT.md) | 요구사항 v4.6 (Metal: §2.7, §5.10) |
+| [docs/REQUIREMENT.md](docs/REQUIREMENT.md) | 요구사항 v4.7 (Metal: §2.7, §5.10) |
 | [docs/METAL-DESIGN.md](docs/METAL-DESIGN.md) | Metal 드라이버 설계(K2 기본, M6 결정) |
 | [docs/PROJECT-PLAN.md](docs/PROJECT-PLAN.md) | 프로젝트 계획과 진행 상태 (P0~P8 VirtioVGA 기록, P9~P25 Metal) |
 | [docs/VENUS-DESIGN.md](docs/VENUS-DESIGN.md) | Venus 전송 설계 |
