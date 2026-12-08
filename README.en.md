@@ -1,0 +1,97 @@
+# OSX-VirtioMETAL
+
+English | [한국어](README.md)
+
+A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to macOS guests running on OSX-KVM (QEMU/KVM). It is based on [VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA) 0.9.3 (a virtio-gpu 2D framebuffer driver and guest Vulkan).
+
+> **Status: testing (2026-12-08, 0.11.0).** On test VMs (SIP 0x203), allowed processes run Metal compute kernels. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
+
+## Goals and stages
+
+| Stage | Content | Status |
+| ----- | ------- | ------ |
+| Base | 2D framebuffer, resolutions and VRAM, guest Vulkan (Venus, off by default) | Done in VirtioVGA 0.9.3 |
+| P9 → M6 | Investigate Metal device discovery, bundle load conditions, kernel interface and AIR format; design; go/no-go decision | Done (2026-12-04): conditional go |
+| P10 to P13 → M7 | Metal device, buffers, command queue and compute kernels in an allowed process (including an AIR→SPIR-V converter) | Done (2026-12-05, `v0.10.0`): AC-14 to 18 pass, no binary release |
+| P14 to P24 → M8, M9 | WindowServer compositing: render pipelines, textures, IOSurfaces, converter extensions, stability tests | Done (2026-12-08): M9 partially achieved (AC-19, 21, 22 pass; AC-20 transparency effects not achievable). Experimental, off by default |
+| P25 → `v0.11.0` | Settings pane, host recovery script, window size agent display name, license notices, release | Done (2026-12-08, `v0.11.0`): no binary release |
+
+The structure has three parts. The kernel (kext) publishes an `IOAccelerator` service for Metal, a user-space Metal bundle implements the Metal API on top of Venus Vulkan, and a converter turns Metal shaders (AIR/metallib) into SPIR-V. Metal is enabled only with the boot-arg `vvideo_metal=1` (off by default).
+
+## Principles
+
+- **MIT license.** Apple private interfaces are analyzed independently, based only on public symbols, `Info.plist`, SDK headers and run-time observation, with the evidence recorded in `docs/METAL-ANALYSIS.md`. Decompiled code is not carried over. Venera and NullMoth code and headers are neither read nor used (REQUIREMENT NFR-017, NFR-020).
+- External libraries are used only under licenses that can be distributed with MIT (NFR-021).
+- Metal tests run only on a disposable qcow2 overlay.
+
+## Target environment
+
+- macOS 15.8.3 `24H241` x86_64, OpenCore, SIP `csr-active-config` 0x201
+- QEMU 10.0.13, virglrenderer 1.1.0, `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, GTK display (`gl=on`)
+- Example host VM configuration: [docs/OSX-KVM/](docs/OSX-KVM/)
+
+## Build
+
+```bash
+scripts/build.sh
+```
+
+```bash
+scripts/test.sh
+```
+
+For the guest Vulkan (Mesa) build, follow [docs/VULKAN.en.md](docs/VULKAN.en.md). The Metal bundle is built with `scripts/build-bundle.sh release` and needs Mesa and LLVM first ([docs/INSTALL.en.md](docs/INSTALL.en.md) §10.1). Xcode (command line tools, macOS SDK) is required.
+
+## Documents
+
+| Document | Content |
+| -------- | ------- |
+| [docs/METAL.en.md](docs/METAL.en.md) | Metal compute guide: what works, turning it on, limitations, diagnostics, rollback |
+| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.6 (Metal: §2.7, §5.10) |
+| [docs/METAL-DESIGN.en.md](docs/METAL-DESIGN.en.md) | Metal driver design (K2 default, M6 decision) |
+| [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P25 Metal) |
+| [docs/VENUS-DESIGN.en.md](docs/VENUS-DESIGN.en.md) | Venus transport design |
+| [docs/VULKAN.en.md](docs/VULKAN.en.md) | Guest Vulkan usage and limitations |
+| [docs/INSTALL.en.md](docs/INSTALL.en.md) | Development install and replacement, settings, rollback |
+| [docs/NEW-VM-INSTALL.en.md](docs/NEW-VM-INSTALL.en.md) | Installing the VirtioVGA pkg on a new VM |
+| [docs/DEBUGGING.en.md](docs/DEBUGGING.en.md) | Status queries, logs, panic analysis |
+| [docs/MACOS-PATCH.en.md](docs/MACOS-PATCH.en.md) | macOS guest configuration record |
+
+Documents directly under `docs/` have an English version (`*.en.md`) in the same folder. `docs/phases/` and `docs/work-items/` are Korean only.
+
+The public repository does not include the Apple private interface analysis record (`docs/METAL-ANALYSIS.md`), the per-stage decision materials (`docs/work-items/`) or the detailed phase plans (`docs/phases/`). Mentions of `MA-` items, decision materials and phase plans in other documents refer to these unpublished records.
+
+## Directories
+
+| Path                | Purpose                                                      |
+| ------------------- | ------------------------------------------------------------ |
+| `kext/`             | Main driver source. `kext/include/vv/` is kernel-independent logic (unit-tested) |
+| `bundle/`           | Source of the Metal bundle `VirtioMetal.bundle` (Metal API on top of Venus Vulkan) |
+| `converter/`        | Shader converter `libvvair2spv` (AIR→SPIR-V), LLVM build scripts, unit tests |
+| `kext-helper/`      | IONDRV blocker helper kext (OpenCore injection)              |
+| `mesa/`             | Guest Vulkan (Mesa Venus) backend, patches, build and test scripts |
+| `tools/`            | User-space tools (`vvstat`, `vvrender`, `vvresize`)          |
+| `packaging/`        | Install package build, OpenCore setup and removal scripts, WindowServer compositing switch script |
+| `prefpane/`         | Settings pane `VirtioVGA.prefPane` (System Settings)          |
+| `scripts/`          | Build, tests, measurements, environment collection, panic summary, host recovery script (`scripts/host/`) |
+| `tests/`            | Unit tests (`scripts/test.sh`), Metal hardware tests (`tests/metal/`) |
+| `docs/`             | Requirements, plans, designs, install and debugging documents |
+
+
+## Before you use it
+
+- **This is testing-stage software.** The kernel driver and the Metal bundle affect the VM's display and boot. Use a test VM, and make a copy of the VM disk on the host before installing or changing settings ([docs/INSTALL.en.md](docs/INSTALL.en.md) §7).
+- **It lowers security settings.** Installing the Metal bundle needs SIP 0x203 (file system protection off), and turning on WindowServer compositing (experimental) turns off AMFI (system-wide code signing checks). By default neither is used ([docs/METAL.en.md](docs/METAL.en.md) §8).
+- **The binaries are unsigned.** The kext, bundle, settings pane and agent have no Apple developer signature or notarization.
+- **It uses private interfaces.** For interoperability, the Metal driver uses macOS interfaces that are not public. The analysis is limited to public symbols, SDK headers, run-time observation and Objective-C runtime metadata; no disassembled code is used (REQUIREMENT NFR-020, docs/METAL-ANALYSIS.en.md). Only macOS build `24H241` is supported; on other builds no Metal device is created.
+- It is provided **without warranty** under the MIT license. You use it at your own risk.
+
+## Trademarks
+
+Apple, macOS, Metal and Mac are trademarks of Apple Inc., registered in the U.S. and other countries. Vulkan and SPIR-V are (registered) trademarks of the Khronos Group Inc. This project is not affiliated with, endorsed by or sponsored by Apple Inc. or the Khronos Group. The marks are used only to identify compatibility targets.
+
+## License
+
+MIT — [LICENSE](LICENSE)
+
+The build outputs include Mesa (Venus Vulkan driver) and LLVM, and their copyright notices and full license texts are shipped with the distributed files. The components and where the notices are are listed in [THIRD-PARTY-NOTICES.en.md](THIRD-PARTY-NOTICES.en.md). After installation they are also shown in System Settings > VirtioVGA > **Licenses…**.

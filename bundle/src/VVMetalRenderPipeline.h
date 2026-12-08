@@ -1,0 +1,65 @@
+// MTLRenderPipelineState 구현 (WI-15.006, REQ-111, METAL-DESIGN §10.5).
+#import <Metal/Metal.h>
+
+#import "VVMetalVulkan.h"
+
+#include "vvair2spv/vvair2spv.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+// 단계(정점 0, 조각 1)의 descriptor binding 하나. 변환기 결과(vvair2spv_binding)에서 옮긴다(METAL-DESIGN §5.5·§5.6).
+typedef struct {
+    uint32_t binding;
+    vvair2spv_binding_kind kind;
+    uint32_t index;  // [[buffer/texture/sampler(n)]]의 n
+} VVMetalShaderBinding;
+
+enum { VVMetalStageVertex = 0, VVMetalStageFragment = 1, VVMetalStageCount = 2, VVMetalMaxVertexBuffers = 31,
+       VVMetalMaxColorAttachments = 8 };
+
+// 정점·조각 함수를 변환한 VkPipeline 하나(동적 렌더링, 뷰포트·가위·컬링·감기·토폴로지·깊이·스텐실·혼합 상수는 동적 상태).
+// 셰이더 안 constexpr sampler는 descriptor set layout의 immutable sampler로 넣는다.
+@interface VVMetalRenderPipeline : NSObject <MTLRenderPipelineState>
+
+// 실패하면 nil이고 *error에 원인을 담는다(MTLLibraryErrorDomain).
++ (nullable instancetype)pipelineWithDevice:(id<MTLDevice>)device
+                                     vulkan:(VVMetalVulkan *)vulkan
+                                 descriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                      error:(NSError *_Nullable *_Nullable)error;
+
+- (instancetype)init NS_UNAVAILABLE;
+
+@property(nonatomic, readonly) VkPipeline pipeline;  // 만들 때의 묶음(지정하지 않았으면 삼각형)
+@property(nonatomic, readonly) VkPipelineLayout pipelineLayout;
+@property(nonatomic, readonly) VkPrimitiveTopology topologyClass;  // 파이프라인을 만든 토폴로지(그리기의 종류는 같은 묶음만)
+@property(nonatomic, readonly) BOOL topologyClassSpecified;
+#ifdef VV_DEBUG
+// 렌더 상태 기록용 요지(함수, 색 첨부 형식·혼합·쓰기 마스크, 알파 투 커버리지, WI-21.001)
+@property(nonatomic, readonly, copy) NSString *traceName;
+#endif        // NO면 점·선·삼각형 모두 그릴 수 있음(WI-19.002)
+@property(nonatomic, readonly) uint32_t vertexBufferMask;          // 정점 서술자가 쓰는 [[buffer(n)]](정점 입력 binding n)
+@property(nonatomic, readonly) uint32_t colorAttachmentCount;
+@property(nonatomic, readonly) BOOL hasDepth;
+@property(nonatomic, readonly) BOOL hasStencil;
+
+// 그리기 토폴로지 묶음(POINT_LIST·LINE_LIST·TRIANGLE_LIST)에 맞는 VkPipeline. 묶음을 지정하지 않은 파이프라인은 처음 쓰는
+// 묶음의 변형을 그때 만들어 둔다(Vulkan 동적 토폴로지는 같은 묶음 안에서만 바뀜). 지정한 묶음과 다르거나 만들지 못하면
+// VK_NULL_HANDLE과 *reason.
+- (VkPipeline)pipelineForTopologyClass:(VkPrimitiveTopology)topologyClass reason:(NSString *_Nullable *_Nonnull)reason;
+- (VkDescriptorSetLayout)setLayoutForStage:(int)stage;
+- (const VVMetalShaderBinding *)bindingsForStage:(int)stage count:(NSUInteger *)count;
+// 렌더 패스 첨부 형식과 맞는지(Vulkan은 같아야 한다). 맞지 않으면 이유.
+- (nullable NSString *)mismatchWithColorFormats:(const VkFormat *)formats count:(uint32_t)count depth:(VkFormat)depth stencil:(VkFormat)stencil;
+
+@end
+
+long VVMetalLiveRenderPipelineCount(void);
+
+@class VVMetalSamplerState;
+
+// 셰이더 안 constexpr sampler의 값(vvair2spv_binding.sampler_state)을 풀어 만든 샘플러(렌더·compute 공용, WI-20.007).
+// 실패하면 nil이고 *reason에 이유를 담는다.
+VVMetalSamplerState *_Nullable VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan *vulkan, const vvair2spv_binding *binding,
+                                                      NSString *_Nullable *_Nonnull reason);
+
+NS_ASSUME_NONNULL_END

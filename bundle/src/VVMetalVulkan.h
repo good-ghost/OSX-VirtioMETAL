@@ -1,0 +1,83 @@
+// Metal 장치 하나가 쓰는 Vulkan 백엔드 (WI-11.003, METAL-DESIGN §3.4, REQ-093).
+// 번들 Contents/Frameworks의 Mesa Venus ICD(libvulkan_virtio.dylib)를 로더 없이 직접 쓴다.
+#import <Foundation/Foundation.h>
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// 장치 객체가 Metal에 답할 때 쓰는 값. Vulkan 장치 속성에서 계산한다.
+typedef struct {
+    uint32_t maxTotalThreadsPerThreadgroup;
+    uint32_t maxThreadsPerThreadgroup[3];
+    uint32_t maxThreadgroupMemory;
+    uint32_t maxComputeBuffers;
+    uint32_t minConstantBufferAlignment;
+    uint64_t maxBufferLength;
+    uint64_t deviceLocalMemorySize;
+    uint64_t hostVisibleOnlyMemorySize;
+    // compute 파이프라인·인코더용(WI-11.007)
+    uint32_t threadExecutionWidth;            // subgroup 크기(MTLComputePipelineState.threadExecutionWidth)
+    uint32_t minStorageBufferOffsetAlignment;  // setBuffer:offset:의 offset 정렬
+    uint32_t maxThreadgroupsPerGrid[3];        // vkCmdDispatch 그룹 수 상한
+    // 샘플러용(WI-15.002)
+    float maxSamplerAnisotropy;                // 이방성 필터링을 켤 수 없으면 1
+} VVMetalVulkanLimits;
+
+// 렌더링·변환 결과가 쓰는 장치 기능(WI-15.006, METAL-DESIGN §5.6·§10.5). 장치가 지원하면 켜 둔다.
+typedef struct {
+    BOOL rendering;                // Vulkan 1.3 동적 렌더링 + 그래픽 큐. 없으면 렌더 파이프라인을 만들지 않는다
+    BOOL shaderFloat16;
+    BOOL shaderInt8;
+    BOOL shaderInt16;
+    BOOL shaderDrawParameters;
+    BOOL demoteToHelperInvocation;
+    BOOL storageImageReadWithoutFormat;
+    BOOL storageImageWriteWithoutFormat;
+    BOOL shaderResourceMinLod;
+    BOOL independentBlend;
+    BOOL sampleRateShading;
+} VVMetalVulkanFeatures;
+
+@interface VVMetalVulkan : NSObject
+
+// ICD를 불러 인스턴스·물리 장치(CPU 형식 제외)·논리 장치·compute 큐를 만든다. 실패하면 nil이고 이유를 로그에 남긴다.
+// bundle은 ICD를 찾을 번들(우리 번들)이다.
++ (nullable instancetype)backendForBundle:(NSBundle *)bundle;
+
+- (instancetype)init NS_UNAVAILABLE;
+
+@property(nonatomic, readonly) VVMetalVulkanLimits limits;
+// 버퍼 메모리 형식을 고를 때 쓴다(WI-11.004).
+@property(nonatomic, readonly) VkPhysicalDeviceMemoryProperties memoryProperties;
+@property(nonatomic, readonly) NSString *physicalDeviceName;
+@property(nonatomic, readonly) VkDevice device;
+@property(nonatomic, readonly) VkQueue queue;
+@property(nonatomic, readonly) uint32_t queueFamilyIndex;
+// 변환 결과는 Int64 기능을 쓸 수 있다(METAL-DESIGN §5.3). 장치가 지원하면 켜 두고, 없으면 그런 셰이더를 거절한다.
+@property(nonatomic, readonly) BOOL supportsShaderInt64;
+// 샘플러 기능(WI-15.002). 장치가 지원하면 켜 두고, 아니면 그런 샘플러를 거절한다.
+@property(nonatomic, readonly) BOOL supportsSamplerAnisotropy;
+@property(nonatomic, readonly) BOOL supportsSamplerMirrorClampToEdge;
+// 큐가 그래픽 명령(vkCmdBlitImage, 렌더 패스)을 받는지(WI-15.003). compute 큐만 있는 장치면 NO.
+@property(nonatomic, readonly) BOOL supportsGraphics;
+@property(nonatomic, readonly) VVMetalVulkanFeatures features;
+
+// 최적 타일링 형식 기능(WI-15.003, 텍스처 형식이 용도를 지원하는지 확인).
+- (VkFormatFeatureFlags)optimalTilingFeaturesForFormat:(VkFormat)format;
+// 버퍼 형식 기능(WI-15.006, 정점 속성 형식 확인).
+- (VkFormatFeatureFlags)bufferFeaturesForFormat:(VkFormat)format;
+
+// 장치 손실(T-15, WI-11.007). Mesa Venus는 호스트가 ring을 FATAL로 표시한 뒤 ring에 명령을 쓰면 프로세스를 abort한다
+// (vn_ring.c "vn_ring_submit abort on fatal"). 그래서 손실을 안 뒤로는 번들이 Vulkan 함수(생성·해제·기록 종료)를 부르지
+// 않는다. 해제하지 못한 객체는 프로세스가 끝날 때 커널이 회수한다(REQ-102). 손실을 알기 전에 호스트가 ring을 FATAL로
+// 표시하면 그 사이의 호출은 막을 수 없다.
+@property(readonly) BOOL deviceLost;
+- (void)markDeviceLost;
+// 논리 장치에서 함수를 찾는다(이후 WI의 버퍼·명령 구현용).
+- (PFN_vkVoidFunction _Nullable)deviceProcAddr:(const char *)name;
+
+@end
+
+NS_ASSUME_NONNULL_END

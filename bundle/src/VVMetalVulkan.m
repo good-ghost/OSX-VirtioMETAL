@@ -1,0 +1,480 @@
+// Vulkan 백엔드 (WI-11.003, METAL-DESIGN §3.4).
+//
+// Vulkan 로더를 거치지 않고 ICD의 vk_icdGetInstanceProcAddr를 직접 쓴다. 로더를 쓰면 사용자 환경의 다른 ICD·레이어 설정
+// (VK_DRIVER_FILES 등)이 Metal 장치에 섞이기 때문이다. ICD 인터페이스 버전은 vk_icdNegotiateLoaderICDInterfaceVersion으로
+// 맞춘다(Vulkan loader-ICD 인터페이스, 공개 문서 LoaderDriverInterface).
+#import "VVMetalVulkan.h"
+
+#import "VVMetalPolicy.h"
+
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+
+// 번들 안의 ICD 위치(scripts/build-bundle.sh가 넣는다).
+static NSString *const kICDRelativePath = @"Contents/Frameworks/libvulkan_virtio.dylib";
+// Metal 명령 큐가 timeline semaphore로 완료를 기다리므로(METAL-DESIGN §3.3) Vulkan 1.2가 필요하다.
+static const uint32_t kRequiredApiVersion = VK_API_VERSION_1_2;
+// loader-ICD 인터페이스에서 우리가 다룰 수 있는 최고 버전. ICD가 더 낮은 값으로 낮춰 답한다.
+static const uint32_t kLoaderICDInterfaceVersion = 7;
+// 이 버전 미만이면 vk_icdGetInstanceProcAddr로 모든 함수를 찾을 수 없다(LoaderDriverInterface).
+static const uint32_t kMinimumICDInterfaceVersion = 5;
+// Metal 쪽 상한. 이보다 큰 Vulkan 값이 있어도 MTLDevice 관례값을 넘지 않게 한다.
+static const uint32_t kMetalMaxTotalThreads = 1024;
+static const uint32_t kMetalMaxComputeBuffers = 31;
+static const uint32_t kMetalMinConstantBufferAlignment = 256;
+
+typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
+
+@implementation VVMetalVulkan {
+    PFN_vkGetInstanceProcAddr _getInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr _getDeviceProcAddr;
+    PFN_vkDestroyInstance _destroyInstance;
+    PFN_vkDestroyDevice _destroyDevice;
+    PFN_vkDeviceWaitIdle _deviceWaitIdle;
+    VkInstance _instance;
+    VkPhysicalDevice _physicalDevice;
+    VkDevice _device;
+    VkQueue _queue;
+    uint32_t _queueFamilyIndex;
+    VVMetalVulkanLimits _limits;
+    VkPhysicalDeviceMemoryProperties _memoryProperties;
+    NSString *_physicalDeviceName;
+    BOOL _supportsShaderInt64;
+    BOOL _supportsSamplerAnisotropy;
+    BOOL _supportsSamplerMirrorClampToEdge;
+    BOOL _supportsGraphics;
+    VVMetalVulkanFeatures _features;
+    uint32_t _instanceApiVersion;
+    uint32_t _deviceApiVersion;
+    PFN_vkGetPhysicalDeviceFormatProperties _getFormatProperties;
+    _Atomic BOOL _deviceLost;
+}
+
+- (instancetype)initEmpty
+{
+    return [super init];
+}
+
++ (instancetype)backendForBundle:(NSBundle *)bundle
+{
+    VVMetalVulkan *backend = [[VVMetalVulkan alloc] initEmpty];
+    NSString *reason = nil;
+    if (![backend openICD:[self icdPathForBundle:bundle] reason:&reason] || ![backend createInstance:&reason] ||
+        ![backend choosePhysicalDevice:&reason] || ![backend createDevice:&reason]) {
+        os_log_error(VVMetalLog(), "vulkan backend failed: %{public}@", reason);
+        return nil;  // dealloc이 만든 데까지 해제한다
+    }
+    [backend computeLimits];
+    os_log(VVMetalLog(), "vulkan backend ready: %{public}@ queueFamily=%u shaderInt64=%d subgroup=%u", backend->_physicalDeviceName,
+           backend->_queueFamilyIndex, backend->_supportsShaderInt64, backend->_limits.threadExecutionWidth);
+    return backend;
+}
+
++ (NSString *)icdPathForBundle:(NSBundle *)bundle
+{
+#ifdef VV_DEBUG
+    // 디버그 빌드 시험용: ICD가 없을 때 Metal 장치를 만들지 않는 경로를 확인한다.
+    const char *override = getenv("VVMETAL_TEST_ICD_PATH");
+    if (override != NULL) {
+        return @(override);
+    }
+#endif
+    return [bundle.bundlePath stringByAppendingPathComponent:kICDRelativePath];
+}
+
+- (BOOL)openICD:(NSString *)path reason:(NSString **)reason
+{
+    // 관찰 기록이 켜졌으면(시험용, WI-14.004) Mesa Venus의 초기화 진단을 파일로 남긴다. WindowServer처럼 표준 오류를 볼 수
+    // 없는 프로세스에서 장치를 찾지 못한 이유를 알기 위해서다. 이미 정해진 값은 덮어쓰지 않는다.
+    if (VVMetalObservationRequested()) {
+        char logPath[64];
+        snprintf(logPath, sizeof logPath, "/tmp/vvmetal-mesa-%d.log", getpid());
+        setenv("VN_DEBUG", "init", 0);
+        setenv("MESA_LOG_FILE", logPath, 0);
+        os_log(VVMetalLog(), "observe: mesa diagnostics in %{public}s", logPath);
+    }
+    // WindowServer 샌드박스는 VirtioGpuRender의 user client를 막는다(MA-53). WindowServer로 허용됐으면 Mesa가 같은 Venus
+    // 연결을 Metal 가속기 서비스로 열게 한다(WI-14.008, mesa/src/vn_renderer_vvideo.c VN_VVIDEO_SERVICE).
+    if (VVMetalAllowedAsWindowServer()) {
+        setenv("VN_VVIDEO_SERVICE", "accelerator", 1);
+        os_log(VVMetalLog(), "windowserver: venus through the accelerator service");
+    }
+    // dlclose는 하지 않는다. ICD가 만든 스레드·atexit 처리기가 남을 수 있어, 한 번 연 ICD는 프로세스 끝까지 둔다.
+    void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (handle == NULL) {
+        *reason = [NSString stringWithFormat:@"ICD open failed: %s", dlerror()];
+        return NO;
+    }
+    PFN_NegotiateICDInterface negotiate = (PFN_NegotiateICDInterface)dlsym(handle, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    _getInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(handle, "vk_icdGetInstanceProcAddr");
+    if (negotiate == NULL || _getInstanceProcAddr == NULL) {
+        *reason = @"ICD entry points missing";
+        return NO;
+    }
+    uint32_t version = kLoaderICDInterfaceVersion;
+    if (negotiate(&version) != VK_SUCCESS || version < kMinimumICDInterfaceVersion) {
+        *reason = [NSString stringWithFormat:@"ICD interface version %u unsupported", version];
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)createInstance:(NSString **)reason
+{
+    PFN_vkCreateInstance createInstance = (PFN_vkCreateInstance)_getInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    if (createInstance == NULL) {
+        *reason = @"vkCreateInstance missing";
+        return NO;
+    }
+    // 동적 렌더링(WI-15.006)은 Vulkan 1.3 핵심 기능이라, 인스턴스가 지원하면 1.3을 요청한다. 아니면 1.2(compute만).
+    PFN_vkEnumerateInstanceVersion enumerateVersion =
+        (PFN_vkEnumerateInstanceVersion)_getInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+    uint32_t available = kRequiredApiVersion;
+    if (enumerateVersion != NULL && enumerateVersion(&available) != VK_SUCCESS) {
+        available = kRequiredApiVersion;
+    }
+    _instanceApiVersion = available >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : kRequiredApiVersion;
+    const VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "VirtioMetal",
+        .pEngineName = "VirtioMetal",
+        .apiVersion = _instanceApiVersion,
+    };
+    const VkInstanceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+    };
+    const VkResult result = createInstance(&info, NULL, &_instance);
+    if (result != VK_SUCCESS) {
+        *reason = [NSString stringWithFormat:@"vkCreateInstance %d", result];
+        return NO;
+    }
+    _destroyInstance = (PFN_vkDestroyInstance)_getInstanceProcAddr(_instance, "vkDestroyInstance");
+    _getDeviceProcAddr = (PFN_vkGetDeviceProcAddr)_getInstanceProcAddr(_instance, "vkGetDeviceProcAddr");
+    if (_destroyInstance == NULL || _getDeviceProcAddr == NULL) {
+        *reason = @"instance functions missing";
+        return NO;
+    }
+    return YES;
+}
+
+// 첫 번째 GPU 형식 물리 장치를 고른다. Venus는 호스트의 CPU 렌더러(llvmpipe)도 장치로 보여 주므로 CPU 형식은 뺀다.
+// API 1.2와 compute 큐, timeline semaphore가 있어야 한다.
+- (BOOL)choosePhysicalDevice:(NSString **)reason
+{
+    PFN_vkEnumeratePhysicalDevices enumerate =
+        (PFN_vkEnumeratePhysicalDevices)_getInstanceProcAddr(_instance, "vkEnumeratePhysicalDevices");
+    PFN_vkGetPhysicalDeviceProperties getProperties =
+        (PFN_vkGetPhysicalDeviceProperties)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties getQueues = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)_getInstanceProcAddr(
+        _instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    PFN_vkGetPhysicalDeviceFeatures2 getFeatures2 =
+        (PFN_vkGetPhysicalDeviceFeatures2)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceFeatures2");
+    if (enumerate == NULL || getProperties == NULL || getQueues == NULL || getFeatures2 == NULL) {
+        *reason = @"physical device functions missing";
+        return NO;
+    }
+    uint32_t count = 0;
+    const VkResult enumerated = enumerate(_instance, &count, NULL);
+    if (enumerated != VK_SUCCESS || count == 0) {
+        *reason = [NSString stringWithFormat:@"no physical device (vkEnumeratePhysicalDevices %d, count %u)", enumerated, count];
+        return NO;
+    }
+    VkPhysicalDevice devices[count];
+    if (enumerate(_instance, &count, devices) != VK_SUCCESS) {
+        *reason = @"vkEnumeratePhysicalDevices failed";
+        return NO;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        VkPhysicalDeviceProperties properties;
+        getProperties(devices[i], &properties);
+        if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || properties.apiVersion < kRequiredApiVersion) {
+            continue;
+        }
+        const BOOL api13 = properties.apiVersion >= VK_API_VERSION_1_3 && _instanceApiVersion >= VK_API_VERSION_1_3;
+        VkPhysicalDeviceVulkan13Features features13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceVulkan12Features features12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                                       .pNext = api13 ? &features13 : NULL};
+        VkPhysicalDeviceVulkan11Features features11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+                                                       .pNext = &features12};
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &features11};
+        getFeatures2(devices[i], &features);
+        if (!features12.timelineSemaphore) {
+            continue;
+        }
+        uint32_t familyCount = 0;
+        getQueues(devices[i], &familyCount, NULL);
+        VkQueueFamilyProperties families[familyCount > 0 ? familyCount : 1];
+        getQueues(devices[i], &familyCount, families);
+        // 텍스처 blit·렌더(WI-15.003·15.006)에 그래픽 큐가 필요하므로 그래픽+compute 패밀리를 먼저 찾고, 없으면 compute만.
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t f = 0; f < familyCount && chosen == UINT32_MAX; f++) {
+            const VkQueueFlags flags = families[f].queueFlags;
+            if ((flags & VK_QUEUE_COMPUTE_BIT) != 0 && (flags & VK_QUEUE_GRAPHICS_BIT) != 0 && families[f].queueCount > 0) {
+                chosen = f;
+            }
+        }
+        for (uint32_t f = 0; f < familyCount && chosen == UINT32_MAX; f++) {
+            if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && families[f].queueCount > 0) {
+                chosen = f;
+            }
+        }
+        if (chosen != UINT32_MAX) {
+            _physicalDevice = devices[i];
+            _queueFamilyIndex = chosen;
+            _supportsGraphics = (families[chosen].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+            _physicalDeviceName = @(properties.deviceName);
+            _supportsShaderInt64 = features.features.shaderInt64;
+            _supportsSamplerAnisotropy = features.features.samplerAnisotropy;
+            _supportsSamplerMirrorClampToEdge = features12.samplerMirrorClampToEdge;
+            _deviceApiVersion = properties.apiVersion;
+            _features = (VVMetalVulkanFeatures){
+                .rendering = _supportsGraphics && api13 && features13.dynamicRendering,
+                .shaderFloat16 = features12.shaderFloat16,
+                .shaderInt8 = features12.shaderInt8,
+                .shaderInt16 = features.features.shaderInt16,
+                .shaderDrawParameters = features11.shaderDrawParameters,
+                .demoteToHelperInvocation = api13 && features13.shaderDemoteToHelperInvocation,
+                .storageImageReadWithoutFormat = features.features.shaderStorageImageReadWithoutFormat,
+                .storageImageWriteWithoutFormat = features.features.shaderStorageImageWriteWithoutFormat,
+                .shaderResourceMinLod = features.features.shaderResourceMinLod,
+                .independentBlend = features.features.independentBlend,
+                .sampleRateShading = features.features.sampleRateShading,
+            };
+            return YES;
+        }
+    }
+    *reason = [NSString stringWithFormat:@"no GPU device with Vulkan 1.2, timeline semaphore and compute queue (%u devices)", count];
+    return NO;
+}
+
+- (BOOL)createDevice:(NSString **)reason
+{
+    PFN_vkCreateDevice createDevice = (PFN_vkCreateDevice)_getInstanceProcAddr(_instance, "vkCreateDevice");
+    if (createDevice == NULL) {
+        *reason = @"vkCreateDevice missing";
+        return NO;
+    }
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo queueInfo = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = _queueFamilyIndex,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    // 렌더링·변환 결과의 기능(WI-15.006, METAL-DESIGN §5.6): 지원하는 것만 켠다. 1.3 구조체는 장치가 1.3일 때만 붙인다.
+    const BOOL api13 = _deviceApiVersion >= VK_API_VERSION_1_3 && _instanceApiVersion >= VK_API_VERSION_1_3;
+    const VkPhysicalDeviceVulkan13Features features13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .dynamicRendering = _features.rendering,
+        .shaderDemoteToHelperInvocation = _features.demoteToHelperInvocation,
+    };
+    const VkPhysicalDeviceVulkan12Features features12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = api13 ? (void *)&features13 : NULL,
+        .timelineSemaphore = VK_TRUE,
+        .samplerMirrorClampToEdge = _supportsSamplerMirrorClampToEdge,  // MTLSamplerAddressModeMirrorClampToEdge(WI-15.002)
+        .shaderFloat16 = _features.shaderFloat16,
+        .shaderInt8 = _features.shaderInt8,
+    };
+    const VkPhysicalDeviceVulkan11Features features11 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        .pNext = (void *)&features12,
+        .shaderDrawParameters = _features.shaderDrawParameters,
+    };
+    // 변환 결과의 64비트 정수(첨자 i64, METAL-DESIGN §5.3, WI-11.007), 이방성 필터링(WI-15.002)
+    const VkPhysicalDeviceFeatures features = {
+        .shaderInt64 = _supportsShaderInt64,
+        .samplerAnisotropy = _supportsSamplerAnisotropy,
+        .shaderInt16 = _features.shaderInt16,
+        .shaderStorageImageReadWithoutFormat = _features.storageImageReadWithoutFormat,
+        .shaderStorageImageWriteWithoutFormat = _features.storageImageWriteWithoutFormat,
+        .shaderResourceMinLod = _features.shaderResourceMinLod,
+        .independentBlend = _features.independentBlend,
+        .sampleRateShading = _features.sampleRateShading,
+    };
+    const VkDeviceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &features11,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queueInfo,
+        .pEnabledFeatures = &features,
+    };
+    const VkResult result = createDevice(_physicalDevice, &info, NULL, &_device);
+    if (result != VK_SUCCESS) {
+        *reason = [NSString stringWithFormat:@"vkCreateDevice %d", result];
+        return NO;
+    }
+    _destroyDevice = (PFN_vkDestroyDevice)_getDeviceProcAddr(_device, "vkDestroyDevice");
+    _deviceWaitIdle = (PFN_vkDeviceWaitIdle)_getDeviceProcAddr(_device, "vkDeviceWaitIdle");
+    PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)_getDeviceProcAddr(_device, "vkGetDeviceQueue");
+    if (_destroyDevice == NULL || _deviceWaitIdle == NULL || getQueue == NULL) {
+        *reason = @"device functions missing";
+        return NO;
+    }
+    getQueue(_device, _queueFamilyIndex, 0, &_queue);
+    return YES;
+}
+
+// Metal에 답할 값을 Vulkan 장치 속성에서 계산한다. Metal 관례 상한(kMetal*)을 넘지 않게 한다.
+- (void)computeLimits
+{
+    PFN_vkGetPhysicalDeviceProperties2 getProperties2 =
+        (PFN_vkGetPhysicalDeviceProperties2)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceProperties2");
+    PFN_vkGetPhysicalDeviceMemoryProperties getMemory =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceMemoryProperties");
+    VkPhysicalDeviceSubgroupProperties subgroup = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceMaintenance3Properties maintenance3 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+                                                           .pNext = &subgroup};
+    VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &maintenance3};
+    getProperties2(_physicalDevice, &properties);
+    const VkPhysicalDeviceLimits *vk = &properties.properties.limits;
+
+    _limits.maxTotalThreadsPerThreadgroup = MIN(vk->maxComputeWorkGroupInvocations, kMetalMaxTotalThreads);
+    for (int axis = 0; axis < 3; axis++) {
+        _limits.maxThreadsPerThreadgroup[axis] = MIN(vk->maxComputeWorkGroupSize[axis], _limits.maxTotalThreadsPerThreadgroup);
+    }
+    _limits.maxThreadgroupMemory = vk->maxComputeSharedMemorySize;
+    _limits.maxComputeBuffers = MIN(vk->maxPerStageDescriptorStorageBuffers, kMetalMaxComputeBuffers);
+    _limits.minConstantBufferAlignment = MAX((uint32_t)vk->minUniformBufferOffsetAlignment, kMetalMinConstantBufferAlignment);
+    // MTLBuffer 하나는 VkBuffer 하나(storage buffer 범위)이자 할당 하나다(METAL-DESIGN §3.3).
+    _limits.maxBufferLength = MIN((uint64_t)vk->maxStorageBufferRange, (uint64_t)maintenance3.maxMemoryAllocationSize);
+    _limits.threadExecutionWidth = subgroup.subgroupSize > 0 ? subgroup.subgroupSize : 1;
+    _limits.minStorageBufferOffsetAlignment = (uint32_t)MAX(vk->minStorageBufferOffsetAlignment, (VkDeviceSize)1);
+    for (int axis = 0; axis < 3; axis++) {
+        _limits.maxThreadgroupsPerGrid[axis] = vk->maxComputeWorkGroupCount[axis];
+    }
+    _limits.maxSamplerAnisotropy = _supportsSamplerAnisotropy ? MAX(vk->maxSamplerAnisotropy, 1.0f) : 1.0f;
+
+    getMemory(_physicalDevice, &_memoryProperties);
+    const VkPhysicalDeviceMemoryProperties memory = _memoryProperties;
+    for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {
+        const VkMemoryHeap *h = &memory.memoryHeaps[heap];
+        if ((h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+            _limits.deviceLocalMemorySize = MAX(_limits.deviceLocalMemorySize, h->size);
+        } else {
+            _limits.hostVisibleOnlyMemorySize += h->size;
+        }
+    }
+}
+
+- (PFN_vkVoidFunction)deviceProcAddr:(const char *)name
+{
+    return _device != VK_NULL_HANDLE ? _getDeviceProcAddr(_device, name) : NULL;
+}
+
+- (VVMetalVulkanLimits)limits
+{
+    return _limits;
+}
+
+- (VkPhysicalDeviceMemoryProperties)memoryProperties
+{
+    return _memoryProperties;
+}
+
+- (NSString *)physicalDeviceName
+{
+    return _physicalDeviceName;
+}
+
+- (VkDevice)device
+{
+    return _device;
+}
+
+- (VkQueue)queue
+{
+    return _queue;
+}
+
+- (uint32_t)queueFamilyIndex
+{
+    return _queueFamilyIndex;
+}
+
+- (BOOL)supportsShaderInt64
+{
+    return _supportsShaderInt64;
+}
+
+- (BOOL)supportsSamplerAnisotropy
+{
+    return _supportsSamplerAnisotropy;
+}
+
+- (BOOL)supportsSamplerMirrorClampToEdge
+{
+    return _supportsSamplerMirrorClampToEdge;
+}
+
+- (BOOL)supportsGraphics
+{
+    return _supportsGraphics;
+}
+
+- (VVMetalVulkanFeatures)features
+{
+    return _features;
+}
+
+- (VkFormatFeatureFlags)bufferFeaturesForFormat:(VkFormat)format
+{
+    if ([self optimalTilingFeaturesForFormat:VK_FORMAT_UNDEFINED] == 0 && _getFormatProperties == NULL) {
+        return 0;
+    }
+    VkFormatProperties properties;
+    _getFormatProperties(_physicalDevice, format, &properties);
+    return properties.bufferFeatures;
+}
+
+- (VkFormatFeatureFlags)optimalTilingFeaturesForFormat:(VkFormat)format
+{
+    if (_getFormatProperties == NULL) {
+        _getFormatProperties =
+            (PFN_vkGetPhysicalDeviceFormatProperties)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceFormatProperties");
+        if (_getFormatProperties == NULL) {
+            return 0;
+        }
+    }
+    VkFormatProperties properties;
+    _getFormatProperties(_physicalDevice, format, &properties);
+    return properties.optimalTilingFeatures;
+}
+
+- (BOOL)deviceLost
+{
+    return _deviceLost;
+}
+
+- (void)markDeviceLost
+{
+    if (!_deviceLost) {
+        _deviceLost = YES;
+        os_log_error(VVMetalLog(), "vulkan device lost: no further Vulkan calls, objects are left to process exit");
+    }
+}
+
+// 만든 데까지 역순으로 해제한다(REQ-102). 장치 손실 중이어도 vkDeviceWaitIdle의 오류는 해제를 막지 않는다.
+- (void)dealloc
+{
+    if (_deviceLost) {
+        os_log_debug(VVMetalLog(), "vulkan backend released after device loss (device and instance left to process exit)");
+        return;
+    }
+    if (_device != VK_NULL_HANDLE && _destroyDevice != NULL) {
+        if (_deviceWaitIdle != NULL) {
+            _deviceWaitIdle(_device);
+        }
+        _destroyDevice(_device, NULL);
+    }
+    if (_instance != VK_NULL_HANDLE && _destroyInstance != NULL) {
+        _destroyInstance(_instance, NULL);
+    }
+    os_log_debug(VVMetalLog(), "vulkan backend released");
+}
+
+@end

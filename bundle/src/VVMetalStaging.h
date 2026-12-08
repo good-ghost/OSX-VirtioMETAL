@@ -1,0 +1,40 @@
+// 텍스처 복사용 임시 버퍼 풀 (WI-15.003, METAL-DESIGN §10.4).
+#import <Foundation/Foundation.h>
+
+#import "VVMetalBuffer.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+// 풀에서 빌린 Shared 버퍼 하나. 해제되면 버퍼를 풀에 돌려준다. 버퍼를 쓰는 기록이 GPU 완료까지 이 객체를 붙잡는다.
+@interface VVMetalStagingLease : NSObject
+
+- (instancetype)init NS_UNAVAILABLE;
+
+@property(nonatomic, readonly) VVMetalBuffer *buffer;
+@property(nonatomic, readonly) void *contents;
+
+@end
+
+// 텍스처의 CPU 접근(replaceRegion·getBytes)과 IOSurface 텍스처의 복사가 쓰는 host-visible 버퍼. 크기가 제각각이라
+// 2의 거듭제곱으로 올려 만들고, 쉬는 버퍼를 다시 쓴다(Venus는 매핑한 메모리를 해제할 때 장치가 약 80~95 ms 멈춘다, T-12).
+// 쉬는 버퍼의 합이 상한을 넘으면 그 버퍼는 해제한다. 장치마다 하나, 스레드 안전.
+@interface VVMetalStagingPool : NSObject
+
++ (instancetype)poolWithDevice:(id<MTLDevice>)device vulkan:(VVMetalVulkan *)vulkan;
+
+- (instancetype)init NS_UNAVAILABLE;
+
+// length 바이트 이상인 버퍼. 만들지 못하면 nil이고 이유를 로그에 남긴다.
+- (nullable VVMetalStagingLease *)leaseWithLength:(NSUInteger)length;
+
+@end
+
+// 이 프로세스의 풀들이 쉬게 둔 임시 버퍼 수(자원 회수 시험용). 이 버퍼들은 장치가 사는 동안 남는다.
+long VVMetalIdleStagingBufferCount(void);
+
+// 이 프로세스의 모든 풀이 쉬게 둔 임시 버퍼를 해제하고, 해제한 바이트 수를 돌려준다(WI-24.001, METAL-ANALYSIS MA-94).
+// host-visible 버퍼를 만들지 못했을 때 부른다: 매핑한 버퍼는 커널이 컨텍스트마다 호스트 창의 몫(절반)까지만 허락하므로,
+// 쉬는 임시 버퍼가 그 몫을 차지하면 새 버퍼의 매핑이 VK_ERROR_MEMORY_MAP_FAILED로 실패한다.
+NSUInteger VVMetalStagingTrimAll(void);
+
+NS_ASSUME_NONNULL_END

@@ -1,0 +1,299 @@
+// SPIR-V 상수 (P12). 공개 사양 "SPIR-V Specification"(Khronos, unified)의 값 가운데 이 변환기가 쓰는 것만 정의한다.
+// SPIRV-Headers를 들이지 않는 이유: 쓰는 값이 적고, 외부 헤더 없이 커널·번들과 같은 방식으로 빌드하려고(METAL-DESIGN §5).
+// 새 값을 더할 때는 사양의 절 번호를 주석으로 남긴다. 값은 spirv-val 시험(converter/build.sh)으로 함께 확인된다.
+#pragma once
+
+#include <cstdint>
+
+namespace vvair2spv::spv {
+
+// §2.3 Physical Layout
+inline constexpr uint32_t kMagic = 0x07230203;
+// Vulkan 1.2는 SPIR-V 1.5까지 받는다(Vulkan 사양 "Versions and Formats"). 버전 워드는 0x00MMmm00.
+inline constexpr uint32_t kVersion1_5 = 0x00010500;
+// §2.3: 생성기 번호. 0은 "등록되지 않은 도구"다(Khronos 등록부에 등록하지 않았음).
+inline constexpr uint32_t kGeneratorUnregistered = 0;
+
+// §3.52 Instructions (opcode 값)
+enum class Op : uint16_t {
+    Undef = 1,
+    Name = 5,
+    Extension = 10,
+    ExtInstImport = 11,
+    ExtInst = 12,
+    MemoryModel = 14,
+    EntryPoint = 15,
+    ExecutionMode = 16,
+    Capability = 17,
+    TypeVoid = 19,
+    TypeBool = 20,
+    TypeInt = 21,
+    TypeFloat = 22,
+    TypeVector = 23,
+    TypeArray = 28,
+    TypeRuntimeArray = 29,
+    TypeStruct = 30,
+    TypeImage = 25,
+    TypeSampler = 26,
+    TypeSampledImage = 27,
+    TypePointer = 32,
+    TypeFunction = 33,
+    ConstantTrue = 41,
+    ConstantFalse = 42,
+    Constant = 43,
+    ConstantComposite = 44,
+    ConstantNull = 46,
+    SpecConstant = 50,
+    SpecConstantComposite = 51,
+    Function = 54,
+    FunctionEnd = 56,
+    Variable = 59,
+    Load = 61,
+    Store = 62,
+    AccessChain = 65,
+    Decorate = 71,
+    MemberDecorate = 72,
+    VectorExtractDynamic = 77,
+    VectorInsertDynamic = 78,
+    VectorShuffle = 79,
+    CompositeConstruct = 80,
+    CompositeExtract = 81,
+    CompositeInsert = 82,
+    CopyObject = 83,
+    SampledImage = 86,
+    ImageSampleImplicitLod = 87,
+    ImageSampleExplicitLod = 88,
+    ImageFetch = 95,
+    ImageRead = 98,
+    ImageWrite = 99,
+    ImageQuerySizeLod = 103,
+    ImageQuerySize = 104,
+    ImageQueryLevels = 106,
+    ConvertFToU = 109,
+    ConvertFToS = 110,
+    ConvertSToF = 111,
+    ConvertUToF = 112,
+    UConvert = 113,
+    SConvert = 114,
+    FConvert = 115,
+    Bitcast = 124,
+    FNegate = 127,
+    IAdd = 128,
+    FAdd = 129,
+    ISub = 130,
+    FSub = 131,
+    IMul = 132,
+    FMul = 133,
+    UDiv = 134,
+    SDiv = 135,
+    FDiv = 136,
+    UMod = 137,
+    SRem = 138,
+    FRem = 140,
+    Dot = 148,
+    Any = 154,
+    All = 155,
+    IsNan = 156,
+    LogicalEqual = 164,
+    LogicalNotEqual = 165,
+    LogicalOr = 166,
+    LogicalAnd = 167,
+    LogicalNot = 168,
+    Select = 169,
+    IEqual = 170,
+    INotEqual = 171,
+    UGreaterThan = 172,
+    SGreaterThan = 173,
+    UGreaterThanEqual = 174,
+    SGreaterThanEqual = 175,
+    ULessThan = 176,
+    SLessThan = 177,
+    ULessThanEqual = 178,
+    SLessThanEqual = 179,
+    FOrdEqual = 180,
+    FUnordEqual = 181,
+    FOrdNotEqual = 182,
+    FUnordNotEqual = 183,
+    FOrdLessThan = 184,
+    FUnordLessThan = 185,
+    FOrdGreaterThan = 186,
+    FUnordGreaterThan = 187,
+    FOrdLessThanEqual = 188,
+    FUnordLessThanEqual = 189,
+    FOrdGreaterThanEqual = 190,
+    FUnordGreaterThanEqual = 191,
+    ShiftRightLogical = 194,
+    ShiftRightArithmetic = 195,
+    ShiftLeftLogical = 196,
+    BitwiseOr = 197,
+    BitwiseXor = 198,
+    BitwiseAnd = 199,
+    DPdx = 207,
+    DPdy = 208,
+    Fwidth = 209,
+    ControlBarrier = 224,
+    Phi = 245,
+    LoopMerge = 246,
+    SelectionMerge = 247,
+    Label = 248,
+    Branch = 249,
+    BranchConditional = 250,
+    Switch = 251,
+    Return = 253,
+    Unreachable = 255,
+    DemoteToHelperInvocation = 5380,  // SPV_EXT_demote_to_helper_invocation(SPIR-V 1.6에서 핵심)
+};
+
+// GLSL.std.450 확장 명령 번호(Khronos "GLSL.std.450" 사양). 수학 내장 함수(WI-15.005, METAL-DESIGN §5.6)
+enum class GlslOp : uint32_t {
+    Round = 1,
+    RoundEven = 2,  // Metal rint(짝수 쪽 반올림, MPS lanczosHorizontalScale, WI-20.007)
+    Trunc = 3,
+    FAbs = 4,
+    SAbs = 5,
+    FSign = 6,
+    Floor = 8,
+    Ceil = 9,
+    Fract = 10,
+    Sin = 13,
+    Cos = 14,
+    Tan = 15,
+    Atan2 = 25,
+    Pow = 26,
+    Exp = 27,
+    Log = 28,
+    Exp2 = 29,
+    Log2 = 30,
+    Sqrt = 31,
+    InverseSqrt = 32,
+    FMin = 37,
+    UMin = 38,
+    SMin = 39,
+    FMax = 40,
+    UMax = 41,
+    SMax = 42,
+    FClamp = 43,
+    UClamp = 44,
+    SClamp = 45,
+    FMix = 46,
+    PackSnorm4x8 = 54,
+    PackUnorm4x8 = 55,
+    PackSnorm2x16 = 56,
+    PackUnorm2x16 = 57,
+    UnpackSnorm2x16 = 60,
+    UnpackUnorm2x16 = 61,
+    UnpackSnorm4x8 = 63,
+    UnpackUnorm4x8 = 64,
+    Step = 48,
+    SmoothStep = 49,
+    Fma = 50,
+};
+
+// §3.31 Capability
+enum class Capability : uint32_t {
+    Shader = 1,
+    Float16 = 9,
+    Float64 = 10,
+    Int64 = 11,
+    Int16 = 22,
+    Int8 = 39,
+    SampleRateShading = 35,  // Sample 장식(조각 입력 air.sample, WI-15.004)
+    DrawParameters = 4427,   // BaseVertex·BaseInstance 내장 변수(SPIR-V 1.3부터 핵심)
+    // 텍스처(WI-15.005)
+    MinLod = 42,
+    Sampled1D = 43,
+    Image1D = 44,
+    ImageQuery = 50,
+    StorageImageReadWithoutFormat = 55,
+    StorageImageWriteWithoutFormat = 56,
+    DemoteToHelperInvocation = 5379,  // discard_fragment
+};
+
+// §3.8 Dim, §3.11 Image Format, §3.14 Image Operands
+enum class Dim : uint32_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, Cube = 3 };
+inline constexpr uint32_t kImageFormatUnknown = 0;
+inline constexpr uint32_t kImageOperandBias = 0x1;
+inline constexpr uint32_t kImageOperandLod = 0x2;
+inline constexpr uint32_t kImageOperandConstOffset = 0x8;
+inline constexpr uint32_t kImageOperandMinLod = 0x80;
+
+// §3.4 Addressing Model, §3.5 Memory Model
+enum class AddressingModel : uint32_t {
+    Logical = 0,
+};
+enum class MemoryModel : uint32_t {
+    GLSL450 = 1,
+};
+
+// §3.3 Execution Model, §3.6 Execution Mode
+enum class ExecutionModel : uint32_t {
+    Vertex = 0,
+    Fragment = 4,
+    GLCompute = 5,
+};
+enum class ExecutionMode : uint32_t {
+    OriginUpperLeft = 7,  // Vulkan 조각 셰이더의 필수 모드(Metal [[position]]도 왼쪽 위가 원점)
+    LocalSize = 17,
+};
+
+// §3.24 Function Control
+inline constexpr uint32_t kFunctionControlNone = 0;
+
+// §3.7 Storage Class
+enum class StorageClass : uint32_t {
+    UniformConstant = 0,  // 이미지·샘플러 변수
+    Input = 1,
+    Output = 3,
+    Workgroup = 4,
+    Function = 7,  // 지역 변수(WI-17.002)
+    StorageBuffer = 12,
+};
+
+// §3.20 Decoration
+enum class Decoration : uint32_t {
+    SpecId = 1,
+    Block = 2,
+    ArrayStride = 6,
+    BuiltIn = 11,
+    NoPerspective = 13,
+    Flat = 14,
+    Centroid = 16,
+    Sample = 17,
+    NonWritable = 24,
+    NonReadable = 25,
+    Location = 30,
+    Index = 32,
+    Binding = 33,
+    DescriptorSet = 34,
+    Offset = 35,
+};
+
+// §3.21 BuiltIn
+enum class BuiltIn : uint32_t {
+    Position = 0,
+    PointSize = 1,
+    FragCoord = 15,
+    PointCoord = 16,
+    FrontFacing = 17,
+    NumWorkgroups = 24,
+    WorkgroupSize = 25,
+    WorkgroupId = 26,
+    LocalInvocationId = 27,
+    GlobalInvocationId = 28,
+    LocalInvocationIndex = 29,
+    VertexIndex = 42,
+    InstanceIndex = 43,
+    BaseVertex = 4424,
+    BaseInstance = 4425,
+};
+
+// §3.27 Scope, §3.25 Memory Semantics
+enum class Scope : uint32_t {
+    Device = 1,
+    Workgroup = 2,
+};
+inline constexpr uint32_t kSemanticsAcquireRelease = 0x8;
+inline constexpr uint32_t kSemanticsUniformMemory = 0x40;
+inline constexpr uint32_t kSemanticsWorkgroupMemory = 0x100;
+
+}  // namespace vvair2spv::spv

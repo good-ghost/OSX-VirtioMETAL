@@ -1,0 +1,179 @@
+// 허용 프로세스 판단 (WI-11.002, REQ-094, NFR-022).
+#import "VVMetalPolicy.h"
+
+#import "VVMetalLimits.h"
+
+#include <IOKit/IOKitLib.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#import <objc/runtime.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+
+static const char *const kLogSubsystem = "local.virtiovga.VirtioMetal";
+static const char *const kLogCategory = "device";
+// Q-19, REQ-094: 이 값이 1인 프로세스만 장치를 만든다.
+static const char *const kEnableEnvironmentName = "VVMETAL_ENABLE";
+// NFR-022: 비공개 인터페이스를 확인한 빌드(macOS 15.8.3 x86_64).
+static const char *const kSupportedOSBuild = "24H241";
+// 관찰 기록을 켜는 환경 변수(WI-14.002, REQ-115). 허용된 프로세스에서만 뜻이 있다.
+static const char *const kObserveEnvironmentName = "VVMETAL_OBSERVE";
+// WindowServer를 허용하는 커널 서비스 속성(kext/include/vv/MetalPolicy.hpp kWindowServerAllowedKey, REQ-116, Q-22).
+static CFStringRef const kWindowServerAllowedKey = CFSTR("VVMetalWindowServer");
+// WindowServer 실행 파일(macOS 15.8.3 24H241, `ps`로 확인). 비교는 실제 경로(realpath)끼리 한다.
+static const char *const kWindowServerExecutable = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
+// 커널 서비스 클래스(kext/src/VVMetalAccelerator.hpp). Metal이 번들을 찾았다면 있어야 한다(REQ-090).
+static const char *const kKernelServiceClass = "VVMetalAccelerator";
+// MTLAddDevice가 확인하는 비공개 프로토콜(MA-21).
+static const char *const kDeviceSPIProtocol = "MTLDeviceSPI";
+// 파이프라인을 만들 때 함수 객체에서 AIR을 받는 클래스와 선택자(MA-36, REQ-098, WI-11.007).
+static const char *const kFunctionClass = "_MTLFunctionInternal";
+static const char *const kBitcodeSelector = "bitcodeData";
+// kern.osversion 버퍼 크기(빌드 문자열은 10자 안팎).
+enum { kOSBuildBufferSize = 32 };
+
+os_log_t VVMetalLog(void)
+{
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create(kLogSubsystem, kLogCategory);
+    });
+    return log;
+}
+
+static BOOL environmentFlagIsOne(const char *name)
+{
+    const char *value = getenv(name);
+    return value != NULL && strcmp(value, "1") == 0;
+}
+
+static BOOL readOSBuild(char *buffer, size_t size)
+{
+#ifdef VV_DEBUG
+    // 디버그 빌드 시험용: 다른 빌드에서의 거절 경로(NFR-022)를 실제 OS를 바꾸지 않고 확인한다.
+    const char *override = getenv("VVMETAL_TEST_OS_BUILD");
+    if (override != NULL) {
+        strlcpy(buffer, override, size);
+        return YES;
+    }
+#endif
+    size_t length = size;
+    return sysctlbyname("kern.osversion", buffer, &length, NULL, 0) == 0;
+}
+
+static BOOL kernelServiceIsPublished(void)
+{
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kKernelServiceClass));
+    if (service == IO_OBJECT_NULL) {
+        return NO;
+    }
+    IOObjectRelease(service);
+    return YES;
+}
+
+// 이 프로세스가 WindowServer인지. 실행 파일 경로만 비교하므로 IOKit·Metal을 부르지 않는다(번들은 거의 모든 GUI
+// 프로세스에 로드되므로 허용하지 않은 프로세스에서는 가벼워야 한다, MA-16·18).
+static BOOL processIsWindowServer(void)
+{
+    static BOOL isWindowServer;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#ifdef VV_DEBUG
+        // 디버그 빌드 시험용: WindowServer를 건드리지 않고 WindowServer 판단 경로(커널 속성 확인)를 시험한다.
+        if (environmentFlagIsOne("VVMETAL_TEST_AS_WINDOWSERVER")) {
+            isWindowServer = YES;
+            return;
+        }
+#endif
+        char path[PATH_MAX];
+        uint32_t size = sizeof path;
+        char resolved[PATH_MAX];
+        char expected[PATH_MAX];
+        isWindowServer = _NSGetExecutablePath(path, &size) == 0 && realpath(path, resolved) != NULL &&
+                         realpath(kWindowServerExecutable, expected) != NULL && strcmp(resolved, expected) == 0;
+    });
+    return isWindowServer;
+}
+
+// 커널이 WindowServer 허용 속성을 두었는지(vvideo_metal_ws=1, WI-14.002).
+static BOOL kernelAllowsWindowServer(void)
+{
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kKernelServiceClass));
+    if (service == IO_OBJECT_NULL) {
+        return NO;
+    }
+    CFTypeRef value = IORegistryEntryCreateCFProperty(service, kWindowServerAllowedKey, kCFAllocatorDefault, 0);
+    IOObjectRelease(service);
+    const BOOL allowed = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)value);
+    if (value != NULL) {
+        CFRelease(value);
+    }
+    return allowed;
+}
+
+// WindowServer로 허용했으면 관찰 기록도 켠다(WindowServer에는 환경 변수를 줄 수 없다).
+static BOOL gAllowedAsWindowServer;
+
+BOOL VVMetalAllowedAsWindowServer(void)
+{
+    return gAllowedAsWindowServer;
+}
+
+BOOL VVMetalObservationRequested(void)
+{
+    return gAllowedAsWindowServer || environmentFlagIsOne(kObserveEnvironmentName);
+}
+
+BOOL VVMetalProcessIsAllowed(void)
+{
+    if (!environmentFlagIsOne(kEnableEnvironmentName)) {
+        // WindowServer는 환경 변수를 줄 수 없으므로 커널 속성으로 허용한다(REQ-116). 경로 비교가 먼저라
+        // WindowServer가 아닌 프로세스는 IOKit을 부르지 않는다.
+        if (!processIsWindowServer() || !kernelAllowsWindowServer()) {
+            // 허용하지 않은 프로세스가 대부분이라 debug 수준으로만 남긴다(기본 설정에서는 저장되지 않음).
+            os_log_debug(VVMetalLog(), "device refused: %{public}s is not 1", kEnableEnvironmentName);
+            return NO;
+        }
+        gAllowedAsWindowServer = YES;
+        os_log(VVMetalLog(), "windowserver: allowed by kernel property VVMetalWindowServer");
+    }
+    char build[kOSBuildBufferSize] = "";
+    if (!readOSBuild(build, sizeof build)) {
+        os_log_error(VVMetalLog(), "device refused: kern.osversion unreadable");
+        return NO;
+    }
+    if (strcmp(build, kSupportedOSBuild) != 0) {
+        os_log_error(VVMetalLog(), "device refused: macOS build %{public}s is not supported (supported %{public}s)", build,
+                     kSupportedOSBuild);
+        return NO;
+    }
+    if (objc_getProtocol(kDeviceSPIProtocol) == NULL) {
+        os_log_error(VVMetalLog(), "device refused: protocol %{public}s not found", kDeviceSPIProtocol);
+        return NO;
+    }
+    Class functionClass = objc_getClass(kFunctionClass);
+    if (functionClass == Nil || ![functionClass instancesRespondToSelector:sel_registerName(kBitcodeSelector)]) {
+        os_log_error(VVMetalLog(), "device refused: -[%{public}s %{public}s] not found", kFunctionClass, kBitcodeSelector);
+        return NO;
+    }
+    NSString *reason = nil;
+    if (!VVMetalLimitsLayoutIsKnown(&reason)) {
+        os_log_error(VVMetalLog(), "device refused: %{public}@", reason);
+        return NO;
+    }
+    if (!kernelServiceIsPublished()) {
+        os_log_error(VVMetalLog(), "device refused: kernel service %{public}s not published", kKernelServiceClass);
+        return NO;
+    }
+    os_log(VVMetalLog(), "device allowed: build %{public}s", build);
+    return YES;
+}
+
+#ifdef VV_DEBUG
+BOOL VVMetalTestInitFailure(void)
+{
+    return environmentFlagIsOne("VVMETAL_TEST_INIT_FAIL");
+}
+#endif

@@ -1,0 +1,117 @@
+#!/bin/bash
+# Metal 번들 설치·제거·롤백 (WI-11.001, METAL-DESIGN §3.1, INSTALL.md §10).
+#   sudo scripts/metal-bundle.sh install    build/VirtioMetal.bundle을 /Library/GPUBundles에 설치. 있던 번들은 이전 판으로 보관
+#   sudo scripts/metal-bundle.sh remove     설치한 번들 제거(보관한 이전 판은 그대로 둠)
+#   sudo scripts/metal-bundle.sh rollback   보관한 이전 판으로 되돌림. 이전 판이 없으면 제거만 함
+#   sudo scripts/metal-bundle.sh purge      번들과 이전 판 보관 폴더를 모두 지워 설치 전 상태로 되돌림
+#        scripts/metal-bundle.sh status     설치 상태, 버전, 서명, 커널 서비스 속성 출력(sudo 불필요)
+#
+# 시험용 VM(overlay)에서만 씁니다. /Library/GPUBundles는 SIP 파일 시스템 보호로 막혀 있어 SIP 0x203이 필요하고(MA-10, Q-18 최종),
+# 원본 VM은 0x201을 유지합니다(CLAUDE.md 시험 장소). 번들은 Metal을 쓰는 거의 모든 GUI 프로세스에 로드되므로(MA-16),
+# 이미 실행 중인 프로세스는 옛 번들을 계속 쓰고 새로 시작하는 프로세스부터 바뀝니다. 모든 프로세스에 적용하려면 재부팅합니다.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# overlay(Venus 켬)와 원본 VM을 구별하는 장치 feature 값 (VirtioVGA DEVELOP_PROCESS §3.2, tests/metal/p10-overlay.sh와 같음)
+readonly OVERLAY_FEATURES="1104611901467"
+readonly NAME="VirtioMetal"
+readonly BUNDLE_SRC="$ROOT/build/$NAME.bundle"
+readonly GPU_BUNDLES="/Library/GPUBundles"
+readonly BUNDLE_DST="$GPU_BUNDLES/$NAME.bundle"
+# 이전 판은 /Library/GPUBundles 밖에 둔다. Metal은 MetalPluginName으로 번들 이름을 찾으므로(MA-10) 이름만 달라도 되지만,
+# 시스템 폴더에 사본을 늘리지 않기 위해 따로 보관한다.
+readonly BACKUP_DIR="/Library/Application Support/VirtioMetal/previous"
+readonly BACKUP="$BACKUP_DIR/$NAME.bundle"
+# install이 만드는 폴더. purge가 통째로 지운다.
+readonly SUPPORT_DIR="/Library/Application Support/VirtioMetal"
+
+die() { echo "중단: $*" >&2; exit 1; }
+
+require_root() { [ "$(id -u)" -eq 0 ] || die "sudo로 실행해야 합니다"; }
+
+require_test_vm() {
+    local features
+    features="$(ioreg -rw0 -c VirtioGpuDevice -l | sed -nE 's/.*"VVDeviceFeatures" = ([0-9]+).*/\1/p' | head -1)"
+    [ "$features" = "$OVERLAY_FEATURES" ] || die "시험용 VM(overlay)이 아닙니다(VVDeviceFeatures=$features). 원본 VM에는 설치하지 않습니다"
+    csrutil status | grep -q "Filesystem Protections: disabled" \
+        || die "SIP 파일 시스템 보호가 켜져 있습니다. 시험용 VM의 csr-active-config가 0x203인지 확인합니다(Q-18)"
+}
+
+bundle_version() {
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist" 2>/dev/null || echo "?"
+}
+
+copy_bundle() {
+    local src="$1" dst="$2"
+    rm -rf "$dst"
+    ditto --norsrc --noextattr "$src" "$dst"
+    chown -R root:wheel "$dst"
+    chmod -R go-w "$dst"
+    codesign --verify --strict "$dst" || die "$dst 서명 확인 실패"
+}
+
+install_bundle() {
+    [ -d "$BUNDLE_SRC" ] || die "$BUNDLE_SRC 가 없습니다. scripts/build-bundle.sh를 먼저 실행합니다"
+    codesign --verify --strict "$BUNDLE_SRC" || die "$BUNDLE_SRC 서명 확인 실패. scripts/build-bundle.sh로 다시 빌드합니다"
+    mkdir -p "$GPU_BUNDLES"
+    if [ -d "$BUNDLE_DST" ]; then
+        mkdir -p "$BACKUP_DIR"
+        copy_bundle "$BUNDLE_DST" "$BACKUP"
+        echo "이전 판 보관: $(bundle_version "$BACKUP") -> $BACKUP"
+    fi
+    copy_bundle "$BUNDLE_SRC" "$BUNDLE_DST"
+    echo "설치: $(bundle_version "$BUNDLE_DST") -> $BUNDLE_DST"
+    echo "새로 시작하는 프로세스부터 적용됩니다. 모든 프로세스에 적용하려면 재부팅합니다"
+}
+
+remove_bundle() {
+    if [ -d "$BUNDLE_DST" ]; then
+        rm -rf "$BUNDLE_DST"
+        echo "제거: $BUNDLE_DST"
+    else
+        echo "설치된 번들이 없습니다: $BUNDLE_DST"
+    fi
+}
+
+rollback_bundle() {
+    if [ -d "$BACKUP" ]; then
+        copy_bundle "$BACKUP" "$BUNDLE_DST"
+        echo "롤백: $(bundle_version "$BUNDLE_DST") <- $BACKUP"
+    else
+        echo "보관한 이전 판이 없어 제거만 합니다"
+        remove_bundle
+    fi
+}
+
+purge_bundle() {
+    remove_bundle
+    if [ -d "$SUPPORT_DIR" ]; then
+        rm -rf "$SUPPORT_DIR"
+        echo "제거: $SUPPORT_DIR"
+    fi
+}
+
+show_status() {
+    echo "== $GPU_BUNDLES"
+    ls -la "$GPU_BUNDLES" 2>/dev/null || echo "(없음)"
+    if [ -d "$BUNDLE_DST" ]; then
+        echo "== 설치된 번들: $(bundle_version "$BUNDLE_DST")"
+        codesign -dv "$BUNDLE_DST" 2>&1 | grep -E '^(Identifier|Signature)='
+    fi
+    if [ -d "$BACKUP" ]; then
+        echo "== 이전 판: $(bundle_version "$BACKUP")"
+    fi
+    echo "== 커널 Metal 서비스 (vvideo_metal=1일 때만 있음, REQ-090)"
+    ioreg -rw0 -c VVMetalAccelerator -l | grep -E '"(MetalPluginName|MetalPluginClassName|VVMetalStats)"' || echo "(없음)"
+    ioreg -rw0 -c VirtioGpuDevice -l | grep -oE '"VVMetal" = "[^"]*"' || true
+    csrutil status | grep -E "Filesystem Protections" || true
+}
+
+case "${1:-}" in
+    install) require_root; require_test_vm; install_bundle ;;
+    remove) require_root; require_test_vm; remove_bundle ;;
+    rollback) require_root; require_test_vm; rollback_bundle ;;
+    purge) require_root; require_test_vm; purge_bundle ;;
+    status) show_status ;;
+    *) die "사용: $0 install | remove | rollback | purge | status" ;;
+esac

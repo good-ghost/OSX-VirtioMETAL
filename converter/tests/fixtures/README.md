@@ -1,0 +1,93 @@
+# 변환기 시험 fixture
+
+`<커널>.<source|metallib>.bc`는 우리 Metal 장치(K2, METAL-ANALYSIS MA-34)의 함수 객체가 `-bitcodeData`로 준 AIR 비트코드 래퍼입니다(MA-36). 번들이 파이프라인을 만들 때 받는 입력과 같은 형식입니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 원본 | `tests/metal/kernels/*.metal`(이 저장소, MIT) |
+| `source` | `newLibraryWithSource:`로 만든 라이브러리의 함수(Metal의 `MTLCompilerService`가 컴파일) |
+| `metallib` | `tests/metal/kernels/build.sh`가 만든 metallib을 `newLibraryWithURL:`로 읽은 함수 |
+| 컴파일러 | Apple metal 32023.864 (Metal Toolchain 17C7003j, MA-24), 대상 macOS 15.0, AIR 2.7 |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib tests/metal/kernels/<커널>.metal build/metal-kernels/<커널>.metallib` (overlay, 2026-12-04, WI-12.002) |
+| 형식 | LLVM Bitcode Wrapper: magic `0x0B17C0DE`, version 0, offset 20, CPU 형식 `0xFFFFFFFF`, 비트코드 뒤 8바이트 채움 |
+
+커널 소스를 바꾸면 위 명령으로 다시 만들고, 이 표의 컴파일러 버전을 고칩니다.
+
+## 지원 범위 밖 기능 fixture (WI-12.007)
+
+`unsupported.<커널>.bc`는 `unsupported.metal`의 커널 6개(텍스처, 원자 연산, 수학 함수, half, uchar, SIMD 그룹 함수)를 위와 같은 장치·컴파일러로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. 변환하면 기능 이름을 담은 `VVAIR2SPV_UNSUPPORTED`로 끝나야 합니다(`UnsupportedTests.cpp`, REQ-101). 무작위 입력 시험(`FuzzTests.cpp`)도 이 6개를 입력으로 씁니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/unsupported.metal` (overlay, 2026-12-04) |
+| 파일 이름 | 명령이 쓴 `<커널>.source.bc`를 `unsupported.<커널>.bc`로 바꿈 |
+
+## 정점·조각 fixture (WI-15.004)
+
+`render.<함수>.bc`는 `render.metal`의 정점 함수 3개(`solid_vertex`, `buffer_vertex`, `attribute_vertex`)와 조각 함수 4개(`solid_fragment`, `color_fragment`, `flat_fragment`, `builtin_fragment`)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. `RenderTests.cpp`가 변환해 `render_<함수>.spv`로 남기고, 리눅스 `converter/run-render.sh`(`tools/render-run.cpp`)가 그려 기준 픽셀과 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7, 대상 macOS 15.8) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/render.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `<함수>.source.bc`를 `render.<함수>.bc`로 바꿈 |
+
+## 텍스처·수학 fixture (WI-15.005)
+
+`texture.<함수>.bc`는 `texture.metal`의 함수 13개(정점 `quad_vertex`, 조각 11개, 계산 `texture_kernel`)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. `TextureTests.cpp`가 변환해 `texture_<함수>.spv`로 남기고(조각은 `quad_vertex`에 이음), 리눅스 `converter/run-render.sh`가 그려 기준 픽셀과 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/texture.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `<함수>.source.bc`를 `texture.<함수>.bc`로 바꿈 |
+
+## 구조화 제어 흐름 fixture (WI-16.002)
+
+`control.<이름>.bc`는 `control.metal`의 계산 커널 8개(짧은 회로, 이른 반환, `switch`, `switch` 경우 넘어감, 갈래 안의 break, 반복문 안의 return, 갈래 안의 continue, 겹친 반복문 안쪽의 return)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. `ControlFlowTests.cpp`가 변환해 `control_<이름>.spv`로 남기고, 리눅스 `converter/run-kernels.sh`(`tools/kernel-run.cpp`)가 실행해 `control_reference.h`의 CPU 기준값과 비교합니다. VM에서는 `tests/metal/mtlcompute.m`이 같은 소스를 번들로 실행해 같은 기준값과 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/control.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `control_<이름>.source.bc`를 `control.<이름>.bc`로 바꿈 |
+
+## 작은 빈틈 fixture (WI-16.003)
+
+`gap.<이름>.bc`는 `gap.metal`의 함수 9개(계산 `integer_math`·`bool_convert`·`thread_index`·`thread_index_short`·`pack_grid`·`int_texture`, 정점 `point_vertex`, 조각 `point_fragment`·`uint_texture_fragment`)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. `GapTests.cpp`가 변환해 `gap_<이름>.spv`로 남기고, 리눅스 `converter/run-kernels.sh`(버퍼 커널, 기준값 `gap_reference.h`)와 `converter/run-render.sh`(텍스처·점)가 실행해 비교합니다. VM에서는 `tests/metal/mtlcompute.m`(버퍼 커널)과 `tests/metal/mtlrender.m`(점, uint 텍스처)이 같은 소스를 번들로 실행합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/gap.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `gap_<이름>.source.bc`를 `gap.<이름>.bc`로 바꿈 |
+
+## 함수 호출 fixture (WI-17.001)
+
+`call.<이름>.bc`는 `call.metal`의 함수 3개(계산 `value`·`pointer`, 조각 `texture_fragment`)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. 셋 다 `noinline` 함수를 부르는 호출이 비트코드에 남아 있습니다(값 인자와 여러 반환, 함수 안의 호출, 장치 포인터 인자, void 함수, 텍스처·샘플러 인자). `CallTests.cpp`가 변환해 `call_<이름>.spv`로 남기고, 리눅스 `converter/run-kernels.sh`(기준값 `call_reference.h`)와 `converter/run-render.sh`가 실행해 비교합니다. VM에서는 `tests/metal/mtlcompute.m`이 버퍼 커널 2개를 번들로 실행합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/call.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `call_<이름>.source.bc`를 `call.<이름>.bc`로 바꿈 |
+
+## 지역 변수 fixture (WI-17.002)
+
+`local.<이름>.bc`는 `local.metal`의 계산 커널 3개(`reference`: noinline 함수에 참조로 넘기는 `int`, `array`: 동적 첨자를 쓰는 `int[16]`, `struct`: noinline 함수에 참조로 넘기는 구조체)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. 셋 다 `alloca`가 남아 있습니다. `LocalTests.cpp`가 변환해 `local_<이름>.spv`로 남기고, 리눅스 `converter/run-kernels.sh`(기준값 `local_reference.h`)와 VM `tests/metal/mtlcompute.m`이 실행해 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/local.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `local_<이름>.source.bc`를 `local.<이름>.bc`로 바꿈 |
+
+## 텍스처 표본 보강 fixture (WI-17.003)
+
+`sample.<이름>.bc`는 `sample.metal`의 조각 함수 3개(`3d_fragment`: `texture3d` 표본, `minmax3_fragment`: `fmax3`·`fmin3`·`fmedian3`, `half_derivative_fragment`: half 값의 `fwidth`)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. `SampleTests.cpp`가 `texture.metal`의 `quad_vertex`와 같은 varying 이름으로 이어 변환해 `sample_<이름>.spv`로 남기고, 리눅스 `converter/run-render.sh`가 그려 기준 픽셀과 비교합니다. 같은 내장 입력을 받는 인자 둘(`[[position]]` 둘)은 Metal 소스로 만들 수 없어 같은 파일의 IR 시험으로 봅니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/sample.metal` (overlay, 2026-12-06) |
+| 파일 이름 | 명령이 쓴 `sample_<이름>.source.bc`를 `sample.<이름>.bc`로 바꿈 |

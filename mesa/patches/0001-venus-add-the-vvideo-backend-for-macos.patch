@@ -1,0 +1,234 @@
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -122,7 +122,13 @@
+ 
+ vn_libs = []
+ 
+-if not with_platform_windows
++if host_machine.system() == 'darwin'
++  # VirtioVGA kext backend
++  libvn_files += files('vn_renderer_vvideo.c')
++  vn_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++  # weak entrypoints stay undefined (same as kosmickrisp)
++  vn_link_args += ['-Wl,-undefined,dynamic_lookup', '-Wl,-dead_strip']
++elif not with_platform_windows
+   libvn_files += files('vn_renderer_vtest.c')
+ endif
+ 
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -49,6 +49,10 @@
+ #include "vk_queue.h"
+ #include "vk_util.h"
+ 
++#if DETECT_OS_APPLE
++#include <pthread.h>
++#endif
++
+ #if DETECT_OS_WINDOWS
+ #include <processthreadsapi.h>
+ #else
+@@ -639,6 +643,18 @@
+    }
+ }
+ 
++/* Blob mappings are write-combining with the vvideo backend.  x86 does not
++ * order write-combining loads, so a load that signals completion must be
++ * followed by this barrier before the data it guards is read.
++ */
++static inline void
++vn_wc_read_barrier(void)
++{
++#if DETECT_OS_APPLE && DETECT_ARCH_X86_64
++   __builtin_ia32_lfence();
++#endif
++}
++
+ static inline pid_t
+ vn_gettid(void)
+ {
+@@ -648,6 +664,11 @@
+    return syscall(SYS_thr_self);
+ #elif DETECT_OS_WINDOWS
+    return GetCurrentThreadId();
++#elif DETECT_OS_APPLE
++   /* SYS_gettid is something else on macOS */
++   uint64_t tid = 0;
++   pthread_threadid_np(NULL, &tid);
++   return (pid_t)tid;
+ #else
+    return syscall(SYS_gettid);
+ #endif
+--- a/src/virtio/vulkan/vn_feedback.h
++++ b/src/virtio/vulkan/vn_feedback.h
+@@ -151,7 +151,9 @@
+ static inline VkResult
+ vn_feedback_get_status(struct vn_feedback_slot *slot)
+ {
+-   return *slot->status;
++   const VkResult status = *(volatile VkResult *)slot->status;
++   vn_wc_read_barrier();
++   return status;
+ }
+ 
+ static inline void
+@@ -172,7 +174,9 @@
+ vn_feedback_get_counter(struct vn_feedback_slot *slot)
+ {
+    assert(slot->type == VN_FEEDBACK_TYPE_SEMAPHORE);
+-   return *slot->counter;
++   const uint64_t counter = *(volatile uint64_t *)slot->counter;
++   vn_wc_read_barrier();
++   return counter;
+ }
+ 
+ static inline void
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1007,7 +1007,12 @@
+       }
+    }
+ 
+-   if (!has_coherent_cached) {
++   if (physical_dev->instance->renderer->info.no_host_cached) {
++      for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++         props->memoryTypes[i].propertyFlags &=
++            ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      }
++   } else if (!has_coherent_cached) {
+       props->memoryTypes[first_coherent].propertyFlags |=
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
+@@ -1039,7 +1044,8 @@
+     * For vtest, the protocol does not support external memory import. So we
+     * only mask out the importable bit so that wsi over vtest can be supported.
+     */
+-   if (physical_dev->renderer_extensions.EXT_external_memory_dma_buf) {
++   if (physical_dev->renderer_extensions.EXT_external_memory_dma_buf &&
++       !physical_dev->instance->renderer->info.no_external_memory) {
+       physical_dev->external_memory.renderer_handle_type =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ 
+@@ -1171,7 +1177,7 @@
+    exts->KHR_deferred_host_operations =
+       physical_dev->ray_tracing && renderer_exts->KHR_acceleration_structure;
+    exts->KHR_map_memory2 = true;
+-#if !DETECT_OS_WINDOWS
++#if !DETECT_OS_WINDOWS && !DETECT_OS_APPLE
+    exts->EXT_map_memory_placed = true;
+    exts->EXT_physical_device_drm = true;
+ #endif
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -312,6 +312,7 @@
+          }
+       }
+    }
++   vn_wc_read_barrier();
+    vn_relax_fini(&relax_state);
+    return true;
+ }
+@@ -367,6 +368,7 @@
+       for (uint32_t i = 0; i < queryCount; i++) {
+          /* Copy the result if its available */
+          const uint64_t avail = src[src_index + pool->result_array_size];
++         vn_wc_read_barrier();
+          if (avail) {
+             memcpy(&dst[dst_index], &src[src_index],
+                    pool->result_array_size * sizeof(uint64_t));
+@@ -392,6 +394,7 @@
+          /* Copy the result if its available, converting down to uint32_t */
+          const uint32_t avail =
+             (uint32_t)src[src_index + pool->result_array_size];
++         vn_wc_read_barrier();
+          if (avail) {
+             for (uint32_t j = 0; j < pool->result_array_size; j++) {
+                const uint64_t src_val = src[src_index + j];
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -69,6 +69,10 @@
+    bool has_timeline_sync;
+    bool has_implicit_fencing;
+    bool has_guest_vram;
++   /* neither export nor import of device memory is possible */
++   bool no_external_memory;
++   /* mappings are not cached, so HOST_CACHED must not be reported */
++   bool no_host_cached;
+ 
+    uint32_t max_timeline_count;
+ 
+@@ -220,7 +224,14 @@
+                            struct vn_renderer **renderer);
+ #endif
+ 
++#if DETECT_OS_APPLE
+ VkResult
++vn_renderer_create_vvideo(struct vn_instance *instance,
++                          const VkAllocationCallbacks *alloc,
++                          struct vn_renderer **renderer);
++#endif
++
++VkResult
+ vn_renderer_create_vtest(struct vn_instance *instance,
+                          const VkAllocationCallbacks *alloc,
+                          struct vn_renderer **renderer);
+@@ -230,7 +241,9 @@
+                    const VkAllocationCallbacks *alloc,
+                    struct vn_renderer **renderer)
+ {
+-#ifdef HAVE_LIBDRM
++#if DETECT_OS_APPLE
++   return vn_renderer_create_vvideo(instance, alloc, renderer);
++#elif defined(HAVE_LIBDRM)
+    VkResult result;
+    if (VN_DEBUG(VTEST)) {
+       result = vn_renderer_create_vtest(instance, alloc, renderer);
+--- a/src/virtio/vulkan/vn_renderer_internal.c
++++ b/src/virtio/vulkan/vn_renderer_internal.c
+@@ -11,8 +11,13 @@
+ #include "drm-uapi/dma-buf.h"
+ #endif
+ 
++#if DETECT_OS_APPLE
++/* 60 seconds: unmapping stalls the device for about 80ms */
++#define VN_RENDERER_SHMEM_CACHE_EXPIRACY (60ll * 1000 * 1000)
++#else
+ /* 3 seconds */
+ #define VN_RENDERER_SHMEM_CACHE_EXPIRACY (3ll * 1000 * 1000)
++#endif
+ 
+ static void
+ vn_renderer_shmem_cache_dump(struct vn_renderer_shmem_cache *cache)
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -95,7 +95,10 @@
+    /* the renderer is expected to store the head with memory_order_release,
+     * forming a release-acquire ordering
+     */
+-   return atomic_load_explicit(ring->shared.head, memory_order_acquire);
++   const uint32_t head =
++      atomic_load_explicit(ring->shared.head, memory_order_acquire);
++   vn_wc_read_barrier();
++   return head;
+ }
+ 
+ static void
+@@ -109,8 +112,16 @@
+     * required a full mfence instruction. Then the renderer side acquire is
+     * ensured to be ordered after the cache flush of ring cs updates.
+     */
+-   return atomic_store_explicit(ring->shared.tail, ring->cur,
+-                                memory_order_seq_cst);
++#if DETECT_OS_APPLE && DETECT_ARCH_X86_64
++   /* The ring is write-combining.  A locked store would take a bus lock, so
++    * drain the buffers before and after a plain store instead.
++    */
++   __builtin_ia32_mfence();
++   atomic_store_explicit(ring->shared.tail, ring->cur, memory_order_relaxed);
++   __builtin_ia32_mfence();
++#else
++   atomic_store_explicit(ring->shared.tail, ring->cur, memory_order_seq_cst);
++#endif
+ }
+ 
+ uint32_t

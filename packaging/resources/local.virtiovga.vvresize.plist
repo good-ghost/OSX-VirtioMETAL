@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.virtiovga.vvresize</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Application Support/VirtioVGA/VirtioVGA Dynamic Resize.app/Contents/MacOS/VirtioVGA Dynamic Resize</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>local.virtiovga.vvresize</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/vvresize.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/vvresize.log</string>
+</dict>
+</plist>
