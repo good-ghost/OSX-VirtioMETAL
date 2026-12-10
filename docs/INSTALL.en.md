@@ -254,6 +254,7 @@ Even if the screen freezes, the Claude desktop session keeps running inside the 
 | Display sleep | Supported. During sleep the host window shows "Display output is not active." and it returns on key input (WI-4.002) |
 | Metal and transparency effects | Not available. As a 2D framebuffer driver, no Metal device is created. Metal wallpapers such as Sequoia are replaced with a solid color, and the menu bar and Dock are opaque (Q-12, WI-5.007). The Metal driver under development shows a device only to allowed processes on test VMs (§10, [METAL.en.md](METAL.en.md)) |
 | Recording | Guest `screencapture -V` fails. Record the screen on the host |
+| Flicker during boot | When the progress bar is about 10 to 15% full and the driver takes over the screen, the Apple logo and progress bar disappear and reappear for about 0.7 seconds. Right after the first SET_SCANOUT the host (QEMU `virtio-vga-gl`, GTK GL display) briefly shows the screen differently; copying the boot screen made a red rectangle appear behind the logo, so the first screen opens black. It does not affect booting or operation (REQ-035 v4.9, WI-26.001, 002, METAL-ANALYSIS MA-99, 100) |
 | Window minimize animation | At 2560×1600 HiDPI, minimize (Genie) takes 3–10 seconds and looks choppy. This is because there is no Metal, so WindowServer draws with the CPU. At 1280×800 1:1 it takes 1–3 seconds, similar to IONDRV. Workaround: a 1:1 mode or the Dock minimize effect "Scale" |
 
 ## 9. config.plist backup list
@@ -312,7 +313,7 @@ The user types the password in the terminal.
 sudo scripts/metal-bundle.sh install
 ```
 
-- It installs only after confirming a test VM (the `VVDeviceFeatures` value) and SIP file system protection off. It stops on the original VM.
+- It installs only after confirming a test VM (the `VVDeviceFeatures` value) and SIP file system protection off. It stops on the original VM. The `metal-bundle.sh` in the distribution bundle (§11) installs the bundle next to it and, instead of the development feature value, checks for macOS `24H241`, this driver being attached and SIP file system protection off.
 - An already installed bundle is kept as the previous version in `/Library/Application Support/VirtioMetal/previous`.
 - Running processes keep the old bundle; processes started afterwards get the new one. To apply it to every process, including WindowServer, reboot.
 - The bundle is loaded into almost every GUI process that uses Metal (MA-16). In processes that are not allowed, the entry class returns `nil` from `+allocWithZone:` right away, so no device is created (MA-18, REQ-094). For a bundle that changes this condition, first confirm 0 devices in a test process run without `VVMETAL_ENABLE` before rebooting.
@@ -345,6 +346,7 @@ sudo scripts/metal-bundle.sh purge
 - `rollback`: restores the kept previous version. If there is none, it only removes.
 - `remove`: deletes `/Library/GPUBundles/VirtioMetal.bundle`. The kept previous version stays.
 - `purge`: deletes both the bundle and the backup folder (`/Library/Application Support/VirtioMetal`), returning to the state before installation.
+- `remove` and `purge` check only for sudo (WI-26.010). They can remove the bundle even in a boot with the driver off (`-vvideooff`).
 - Either way, processes started afterwards are affected; to apply it to every process, reboot.
 - Test record (2026-12-04 overlay, 0.10.0, `vvideo_3d=1 vvideo_metal=1`): right after install, new processes load the bundle with 0 devices; after rebooting with the bundle installed, login and WindowServer are normal with no new crash reports; after reinstall (previous version kept) → `rollback` → `remove` → `purge` and a reboot, the output of `tests/metal/p11-bundle-state.sh` matches the one before install (only the folder modification time differs).
 - To turn off the Metal service as well, remove `vvideo_metal=1` from boot-args and reboot (§5.1). The bundle is then not loaded even if it remains, and the system behaves like 0.9.3 (NFR-018, confirmed 2026-12-05 with the bundle installed and removed, METAL-ANALYSIS MA-48).
@@ -375,3 +377,15 @@ If the bundle fails while trying to create a device in a process that is not all
 - **Recovery is not used in this test environment** (user decision 2026-12-05 "exclude Recovery" (Recovery 제외)). Choosing Recovery at the OpenCore boot picker stopped at the Apple logo and progress bar. This is presumed to be because NdrvBlocker is injected into Recovery as well while VirtioVGA (auxiliary kernel collection) is not loaded, leaving no display driver (not confirmed).
 - boot-args cannot be changed at the OpenCore boot picker. boot-args and SIP are rewritten into NVRAM from `config.plist` at every boot (NVRAM > Delete), and `Misc > Tools` is empty so OpenShell cannot be chosen either.
 - On macOS, `sudo nvram boot-args=…` fails with `(iokit/common) not permitted` because of NVRAM protection (2026-12-06, SIP 0x203). When changing it over SSH, edit `config.plist` instead (`p10-overlay.sh args` above or §5.1).
+
+## 11. Distribution bundle (WI-26.010)
+
+```bash
+packaging/make-dist.sh
+```
+
+- Result: `build/dist/OSX-VirtioMETAL-<version>/` and a `.zip` and `.zip.sha256` of the same name. The bundle holds the package (`VirtioVGA-<version>.pkg`), `VirtioMetal.bundle`, `metal-bundle.sh` (distribution mode), the install guides `README-INSTALL.md` and `.en.md` (`packaging/dist/`, with the version filled in), `LICENSE`, `THIRD-PARTY-NOTICES.txt` and a per-file `SHA256SUMS`.
+- It runs a fresh release bundle build and package build (kernel build and unit tests included). `--no-build` uses the existing results.
+- Checks: bundle signature; no Apple shader, bitcode or debug symbol files (`.metallib` `.air` `.bc` `.dSYM`); no user name, home path or host name of this machine in any file of the bundle or the expanded package. If any check fails it exits with 1 and makes no bundle.
+- It is not attached to public releases (WI-26.009 decision "keep source only", REQUIREMENT v4.10). The bundle is built and tested only.
+- Test on 2026-12-09: on a test VM copy, after removing the development install, the driver (package, `opencore-setup.sh`) and the Metal bundle (SIP 0x203, boot-args, `metal-bundle.sh install`) were installed from the bundle and guide alone with 0 failures in all regressions, and removing them as the guide says deleted the kext, bundle, support folders, settings pane, agent and package receipt. The copy was restored afterwards.

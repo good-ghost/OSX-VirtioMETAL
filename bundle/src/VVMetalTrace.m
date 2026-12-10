@@ -7,7 +7,9 @@
 #include <os/log.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static const char *const kTraceSubsystem = "local.virtiovga.VirtioMetal";
 static const char *const kTraceCategory = "trace";
@@ -168,6 +170,90 @@ void VVMetalTraceEvent(NSString *event)
     if (fresh) {
         os_log(traceLog(), "segment %{public}@ event %{public}@", segment, event);
     }
+}
+
+// 변환에 성공해도 비트코드를 남길 함수 이름 조각(WI-21.002·WI-26.001). 환경 변수가 먼저이고, 없으면 재부팅 뒤에도
+// 남는 문 파일 /private/var/tmp/vvmetal-dump-functions의 첫 줄. 둘 다 없거나 비어 있으면 nil.
+NSString *_Nullable VVMetalTraceRequestedNames(void)
+{
+    static NSString *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("VVMETAL_DUMP_FUNCTIONS");
+        if (value != NULL && value[0] != '\0') {
+            names = @(value);
+            return;
+        }
+        NSString *file = [NSString stringWithContentsOfFile:@"/private/var/tmp/vvmetal-dump-functions" encoding:NSUTF8StringEncoding
+                                                      error:NULL];
+        NSString *line = [[file componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] firstObject];
+        line = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        names = line.length > 0 ? line : nil;
+    });
+    return names;
+}
+
+static const char *const kDumpGatePath = "/private/var/tmp/vvmetal-dump-frames";
+static const char *const kDumpDirectory = "/private/var/tmp/vvmetal-frames";
+// 부트 로고부터 로그인 창까지(MA 기록상 약 12초)를 덮을 만큼만 남긴다
+static const uint64_t kDumpWindowNanoseconds = 40ull * 1000 * 1000 * 1000;
+static const NSUInteger kDumpMaxFiles = 400;
+static const size_t kDumpMinWidth = 640;
+static const size_t kDumpScale = 4;
+static const uint32_t kPixelFormatBGRA = 0x42475241;  // 'BGRA'
+
+void VVMetalTraceDumpSurface(uint32_t surfaceID, const void *bytes, size_t width, size_t height, size_t rowBytes, uint32_t pixelFormat)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    static uint64_t started;
+    static NSUInteger written;
+    static os_unfair_lock dumpLock = OS_UNFAIR_LOCK_INIT;
+    dispatch_once(&once, ^{
+        enabled = access(kDumpGatePath, F_OK) == 0;
+        if (enabled) {
+            mkdir(kDumpDirectory, 0755);
+        }
+    });
+    if (!enabled || width < kDumpMinWidth || pixelFormat != kPixelFormatBGRA || rowBytes < width * 4) {
+        return;
+    }
+    const uint64_t at = now();
+    os_unfair_lock_lock(&dumpLock);
+    if (started == 0) {
+        started = at;
+    }
+    const BOOL take = at - started <= kDumpWindowNanoseconds && written < kDumpMaxFiles;
+    const NSUInteger index = take ? written++ : 0;
+    os_unfair_lock_unlock(&dumpLock);
+    if (!take) {
+        return;
+    }
+    const size_t outWidth = width / kDumpScale, outHeight = height / kDumpScale;
+    NSMutableData *ppm = [NSMutableData data];
+    NSString *header = [NSString stringWithFormat:@"P6\n%zu %zu\n255\n", outWidth, outHeight];
+    [ppm appendData:[header dataUsingEncoding:NSASCIIStringEncoding]];
+    NSMutableData *rgb = [NSMutableData dataWithLength:outWidth * outHeight * 3];
+    uint8_t *out = rgb.mutableBytes;
+    for (size_t y = 0; y < outHeight; y++) {
+        const uint8_t *row = (const uint8_t *)bytes + y * kDumpScale * rowBytes;
+        for (size_t x = 0; x < outWidth; x++) {
+            const uint8_t *px = row + x * kDumpScale * 4;  // BGRA
+            uint8_t *o = out + (y * outWidth + x) * 3;
+            o[0] = px[2];
+            o[1] = px[1];
+            o[2] = px[0];
+        }
+    }
+    [ppm appendData:rgb];
+    NSString *path = [NSString stringWithFormat:@"%s/%04lu-sid%u-%zux%zu-%llums.ppm", kDumpDirectory, (unsigned long)index, surfaceID,
+                                                width, height, (unsigned long long)((at - started) / (1000ull * 1000))];
+    NSError *error = nil;
+    if (![ppm writeToFile:path options:0 error:&error]) {
+        os_log_error(traceLog(), "frame dump %{public}@ failed: %{public}@", path, error.localizedDescription);
+        return;
+    }
+    os_log(traceLog(), "timeline t=%llu frame %{public}@", (unsigned long long)(at / (1000ull * 1000 * 1000)), path.lastPathComponent);
 }
 
 #endif

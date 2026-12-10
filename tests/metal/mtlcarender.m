@@ -244,6 +244,42 @@ static void sceneTranslucentImage(id<MTLDevice> device, id<MTLCommandQueue> queu
     CGColorSpaceRelease(space);
 }
 
+// 장면 3b: 회색·알파 이미지(부트 로고와 같은 RG8 경로, WI-26.001). 밝은 원 모양 가운데, 바깥은 투명.
+// alpha면 회색+알파(16비트, 미리 곱한 알파 뒤), 아니면 회색만(8비트). 검은 바탕 위에 원래 크기로 둔다.
+static void sceneGrayImage(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL alpha)
+{
+    const size_t w = 32, h = 32, bytesPerPixel = alpha ? 2 : 1;
+    NSMutableData *bytes = [NSMutableData dataWithLength:w * h * bytesPerPixel];
+    uint8_t *p = bytes.mutableBytes;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            const double dx = (double)x - 15.5, dy = (double)y - 15.5;
+            const BOOL inside = dx * dx + dy * dy <= 10.0 * 10.0;
+            uint8_t *t = p + (y * w + x) * bytesPerPixel;
+            if (alpha) {
+                t[0] = inside ? 230 : 0;
+                t[1] = inside ? 255 : 0;
+            } else {
+                t[0] = inside ? 230 : 40;
+            }
+        }
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)bytes);
+    CGImageRef image = CGImageCreate(w, h, 8, 8 * bytesPerPixel, w * bytesPerPixel, space,
+                                     alpha ? (CGBitmapInfo)kCGImageAlphaPremultipliedLast : (CGBitmapInfo)kCGImageAlphaNone, provider, NULL, false,
+                                     kCGRenderingIntentDefault);
+    CALayer *root = rootWithBackground(color(0, 0, 0, 1));
+    CALayer *pic = [CALayer layer];
+    pic.frame = CGRectMake(8, 8, 32, 32);
+    pic.contents = (__bridge id)image;
+    [root addSublayer:pic];
+    report(alpha ? "gray-alpha-image" : "gray-image", renderOnDevice(device, queue, root), renderOnCPU(root));
+    CGImageRelease(image);
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(space);
+}
+
 // 장면 4: 글자(CATextLayer, 글자 마스크·이미지 경로). 글자 밖은 배경이어야 함(검은 상자 S1·S5)
 static void sceneText(id<MTLDevice> device, id<MTLCommandQueue> queue, CGFloat backgroundGray)
 {
@@ -522,6 +558,10 @@ int main(int argc, char **argv)
         if (want(@"solid")) sceneSolid(device, queue);
         if (want(@"image")) sceneImage(device, queue);
         if (want(@"translucent")) sceneTranslucentImage(device, queue);
+        if (want(@"gray")) {
+            sceneGrayImage(device, queue, NO);
+            sceneGrayImage(device, queue, YES);
+        }
         if (want(@"text")) {
             sceneText(device, queue, 1.0);
             sceneText(device, queue, 0.85);

@@ -11,7 +11,6 @@
 #include "VirtioGpuDevicePrivate.hpp"
 
 #include <IOKit/IOMemoryDescriptor.h>
-#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
@@ -30,8 +29,6 @@ constexpr uint32_t kResourceRetryMs = 1000;
 constexpr uint32_t kPausedPollMs = 50;
 // 속성 갱신 간격. 매 전송마다 setProperty를 부르지 않도록 약 1초에 한 번만 갱신한다.
 constexpr uint32_t kPublishIntervalMs = 1000;
-// 부트 화면 복사 조건: 펌웨어 화면이 32bpp일 때만 그대로 복사할 수 있다.
-constexpr unsigned long kBootScreenDepth = 32;
 constexpr uint32_t kScanoutId = 0;
 // stopScanout에서 전송 루프가 끝나기를 기다리는 한도.
 constexpr uint32_t kFlushLoopDrainMs = 3000;
@@ -125,44 +122,15 @@ void VirtioGpuDevice::tearDownScanoutResource(bool disableScanout)
     mScanoutResourceId = 0;
 }
 
-void VirtioGpuDevice::copyBootScreen()
+void VirtioGpuDevice::clearFirstScanout()
 {
-    // 펌웨어(OVMF GOP)가 그린 화면이 우리 프레임버퍼와 같은 크기·형식일 때만 복사한다. 아니면 검은 화면에서 시작한다.
-    PE_Video boot{};
-    const char *result = "skipped:no-console-info";
-    IOPlatformExpert *platform = getPlatform();
-    if (platform != nullptr && platform->getConsoleInfo(&boot) == kIOReturnSuccess && boot.v_baseAddr != 0) {
-        const vv::display::Mode mode = mFramebufferMode;
-        const uint32_t rowBytes = vv::display::rowBytes(mode);
-        if (boot.v_width != mode.width || boot.v_height != mode.height || boot.v_depth != kBootScreenDepth ||
-            boot.v_rowBytes < rowBytes) {
-            result = "skipped:mode-mismatch";
-        } else {
-            const IOByteCount length = boot.v_rowBytes * boot.v_height;
-            IOMemoryDescriptor *source =
-                IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(boot.v_baseAddr), length, kIODirectionIn);
-            IOMemoryMap *map = source != nullptr ? source->map() : nullptr;
-            if (map == nullptr) {
-                result = "failed:map";
-            } else {
-                const auto *src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
-                auto *dst = static_cast<uint8_t *>(mFramebuffer->cpuAddress());
-                for (uint32_t y = 0; y < mode.height; ++y) {
-                    bcopy(src + y * boot.v_rowBytes, dst + y * rowBytes, rowBytes);
-                }
-                result = "copied";
-                map->release();
-            }
-            if (source != nullptr) {
-                source->release();
-            }
-        }
-    }
-    char summary[kSummaryBytes];
-    snprintf(summary, sizeof(summary), "%s boot=%lux%lu@%lu rowBytes=%lu", result, boot.v_width, boot.v_height,
-             boot.v_depth, boot.v_rowBytes);
-    setProperty("VVBootScreenCopy", summary);
-    VV_LOG_INFO("gpu: boot screen %s", summary);
+    // 첫 scanout은 검은 화면으로 연다(WI-26.002, REQ-035 v4.9). 예전에는 펌웨어(OVMF GOP) 화면을 복사해 부트 로고를
+    // 이어 보였지만, 첫 SET_SCANOUT 직후 호스트(QEMU virtio-vga-gl, GTK GL 표시)가 약 0.7초 동안 그 내용을 다른 색으로
+    // 보여 주는 결함이 있어(METAL-ANALYSIS MA-99·100) 로고 뒤 빨간 사각형이 보였다. 검은 화면은 그 동안에도 검게 보인다.
+    const vv::display::Mode mode = mFramebufferMode;
+    bzero(mFramebuffer->cpuAddress(), static_cast<size_t>(vv::display::framebufferBytes(mode)));
+    setProperty("VVBootScreen", "cleared");
+    VV_LOG_INFO("gpu: first scanout starts black (%ux%u)", mode.width, mode.height);
 }
 
 IOReturn VirtioGpuDevice::startScanout()
@@ -174,9 +142,9 @@ IOReturn VirtioGpuDevice::startScanout()
         return kIOReturnSuccess;
     }
     mScanoutRequested = true;
-    if (!mBootScreenCopied) {
-        copyBootScreen();
-        mBootScreenCopied = true;
+    if (!mFirstScanoutCleared) {
+        clearFirstScanout();
+        mFirstScanoutCleared = true;
     }
     if (!setUpScanoutResource()) {
         // 루프가 kResourceRetryMs 간격으로 다시 시도한다.

@@ -4,7 +4,7 @@ English | [한국어](README.md)
 
 A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to macOS guests running on OSX-KVM (QEMU/KVM). It is based on [VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA) 0.9.3 (a virtio-gpu 2D framebuffer driver and guest Vulkan).
 
-> **Status: testing (2026-12-08, 0.11.0).** On test VMs (SIP 0x203), allowed processes run Metal compute kernels. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
+> **Status: testing (2026-12-10, 0.12.0).** On test VMs (SIP 0x203), allowed processes run Metal compute kernels. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
 
 ## Goals and stages
 
@@ -15,6 +15,7 @@ A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to 
 | P10 to P13 → M7 | Metal device, buffers, command queue and compute kernels in an allowed process (including an AIR→SPIR-V converter) | Done (2026-12-05, `v0.10.0`): AC-14 to 18 pass, no binary release |
 | P14 to P24 → M8, M9 | WindowServer compositing: render pipelines, textures, IOSurfaces, converter extensions, stability tests | Done (2026-12-08): M9 partially achieved (AC-19, 21, 22 pass; AC-20 transparency effects not achievable). Experimental, off by default |
 | P25 → `v0.11.0` | Settings pane, host recovery script, window size agent display name, license notices, release | Done (2026-12-08, `v0.11.0`): no binary release |
+| P26 → `v0.12.0` | Red rectangle during boot removed (the first screen opens black), performance measurement and improvements (buffer memory reuse, skipping uploads of unchanged IOSurfaces), shader feature survey, distribution bundle | Done (2026-12-10, `v0.12.0`): mode switch GPU average 26.6 → 1.6 ms, no binary release |
 
 The structure has three parts. The kernel (kext) publishes an `IOAccelerator` service for Metal, a user-space Metal bundle implements the Metal API on top of Venus Vulkan, and a converter turns Metal shaders (AIR/metallib) into SPIR-V. Metal is enabled only with the boot-arg `vvideo_metal=1` (off by default).
 
@@ -47,7 +48,7 @@ For the guest Vulkan (Mesa) build, follow [docs/VULKAN.en.md](docs/VULKAN.en.md)
 | Document | Content |
 | -------- | ------- |
 | [docs/METAL.en.md](docs/METAL.en.md) | Metal compute guide: what works, turning it on, limitations, diagnostics, rollback |
-| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.7 (Metal: §2.7, §5.10) |
+| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.10 (Metal: §2.7, §5.10) |
 | [docs/METAL-DESIGN.en.md](docs/METAL-DESIGN.en.md) | Metal driver design (K2 default, M6 decision) |
 | [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P25 Metal) |
 | [docs/VENUS-DESIGN.en.md](docs/VENUS-DESIGN.en.md) | Venus transport design |

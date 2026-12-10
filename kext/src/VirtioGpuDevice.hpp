@@ -274,8 +274,8 @@ private:
     bool forgetLostScanout();
     void tearDownScanoutResource(bool disableScanout);
     void publishScanout(const char *state);
-    // 부트 화면(펌웨어 GOP 프레임버퍼)을 우리 프레임버퍼로 복사한다 (WI-2.009, REQ-035). scanout 연결 직전에 부른다.
-    void copyBootScreen();
+    // 첫 scanout 전에 프레임버퍼를 검게 지운다 (WI-26.002, REQ-035 v4.9). scanout 연결 직전에 부른다.
+    void clearFirstScanout();
     // 우리 장치가 화면을 맡을 수 없게 되면(시작 실패) GPU PCI 장치의 AAPL,iokit-ignore-ndrv를 지우고 매칭을 다시 돌려
     // IONDRV가 화면을 맡게 한다 (WI-2.008, REQ-004, REQ-005, AC-06). 실행 중 종료가 아니라 "붙이기"라 안전하다.
     void restoreNdrv(const char *reason);
@@ -431,7 +431,7 @@ private:
     size_t mEdidBytes = 0;
     uint32_t mDisplayEvents = 0;
     volatile bool mDisplayChangePending = false;  // config 이벤트(워크루프)가 세우고 확인 thread_call이 처리한다
-    bool mBootScreenCopied = false;  // 부트 화면은 첫 scanout에서 한 번만 복사한다
+    bool mFirstScanoutCleared = false;  // 첫 scanout 전에 한 번만 검게 지운다
     uint32_t mFlushes = 0;
     uint32_t mFlushErrors = 0;
     uint32_t mScanoutSetups = 0;

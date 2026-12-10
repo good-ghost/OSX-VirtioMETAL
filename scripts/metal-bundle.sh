@@ -6,16 +6,30 @@
 #   sudo scripts/metal-bundle.sh purge      번들과 이전 판 보관 폴더를 모두 지워 설치 전 상태로 되돌림
 #        scripts/metal-bundle.sh status     설치 상태, 버전, 서명, 커널 서비스 속성 출력(sudo 불필요)
 #
+# 배포 묶음(WI-26.010, packaging/make-dist.sh)에서는 이 스크립트 옆의 VirtioMetal.bundle을 설치한다. 그때는 개발용 overlay의
+# 장치 feature 값 대신 대상 빌드(24H241), 이 드라이버가 붙어 있음, SIP 파일 시스템 보호 해제를 확인한다.
+# remove·purge는 어느 VM에서 해도 안전하므로 sudo만 확인한다(드라이버를 끈 부팅에서도 지울 수 있게).
+#
 # 시험용 VM(overlay)에서만 씁니다. /Library/GPUBundles는 SIP 파일 시스템 보호로 막혀 있어 SIP 0x203이 필요하고(MA-10, Q-18 최종),
 # 원본 VM은 0x201을 유지합니다(CLAUDE.md 시험 장소). 번들은 Metal을 쓰는 거의 모든 GUI 프로세스에 로드되므로(MA-16),
 # 이미 실행 중인 프로세스는 옛 번들을 계속 쓰고 새로 시작하는 프로세스부터 바뀝니다. 모든 프로세스에 적용하려면 재부팅합니다.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # overlay(Venus 켬)와 원본 VM을 구별하는 장치 feature 값 (VirtioVGA DEVELOP_PROCESS §3.2, tests/metal/p10-overlay.sh와 같음)
 readonly OVERLAY_FEATURES="1104611901467"
 readonly NAME="VirtioMetal"
-readonly BUNDLE_SRC="$ROOT/build/$NAME.bundle"
+# 배포 묶음이면 스크립트 옆의 번들, 아니면 개발 저장소의 빌드 결과
+if [ -d "$SCRIPT_DIR/$NAME.bundle" ]; then
+    readonly DIST_MODE=1
+    readonly BUNDLE_SRC="$SCRIPT_DIR/$NAME.bundle"
+else
+    readonly DIST_MODE=0
+    readonly BUNDLE_SRC="$ROOT/build/$NAME.bundle"
+fi
+# 번들이 장치를 만드는 macOS 빌드(NFR-022). 다른 빌드에서는 설치해도 장치가 생기지 않는다
+readonly TARGET_BUILD="24H241"
 readonly GPU_BUNDLES="/Library/GPUBundles"
 readonly BUNDLE_DST="$GPU_BUNDLES/$NAME.bundle"
 # 이전 판은 /Library/GPUBundles 밖에 둔다. Metal은 MetalPluginName으로 번들 이름을 찾으므로(MA-10) 이름만 달라도 되지만,
@@ -30,9 +44,17 @@ die() { echo "중단: $*" >&2; exit 1; }
 require_root() { [ "$(id -u)" -eq 0 ] || die "sudo로 실행해야 합니다"; }
 
 require_test_vm() {
-    local features
-    features="$(ioreg -rw0 -c VirtioGpuDevice -l | sed -nE 's/.*"VVDeviceFeatures" = ([0-9]+).*/\1/p' | head -1)"
-    [ "$features" = "$OVERLAY_FEATURES" ] || die "시험용 VM(overlay)이 아닙니다(VVDeviceFeatures=$features). 원본 VM에는 설치하지 않습니다"
+    if [ "$DIST_MODE" = 1 ]; then
+        local build
+        build="$(sw_vers -buildVersion)"
+        [ "$build" = "$TARGET_BUILD" ] || die "대상 macOS 빌드가 아닙니다($build, 대상 $TARGET_BUILD)"
+        ioreg -rw0 -c VirtioGpuDevice -l | grep -q '"VVDeviceFeatures"' \
+            || die "VirtioVGA 드라이버가 붙어 있지 않습니다. VirtioVGA 패키지를 먼저 설치하고 재부팅합니다"
+    else
+        local features
+        features="$(ioreg -rw0 -c VirtioGpuDevice -l | sed -nE 's/.*"VVDeviceFeatures" = ([0-9]+).*/\1/p' | head -1)"
+        [ "$features" = "$OVERLAY_FEATURES" ] || die "시험용 VM(overlay)이 아닙니다(VVDeviceFeatures=$features). 원본 VM에는 설치하지 않습니다"
+    fi
     csrutil status | grep -q "Filesystem Protections: disabled" \
         || die "SIP 파일 시스템 보호가 켜져 있습니다. 시험용 VM의 csr-active-config가 0x203인지 확인합니다(Q-18)"
 }
@@ -109,9 +131,9 @@ show_status() {
 
 case "${1:-}" in
     install) require_root; require_test_vm; install_bundle ;;
-    remove) require_root; require_test_vm; remove_bundle ;;
+    remove) require_root; remove_bundle ;;
     rollback) require_root; require_test_vm; rollback_bundle ;;
-    purge) require_root; require_test_vm; purge_bundle ;;
+    purge) require_root; purge_bundle ;;
     status) show_status ;;
     *) die "사용: $0 install | remove | rollback | purge | status" ;;
 esac

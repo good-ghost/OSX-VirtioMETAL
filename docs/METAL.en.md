@@ -5,7 +5,7 @@ English | [한국어](METAL.md)
 | Item | Details |
 | ---- | ------- |
 | Status | Testing stage. Runs compute kernels in allowed processes. WindowServer compositing is an experimental feature, off by default (§8). Installed only on test VMs (SIP 0x203) |
-| Version | kext and bundle 0.11.0 (§1 to §7 cover 0.10.0 (M7), §8 covers 0.11.0) |
+| Version | kext and bundle 0.12.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5)) |
 | Verified environment | macOS 15.8.3 `24H241` x86_64 guest, QEMU 10.0.13, virglrenderer 1.1.0, host AMD Radeon (RADV GFX1151) |
 | Design and evidence | [METAL-DESIGN.en.md](METAL-DESIGN.en.md), METAL-ANALYSIS.en.md |
 
@@ -70,7 +70,7 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 | Corrupted shaders | A corrupted metallib whose hash was recomputed can end the process inside macOS LLVM's bitcode reader (64 of 1000, MA-47). If LLVM hangs and grows its memory, the bundle's conversion guard ends the process after 5 seconds or 2 GB of growth and writes a fault log. Other processes and the system are not affected |
 | Device reset | When the device is reset (for example with `scripts/vvctl.sh reset`), a Metal process working at that moment may end (MA-46). New processes work normally |
 | Fixed OS build | No device is created on macOS other than `24H241`. After a macOS update the private interfaces must be checked again (NFR-022) |
-| Memory release cost | As with Vulkan, releasing mapped memory can stall the device for tens of ms (T-12). Reusing buffers is better |
+| Memory release cost | As with Vulkan, releasing mapped memory can stall the device for about 100 ms (T-12). The bundle avoids most of it by reusing the memory of Shared and Managed buffers (32 MiB or smaller) instead of releasing it (idle memory cap 64 MiB, WI-26.004), but larger buffers or memory over the cap still stall |
 
 ## 5. Diagnostics
 
@@ -84,6 +84,7 @@ scripts/metal-stats.sh 1h
 - State record for comparison: `tests/metal/p11-bundle-state.sh` (compare the output before and after installation and after removal).
 - Observation logging (for tests, WI-14.002): run with `VVMETAL_ENABLE=1 VVMETAL_OBSERVE=1` to record the methods called on the device and objects with a summary of their return values, and collect them with `scripts/metal-observe.sh [period] [process]`. Every call pays a logging cost, so it is not normally turned on.
 - Conversion-failure diagnostic (debug bundle, WI-16.001): with `VVMETAL_DUMP_FAILED=1`, or when WindowServer is allowed, the AIR bitcode and reason of each function that fails to convert are written to `/private/tmp/vvmetal-failed` (or `VVMETAL_DUMP_DIR`). Collect them with `scripts/metal-failed.sh <output dir> [period]` and convert them again on Linux with `converter/run-dumps.sh <dir>`. The collected bitcode may be Apple shaders, so it is not put in the repository.
+- Performance measurement (WI-26.003, also in release): turn it on with `VVMETAL_MEASURE=1` for apps and with the gate file `/private/var/tmp/vvmetal-measure` (created before boot) for WindowServer. A process with it on records IOSurface uploads and readbacks, GPU time, command buffer completion gaps (with counts per range), NoCopy copies and stale upload counts in the stats log, and `scripts/metal-timing.py --last 5m [--process name]` computes the values for a period. The baseline procedures are `tests/metal/perf-apps.sh` (allowed apps) and `tests/metal/perf-ws.sh` (WindowServer switch on: idle, window move, mode switches). Nothing is recorded when it is off.
 - For kernel-side queries and panic analysis see [DEBUGGING.en.md](DEBUGGING.en.md).
 
 ## 6. Turning it off and rolling back
@@ -117,7 +118,7 @@ From 0.11.0, macOS screen compositing (WindowServer) can draw the screen with th
 | Item | Details |
 | ---- | ------- |
 | What works | Login, desktop, windows and text, moving windows, Dock, menus, dialogs, changing resolution (including HiDPI), waking from sleep, logging out and in |
-| What does not | Transparency effects such as the Dock background blur and the menu bar background (there is no display pipe, so they cannot be implemented this way, METAL-DESIGN §10.6). A red rectangle behind the Apple logo during boot |
+| What does not | Transparency effects such as the Dock background blur and the menu bar background (there is no display pipe, so they cannot be implemented this way, METAL-DESIGN §10.6). |
 | Performance | Idle WindowServer CPU is similar, 0.9% on and 0.7% off (MA-96). It is not faster |
 | Prerequisites | Bundle installed as in §2 (SIP 0x203), boot-args `vvideo_3d=1 vvideo_metal=1` |
 | Risks | Turning it on adds `amfi_get_out_of_my_way=1` to boot-args, which **turns off code signing checks (AMFI) system-wide**. If a device reset happens, WindowServer restarts and the login session ends (MA-97). Only OS build `24H241` is supported |

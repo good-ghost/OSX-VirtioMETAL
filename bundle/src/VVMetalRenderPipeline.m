@@ -4,6 +4,7 @@
 // 단계별(set 0 정점, set 1 조각)이고 binding 배치는 변환 결과를 따른다(§5.6). 파이프라인은 Vulkan 1.3 동적 렌더링으로 만들고
 // 렌더 인코더가 바꾸는 상태(뷰포트, 가위, 컬링, 감기, 토폴로지, 깊이·스텐실, 혼합 상수)는 동적 상태로 둔다.
 #import "VVMetalRenderPipeline.h"
+#import "VVMetalTrace.h"
 
 #import <objc/message.h>
 #include <os/lock.h>
@@ -28,6 +29,7 @@ long VVMetalLiveRenderPipelineCount(void)
 {
     return gLiveRenderPipelines;
 }
+
 
 static NSError *pipelineError(MTLLibraryError code, NSString *message)
 {
@@ -336,9 +338,10 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
     }
 #ifdef VV_DEBUG
     // 조사용(WI-21.002): VVMETAL_DUMP_FUNCTIONS의 글자열이 이름에 있으면 변환에 성공한 함수도 비트코드를 남긴다
-    // (실패 진단과 같은 곳·같은 켬 조건, VVMetalFailureDump.h).
-    const char *dumpNames = getenv("VVMETAL_DUMP_FUNCTIONS");
-    if (dumpNames != NULL && dumpNames[0] != '\0' && [function.name containsString:@(dumpNames)]) {
+    // (실패 진단과 같은 곳·같은 켬 조건, VVMetalFailureDump.h). WindowServer처럼 환경 변수를 줄 수 없는 프로세스는
+    // 문 파일의 첫 줄을 쓴다(WI-26.001).
+    NSString *dumpNames = VVMetalTraceRequestedNames();
+    if (dumpNames != nil && [function.name containsString:dumpNames]) {
         VVMetalDumpFailedFunction(function.name, bitcode, @"converted; dumped on request (VVMETAL_DUMP_FUNCTIONS)");
     }
 #endif

@@ -5,7 +5,7 @@
 | 항목 | 내용 |
 | ---- | ---- |
 | 상태 | 시험 단계. 허용한 프로세스에서 compute 커널을 실행합니다. WindowServer 합성은 기본 꺼짐인 시험 기능입니다(§8). 시험용 VM(SIP 0x203)에만 설치합니다 |
-| 버전 | kext·번들 0.11.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0) |
+| 버전 | kext·번들 0.12.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5)) |
 | 확인한 환경 | macOS 15.8.3 `24H241` x86_64 게스트, QEMU 10.0.13, virglrenderer 1.1.0, 호스트 AMD Radeon(RADV GFX1151) |
 | 설계와 근거 | [METAL-DESIGN.md](METAL-DESIGN.md), METAL-ANALYSIS.md |
 
@@ -70,7 +70,7 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 | 망가진 셰이더 | 해시까지 맞춘 망가진 metallib은 macOS LLVM의 비트코드 읽기에서 프로세스가 끝날 수 있습니다(1000개 중 64개, MA-47). LLVM이 멈추고 메모리를 늘리면 번들의 변환 감시가 5초 또는 2 GB 증가에서 프로세스를 끝내고 fault 로그를 남깁니다. 다른 프로세스와 시스템에는 영향이 없습니다 |
 | 장치 reset | `scripts/vvctl.sh reset` 등으로 장치가 reset되면 그 순간 일하던 Metal 프로세스는 끝날 수 있습니다(MA-46). 새 프로세스는 정상으로 동작합니다 |
 | OS 빌드 고정 | `24H241` 밖의 macOS에서는 장치를 만들지 않습니다. macOS 업데이트 뒤에는 비공개 인터페이스를 다시 확인해야 합니다(NFR-022) |
-| 메모리 해제 비용 | Vulkan과 같이 매핑한 메모리를 놓을 때 장치가 수십 ms 멈출 수 있습니다(T-12). 버퍼는 다시 쓰는 편이 좋습니다 |
+| 메모리 해제 비용 | Vulkan과 같이 매핑한 메모리를 놓을 때 장치가 약 100 ms 멈출 수 있습니다(T-12). 번들은 Shared·Managed 버퍼(32 MiB 이하)의 메모리를 놓지 않고 다시 써서(쉬는 메모리 상한 64 MiB, WI-26.004) 대부분 피하지만, 그보다 큰 버퍼나 상한을 넘을 때는 그대로 멈춥니다 |
 
 ## 5. 진단
 
@@ -84,6 +84,7 @@ scripts/metal-stats.sh 1h
 - 상태 비교용 기록: `tests/metal/p11-bundle-state.sh`(설치 전·후·제거 뒤 출력 비교).
 - 관찰 기록(시험용, WI-14.002): `VVMETAL_ENABLE=1 VVMETAL_OBSERVE=1`로 실행하면 장치·객체에 불린 메서드와 반환값 요지가 남고 `scripts/metal-observe.sh [기간] [프로세스]`로 모아 봅니다. 호출마다 기록 비용이 들어 평소에는 켜지 않습니다.
 - 변환 실패 진단(debug 번들, WI-16.001): `VVMETAL_DUMP_FAILED=1`이거나 WindowServer로 허용됐을 때 변환에 실패한 함수의 AIR 비트코드와 이유를 `/private/tmp/vvmetal-failed`(또는 `VVMETAL_DUMP_DIR`)에 남깁니다. `scripts/metal-failed.sh <출력 폴더> [기간]`으로 모으고 리눅스에서 `converter/run-dumps.sh <폴더>`로 다시 변환합니다. 모인 비트코드는 Apple 셰이더일 수 있어 저장소에 넣지 않습니다.
+- 성능 측정(WI-26.003, release에서도 됨): 앱은 `VVMETAL_MEASURE=1`, WindowServer는 문 파일 `/private/var/tmp/vvmetal-measure`(부팅 전에 만듦)로 켭니다. 켜진 프로세스는 stats 기록에 IOSurface 올리기·되돌리기, GPU 시간, 명령 버퍼 완료 간격(구간별 횟수 포함), NoCopy 복사, 낡은 올리기 수를 남기고, `scripts/metal-timing.py --last 5m [--process 이름]`이 구간 값을 계산합니다. 기준 절차는 `tests/metal/perf-apps.sh`(허용 앱)와 `tests/metal/perf-ws.sh`(WindowServer 켬 조건, 가만히·창 이동·모드 전환)입니다. 꺼져 있으면 기록하지 않습니다.
 - 커널 쪽 조회와 패닉 분석은 [DEBUGGING.md](DEBUGGING.md)를 봅니다.
 
 ## 6. 끄기와 롤백
@@ -117,7 +118,7 @@ SIP를 0x201로 되돌리려면 먼저 번들을 지운 뒤 OpenCore 설정을 �
 | 항목 | 내용 |
 | ---- | ---- |
 | 되는 것 | 로그인, 데스크톱, 창과 글자, 창 이동, Dock, 메뉴, 확인 창, 해상도 바꾸기(HiDPI 포함), 잠자기 뒤 복귀, 로그아웃·로그인 |
-| 안 되는 것 | Dock 바탕 흐림과 메뉴 막대 배경 같은 투명 효과(디스플레이 파이프가 없어 지금 방식으로는 구현할 수 없음, METAL-DESIGN §10.6). 부팅 중 Apple 로고 뒤 빨간 사각형 |
+| 안 되는 것 | Dock 바탕 흐림과 메뉴 막대 배경 같은 투명 효과(디스플레이 파이프가 없어 지금 방식으로는 구현할 수 없음, METAL-DESIGN §10.6). |
 | 성능 | 가만히 있을 때 WindowServer CPU는 켬 0.9%·끔 0.7%로 비슷함(MA-96). 빨라지지 않음 |
 | 사전 조건 | §2의 번들 설치(SIP 0x203), boot-args `vvideo_3d=1 vvideo_metal=1` |
 | 위험 | 켜면 boot-args에 `amfi_get_out_of_my_way=1`이 들어가 **시스템 전체의 코드 서명 검사(AMFI)가 꺼집니다**. 장치 reset이 일어나면 WindowServer가 다시 시작되어 로그인 세션이 끝납니다(MA-97). 지원하는 OS 빌드는 `24H241`뿐입니다 |

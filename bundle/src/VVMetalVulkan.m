@@ -5,6 +5,8 @@
 // 맞춘다(Vulkan loader-ICD 인터페이스, 공개 문서 LoaderDriverInterface).
 #import "VVMetalVulkan.h"
 
+#import "VVMetalBuffer.h"
+
 #import "VVMetalPolicy.h"
 
 #include <dlfcn.h>
@@ -461,6 +463,7 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
 // 만든 데까지 역순으로 해제한다(REQ-102). 장치 손실 중이어도 vkDeviceWaitIdle의 오류는 해제를 막지 않는다.
 - (void)dealloc
 {
+    VVMetalBufferPoolPurge(self);  // 버퍼 메모리 풀의 이 백엔드 항목(WI-26.004). 장치 손실이면 Vulkan을 부르지 않고 버린다
     if (_deviceLost) {
         os_log_debug(VVMetalLog(), "vulkan backend released after device loss (device and instance left to process exit)");
         return;

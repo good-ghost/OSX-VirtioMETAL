@@ -169,6 +169,7 @@ static NSError *encodingError(NSString *reason)
 
 - (void)commit
 {
+    const uint64_t commitStarted = VVMetalMeasureNow();
     [_condition lock];
     if (_committed) {
         [_condition unlock];
@@ -192,6 +193,9 @@ static NSError *encodingError(NSString *reason)
         [_queue commandBufferEnqueued:self];
     }
     [_queue commandBufferCommitted:self];
+    if (commitStarted != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureCommit, VVMetalMeasureNow() - commitStarted, 0);
+    }
 }
 
 // 큐가 순서대로 부른다(앞의 버퍼가 모두 커밋됐을 때). 처리기는 큐의 직렬 큐에서 부르므로 scheduled가 completed보다 먼저다.
@@ -222,8 +226,12 @@ static NSError *encodingError(NSString *reason)
     }
     [_queue.submitter submit:_recording != nil ? _recording.commandBuffer : VK_NULL_HANDLE
                   completion:^(VkResult result) {
+                      const uint64_t notified = VVMetalMeasureNow();
                       dispatch_async(handlerQueue, ^{
                           [buffer finishWithResult:result];
+                          if (notified != 0) {
+                              VVMetalMeasureAdd(VVMetalMeasureDeliver, VVMetalMeasureNow() - notified, 0);
+                          }
                       });
                   }];
 }

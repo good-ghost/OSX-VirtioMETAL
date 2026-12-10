@@ -254,6 +254,7 @@ sudo shutdown -r now
 | 디스플레이 잠자기 | 지원. 잠자기 동안 호스트 창에 "Display output is not active."가 보이고 키 입력으로 돌아옵니다 (WI-4.002) |
 | Metal·투명 효과 | 없습니다. 2D 프레임버퍼 드라이버라 Metal 장치가 생기지 않습니다. Sequoia 같은 Metal 배경은 단색으로 대체되고 메뉴 막대·Dock은 불투명합니다 (Q-12, WI-5.007). 개발 중인 Metal 드라이버는 시험용 VM에서 허용한 프로세스에만 장치를 보입니다(§10, [METAL.md](METAL.md)) |
 | 녹화 | 게스트 `screencapture -V`가 실패합니다. 화면 녹화는 호스트에서 합니다 |
+| 부팅 중 깜박임 | 진행 막대가 10~15%쯤 찼을 때 드라이버가 화면을 넘겨받으며 약 0.7초 동안 Apple 로고와 진행 막대가 사라졌다 다시 나타납니다. 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 부트 화면을 복사하면 로고 뒤에 빨간 사각형이 보였기 때문에 첫 화면을 검게 엽니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.9, WI-26.001·002, METAL-ANALYSIS MA-99·100) |
 | 창 최소화 애니메이션 | 2560×1600 HiDPI에서 최소화(Genie)가 3~10초 걸리고 끊겨 보입니다. Metal이 없어 WindowServer가 CPU로 그리기 때문입니다. 1280×800 1:1에서는 IONDRV와 비슷한 1~3초. 우회: 1:1 모드 또는 Dock 최소화 효과 "크기 조절" |
 
 ## 9. config.plist 백업 목록
@@ -312,7 +313,7 @@ scripts/build-bundle.sh release
 sudo scripts/metal-bundle.sh install
 ```
 
-- 시험용 VM(`VVDeviceFeatures` 값)과 SIP 파일 시스템 보호 해제를 확인한 뒤에만 설치합니다. 원본 VM에서는 멈춥니다.
+- 시험용 VM(`VVDeviceFeatures` 값)과 SIP 파일 시스템 보호 해제를 확인한 뒤에만 설치합니다. 원본 VM에서는 멈춥니다. 배포 묶음(§11) 안의 `metal-bundle.sh`는 옆의 번들을 설치하고, 개발용 feature 값 대신 macOS `24H241`, 이 드라이버가 붙어 있음, SIP 파일 시스템 보호 해제를 확인합니다.
 - 이미 설치된 번들이 있으면 `/Library/Application Support/VirtioMetal/previous`에 이전 판으로 보관합니다.
 - 실행 중인 프로세스는 옛 번들을 계속 쓰고 새로 시작하는 프로세스부터 적용됩니다. WindowServer를 포함한 모든 프로세스에 적용하려면 재부팅합니다.
 - 번들은 Metal을 쓰는 거의 모든 GUI 프로세스에 로드됩니다(MA-16). 허용되지 않은 프로세스에서는 진입 클래스가 `+allocWithZone:`에서 바로 `nil`을 돌려주므로 장치가 생기지 않습니다(MA-18, REQ-094). 이 조건을 바꾼 번들은 재부팅 전에 `VVMETAL_ENABLE` 없이 실행한 시험 프로세스에서 장치 0개인지 먼저 확인합니다.
@@ -345,6 +346,7 @@ sudo scripts/metal-bundle.sh purge
 - `rollback`: 보관한 이전 판으로 되돌립니다. 이전 판이 없으면 제거만 합니다.
 - `remove`: `/Library/GPUBundles/VirtioMetal.bundle`을 지웁니다. 이전 판 보관본은 남깁니다.
 - `purge`: 번들과 보관 폴더(`/Library/Application Support/VirtioMetal`)를 모두 지워 설치 전 상태로 되돌립니다.
+- `remove`·`purge`는 sudo만 확인합니다(WI-26.010). 드라이버를 끈 부팅(`-vvideooff`)에서도 지울 수 있습니다.
 - 어느 쪽이든 새로 시작하는 프로세스부터 적용되고, 모든 프로세스에 적용하려면 재부팅합니다.
 - 시험 기록(2026-12-04 overlay, 0.10.0, `vvideo_3d=1 vvideo_metal=1`): 설치 직후 새 프로세스에 번들 로드·장치 0개, 설치한 채 재부팅해도 로그인·WindowServer 정상·새 충돌 보고서 없음, 재설치(이전 판 보관) → `rollback` → `remove` → `purge` 뒤 재부팅하면 `tests/metal/p11-bundle-state.sh` 출력이 설치 전과 같음(폴더 수정 시각만 다름).
 - Metal 서비스까지 끄려면 boot-args에서 `vvideo_metal=1`을 빼고 재부팅합니다(§5.1). 그러면 번들이 남아 있어도 로드되지 않고 0.9.3과 같이 동작합니다(NFR-018, 2026-12-05 번들을 설치한 채·제거한 채 확인, METAL-ANALYSIS MA-48).
@@ -375,3 +377,15 @@ sudo scripts/metal-bundle.sh purge
 - **Recovery는 이 시험 환경에서 쓰지 않습니다**(2026-12-05 사용자 결정 "Recovery 제외"). OpenCore 부팅 화면에서 Recovery를 고르면 Apple 로고와 진행 막대에서 멈췄습니다. Recovery에도 NdrvBlocker가 주입되고 VirtioVGA(보조 kernel collection)는 로드되지 않아 화면 드라이버가 없기 때문으로 추정합니다(확인하지 않음).
 - OpenCore 부팅 화면에서는 boot-args를 바꿀 수 없습니다. boot-args와 SIP는 부팅 때마다 `config.plist`의 값으로 NVRAM에 다시 쓰이고(NVRAM > Delete), `Misc > Tools`가 비어 있어 OpenShell도 고를 수 없습니다.
 - macOS에서 `sudo nvram boot-args=…`는 NVRAM 보호 때문에 `(iokit/common) not permitted`로 실패합니다(2026-12-06, SIP 0x203). SSH로 바꿀 때도 `config.plist`를 고칩니다(위 `p10-overlay.sh args` 또는 §5.1).
+
+## 11. 배포 묶음 (WI-26.010)
+
+```bash
+packaging/make-dist.sh
+```
+
+- 결과: `build/dist/OSX-VirtioMETAL-<버전>/`와 같은 이름의 `.zip`, `.zip.sha256`. 묶음에는 패키지(`VirtioVGA-<버전>.pkg`), `VirtioMetal.bundle`, `metal-bundle.sh`(배포 모드), 설치 안내 `README-INSTALL.md`·`.en.md`(`packaging/dist/`, 버전을 넣음), `LICENSE`, `THIRD-PARTY-NOTICES.txt`, 파일별 `SHA256SUMS`가 들어갑니다.
+- 번들 release 빌드와 패키지 빌드(커널 빌드·단위 테스트 포함)를 새로 합니다. `--no-build`는 이미 만든 결과를 씁니다.
+- 검사: 번들 서명, Apple 셰이더·비트코드·디버그 기호 파일(`.metallib` `.air` `.bc` `.dSYM`) 없음, 묶음과 펼친 패키지 안 모든 파일에 이 머신의 사용자 이름·홈 경로·호스트 이름 없음. 하나라도 걸리면 종료 코드 1로 묶음을 만들지 않습니다.
+- 공개 릴리스에 첨부하지 않습니다(WI-26.009 결정 "소스만 유지", REQUIREMENT v4.10). 묶음은 만들어 시험만 합니다.
+- 2026-12-09 시험: 시험 VM 사본에서 개발판을 지운 뒤 묶음과 안내만으로 드라이버(패키지, `opencore-setup.sh`)와 Metal 번들(SIP 0x203, boot-args, `metal-bundle.sh install`)을 설치해 전체 회귀 실패 0, 안내대로 제거해 kext·번들·지원 폴더·설정 패널·에이전트·패키지 기록이 모두 지워짐. 끝나고 사본으로 되돌림.

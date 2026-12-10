@@ -525,6 +525,58 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     _samplers[stage][index] = (VVMetalSamplerState *)sampler;
 }
 
+#ifdef VV_DEBUG
+// 조사용(WI-26.001): 요청된 이름 조각(VVMetalTraceRequestedNames)이 든 파이프라인의 그리기마다, 묶인 조각 버퍼의 앞부분을
+// float로, 조각 텍스처의 형식·크기를 남긴다. 처음 몇 번만 남긴다(로그 폭주 방지).
+- (void)traceRequestedDraw:(const char *)command
+{
+    static const NSUInteger kMaxLoggedDraws = 16;
+    // os_log 한 줄은 약 1 KB에서 잘리므로 버퍼마다 한 줄로, float 64개(256바이트)씩 나눠 남긴다
+    static const NSUInteger kMaxLoggedBytes = 512;
+    static const NSUInteger kBytesPerLine = 256;
+    static NSUInteger logged;
+    NSString *names = VVMetalTraceRequestedNames();
+    if (names == nil || ![_pipeline.traceName containsString:names] || logged >= kMaxLoggedDraws) {
+        return;
+    }
+    const NSUInteger draw = logged++;
+    VVMetalTraceTimeline([NSString stringWithFormat:@"draw#%lu %s %@ @%ux%u", (unsigned long)draw, command, _pipeline.traceName,
+                                                    _renderArea.extent.width, _renderArea.extent.height]);
+    for (NSUInteger i = 0; i < kMaxBuffers; i++) {
+        VVMetalBuffer *buffer = _buffers[VVMetalStageFragment][i];
+        if (buffer == nil) {
+            continue;
+        }
+        const uint8_t *base = buffer.contents;
+        const NSUInteger offset = _offsets[VVMetalStageFragment][i];
+        if (base == NULL || offset >= buffer.length) {
+            VVMetalTraceTimeline([NSString stringWithFormat:@"draw#%lu fb%lu (no contents)", (unsigned long)draw, (unsigned long)i]);
+            continue;
+        }
+        const NSUInteger length = MIN(buffer.length - offset, kMaxLoggedBytes);
+        for (NSUInteger start = 0; start < length; start += kBytesPerLine) {
+            NSMutableString *line = [NSMutableString stringWithFormat:@"draw#%lu fb%lu off=%lu +%lu:", (unsigned long)draw, (unsigned long)i,
+                                                                      (unsigned long)offset, (unsigned long)start];
+            for (NSUInteger j = start; j + 4 <= MIN(length, start + kBytesPerLine); j += 4) {
+                float value;
+                memcpy(&value, base + offset + j, sizeof value);
+                [line appendFormat:@" %g", value];
+            }
+            VVMetalTraceTimeline(line);
+        }
+    }
+    for (NSUInteger i = 0; i < kMaxTextures; i++) {
+        VVMetalTexture *texture = _textures[VVMetalStageFragment][i];
+        if (texture != nil) {
+            VVMetalTraceTimeline([NSString stringWithFormat:@"draw#%lu ft%lu format=%lu %lux%lu usage=0x%lx iosurface=%d", (unsigned long)draw,
+                                                            (unsigned long)i, (unsigned long)texture.pixelFormat,
+                                                            (unsigned long)texture.width, (unsigned long)texture.height,
+                                                            (unsigned long)texture.usage, texture.iosurface != NULL]);
+        }
+    }
+}
+#endif
+
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     [self setBuffer:buffer offset:offset atIndex:index stage:VVMetalStageVertex command:"setVertexBuffer"];
@@ -757,6 +809,7 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
 #ifdef VV_DEBUG
     // 대상 크기를 붙여 같은 파이프라인이 어느 표면에 그렸는지 나눈다(WI-22.001)
     VVMetalTraceDraw([NSString stringWithFormat:@"%@ @%ux%u", _pipeline.traceName, _renderArea.extent.width, _renderArea.extent.height]);
+    [self traceRequestedDraw:command];
 #endif
     if (_checkedPipeline != _pipeline) {
         NSString *mismatch = [_pipeline mismatchWithColorFormats:_colorFormats count:_colorCount depth:_depthFormat stencil:_stencilFormat];

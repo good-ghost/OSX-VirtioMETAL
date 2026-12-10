@@ -11,6 +11,8 @@
 //   기대: IOSurface = 빨강 바탕 + 왼쪽 위 초록. 앞 결과가 사라지면 바탕이 파랑이다.
 //   모드 wait는 A가 끝난 뒤 B를 인코딩(대조군), nowait는 A를 커밋한 직후 B를 인코딩, twotex는 nowait와 같되 B가 같은 IOSurface를
 //   감싼 다른 텍스처를 씀(WI-20.001: 같은 IOSurface의 텍스처는 이미지 하나를 나눔).
+//   모드 cpuedit(WI-26.005)는 A가 끝난 뒤 CPU가 IOSurface 아래 절반을 노랑으로 칠하고 B를 인코딩한다. 번들은 IOSurface seed가
+//   그대로면 올리기를 건너뛰므로, CPU가 고친 뒤에는 반드시 다시 올려야 노랑이 남는다(기대: 왼쪽 위 초록, 아래 절반 노랑, 나머지 빨강).
 //
 // 사용: VVMETAL_ENABLE=1 mtlsurfaceseq [반복 수]   (기본 20)
 // 종료 코드: 0 = 모든 모드가 기대와 같음, 1 = 어긋난 회차 있음, 2 = 장치 없음·사용법 오류.
@@ -86,6 +88,43 @@ static BOOL inspect(IOSurfaceRef surface, long *redBackground, long *blueBackgro
     return greenOK;
 }
 
+// 아래 절반(y >= kSize/2)을 노랑으로 칠한다(CPU 쓰기, 쓰기 잠금).
+static void paintBottomYellow(IOSurfaceRef surface)
+{
+    IOSurfaceLock(surface, 0, NULL);
+    const size_t row = IOSurfaceGetBytesPerRow(surface);
+    for (int y = kSize / 2; y < kSize; y++) {
+        Pixel *line = (Pixel *)((uint8_t *)IOSurfaceGetBaseAddress(surface) + y * row);
+        for (int x = 0; x < kSize; x++) {
+            line[x] = (Pixel){0, 255, 255, 255};  // BGRA 노랑
+        }
+    }
+    IOSurfaceUnlock(surface, 0, NULL);
+}
+
+// cpuedit 기대값: 왼쪽 위 초록, 아래 절반 노랑, 오른쪽 위 빨강.
+static BOOL inspectCPUEdit(IOSurfaceRef surface)
+{
+    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+    const size_t row = IOSurfaceGetBytesPerRow(surface);
+    BOOL ok = YES;
+    for (int y = 0; ok && y < kSize; y++) {
+        const Pixel *line = (const Pixel *)((const uint8_t *)IOSurfaceGetBaseAddress(surface) + y * row);
+        for (int x = 0; ok && x < kSize; x++) {
+            const Pixel p = line[x];
+            if (y >= kSize / 2) {
+                ok = p.r == 255 && p.g == 255 && p.b == 0;
+            } else if (x < kSize / 2) {
+                ok = p.g == 255 && p.r == 0 && p.b == 0;
+            } else {
+                ok = p.r == 255 && p.g == 0 && p.b == 0;
+            }
+        }
+    }
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    return ok;
+}
+
 static MTLRenderPassDescriptor *pass(id<MTLTexture> texture, MTLLoadAction load)
 {
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -121,6 +160,27 @@ static BOOL round_(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> green, 
     const BOOL greenOK = inspect(surface, &red, blue);
     const long background = kSize * kSize - (kSize / 2) * (kSize / 2);
     return a.status == MTLCommandBufferStatusCompleted && b.status == MTLCommandBufferStatusCompleted && greenOK && red == background;
+}
+
+// cpuedit 한 회차(WI-26.005). 기대와 같으면 YES.
+static BOOL cpuEditRound(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> green, id<MTLTexture> texture, IOSurfaceRef surface)
+{
+    fillSurface(surface, (Pixel){255, 0, 0, 255});  // 파랑
+    id<MTLCommandBuffer> a = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [a renderCommandEncoderWithDescriptor:pass(texture, MTLLoadActionClear)];
+    [e endEncoding];
+    [a commit];
+    [a waitUntilCompleted];
+    paintBottomYellow(surface);
+    id<MTLCommandBuffer> b = [queue commandBuffer];
+    e = [b renderCommandEncoderWithDescriptor:pass(texture, MTLLoadActionLoad)];
+    [e setRenderPipelineState:green];
+    [e setScissorRect:(MTLScissorRect){0, 0, kSize / 2, kSize / 2}];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    [b commit];
+    [b waitUntilCompleted];
+    return a.status == MTLCommandBufferStatusCompleted && b.status == MTLCommandBufferStatusCompleted && inspectCPUEdit(surface);
 }
 
 int main(int argc, char **argv)
@@ -179,6 +239,12 @@ int main(int argc, char **argv)
                    wrong, rounds, blueRounds);
             failures += wrong > 0;
         }
+        long wrongEdit = 0;
+        for (long r = 0; r < rounds; r++) {
+            wrongEdit += !cpuEditRound(queue, green, texture, surface);
+        }
+        printf("cpuedit: %ld of %ld rounds wrong (a CPU write between command buffers must be uploaded)\n", wrongEdit, rounds);
+        failures += wrongEdit > 0;
         CFRelease(surface);
         printf("failures=%d\n", failures);
         return failures == 0 ? 0 : 1;

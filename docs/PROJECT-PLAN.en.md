@@ -47,7 +47,8 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P23   | WindowServer compositing stage 9: display output path investigation | 6 | 4 | 279.5 | **M9i**: set the implementation scope and effort from the display output path investigation and decide the next stage together with the stability preview — done (2026-12-08, no way to implement the display output path within NFR-020, modal contents fixed by the alignment answer, decision A: finish M9 with the current state) |
 | P24   | WindowServer compositing wrap-up: stability and defect cleanup | 6 | 5 | 284.5 | **M9**: judge the current WindowServer compositing with AC-19, 21, 22 and decide distribution, real use (Q-06, Q-27) and the next stage — done (2026-12-08, AC-19, 21, 22 passed, M9 partially achieved, decisions: v0.11.0, M7 default, settings pane and recovery script) |
 | P25   | Wrap-up: settings pane, recovery script, release | 7 | 6.5 | 291.0 | **v0.11.0**: add the settings pane, recovery script and agent display name, then `main` merge and `v0.11.0` — done (2026-12-08, `v0.11.0`, with license notices, source made public, GitHub release) |
-| Total |                      | 167   | 291.0   |       |                                            |
+| P26   | Deferred items: boot logo, performance, shaders, binary release | 13 | 17.0 | 308.0 | **v0.12.0**: boot logo fix, performance measurement and improvements, shader features in use, distribution bundle (attaching is the user's decision), then `main` merge and `v0.12.0`. WI-26.007 and 008 cancelled (4 man-days, user decision 2026-12-09) — done (2026-12-10, `v0.12.0`, mode switch GPU average 26.6 → 1.6 ms, no binary release) |
+| Total |                      | 180   | 308.0   |       |                                            |
 
 ## 3. Working rules
 
@@ -890,6 +891,53 @@ The wrap-up stage from the M9 verdict (2026-12-08, REQUIREMENT v4.5, v4.6). Real
   - 2026-12-08: Created the public repository `good-ghost/OSX-VirtioMETAL` with a new history and the `v0.11.0` tag. The public copy is made with `scripts/export-public.py`; the pre-export check replaced the real MAC and ROM values in MACOS-PATCH with example values. Wiki and Projects turned off, topics added, private vulnerability reporting turned on (user)
   - 2026-12-08: Added SECURITY.md (ko/en) and pushed it to the public repository's `main` (1 commit after the tag). Published the GitHub release `OSX-VirtioMETAL 0.11.0` with notes only (no binaries, Latest)
 
+### P26. Deferred items: boot logo, performance, shaders, binary release
+
+This phase handles the boot logo, remaining shaders and performance work deferred at the M9 verdict, plus the binary release preparation left after the source was made public (REQUIREMENT v4.7), in one phase (user choice on 2026-12-08, REQUIREMENT v4.8). The four tracks do not wait on each other, and the phase ends with an integrated retest and `v0.12.0` (**v0.12.0**). Whether binaries are attached to the release is decided by the user in WI-26.009. Details in phases/PHASE-PLAN-26.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [X]    | WI-26.001 | Reproduce the boot logo defect and find its cause | 1 |
+| [X]    | WI-26.002 | Fix the boot logo and retest | 1 |
+| [X]    | WI-26.003 | Performance baseline (measurement that can be turned on in release, v0.11.0 baseline) | 1 |
+| [X]    | WI-26.004 | Performance: command buffer gaps | 2 |
+| [X]    | WI-26.005 | Performance: upload and readback copies | 2 |
+| [X]    | WI-26.006 | Shader feature survey (actual use counts, Vulkan mapping, device support) | 0.5 |
+| [-]    | WI-26.007 | ~~Converter: framebuffer fetch and attachment reads~~ (cancelled) | 2 |
+| [-]    | WI-26.008 | ~~Converter: other features in use~~ (cancelled) | 2 |
+| [X]    | WI-26.009 | Binary release decision material (R-15, R-21, user decision) | 1 |
+| [X]    | WI-26.010 | Distribution bundle and install guide | 1.5 |
+| [X]    | WI-26.011 | Integrated retest | 1.5 |
+| [X]    | WI-26.012 | Release: 0.12.0, `main` merge, `v0.12.0`, public repository | 0.5 |
+| [X]    | WI-26.013 | Buffer memory pool size classes (added in WI-26.011) | 1 |
+
+- WI-26.001
+  - [X] When and where the red rectangle appears and what the bundle processed at that time are recorded, and the cause (or cause candidates and their evidence) is in METAL-ANALYSIS (REQ-110, NFR-025) — 2026-12-09: the cause is not the Metal bundle but this repository's kernel driver taking over the screen during boot (METAL-ANALYSIS MA-99). Host screen recordings measured the logo image rectangle at (243, 0, 0) and a cyan progress bar for 0.7 to 0.9 seconds at about 10 to 15% of the bar. It appears with the switch on, with the switch on and the bundle refusing WindowServer, with AMFI off only and in M7, and not with the driver off (`-vvideooff`). The bundle was idle at that time. The investigation confirmed the logo image path (new `mtlcarender gray` scenes) and the color conversion shader of the boot window (run on the host RADV) are correct. Cause candidate: in the gap between the driver's first control command and its first SET_SCANOUT, QEMU shows a screen that reads the pixel X byte as red (not confirmed). The debug bundle keeps gate-file switches for investigation (boot screen dump, shader bitcode and draw input records, refusing WindowServer). End state M7, 0 regression failures with the release bundle
+- WI-26.002
+  - [X] Host screen recordings of M7 and switch-on boots show no red frame, and kernel unit tests and M7 regressions have 0 failures. If it cannot be fixed, the evidence and the user decision are recorded (after WI-26.001 the place to fix moved to the kernel driver's screen takeover) (REQ-110, NFR-025) — 2026-12-09: the boot screen copy is dropped and the first scanout opens with a black screen (user instruction, REQ-035 v4.9, METAL-ANALYSIS MA-100). In the QEMU 10.0 source the display switches from VGA to virtio-gpu at the first SET_SCANOUT, and the red frame was the host showing the copied boot screen differently for about 0.7 seconds right after it. Filling the X byte (our screen, VGA memory) and the B8G8R8A8 format had no effect and were reverted. M7 boot recording: 0 red frames, the logo and progress bar disappear for 0.7 seconds and reappear. Timestamps since boot (`t=<ms>`) added to the driver log. The flicker is recorded in INSTALL §8 and the red rectangle sentence is removed from METAL §8 and the settings pane help (pane rendered in Korean/English, light/dark). End state M7: 164 kernel unit tests, 0 failures in all regressions (a transient Vulkan init failure on the first run right after login is recorded in MA-100)
+- WI-26.003
+  - [X] Measurement can be turned on and off in the release bundle (no records when off), and the procedure and v0.11.0 baseline are in METAL-ANALYSIS (NFR-026) — 2026-12-09: measurement can be turned on in release (`VVMETAL_MEASURE=1` or the gate file `/private/var/tmp/vvmetal-measure`, 0 `timing` lines when off), counts per range added for GPU time and completion gaps. Summary `scripts/metal-timing.py`, procedures `tests/metal/perf-apps.sh` and `tests/metal/perf-ws.sh`. Cost: the same run time off and on (`mtlrender` 6.42/6.42 s etc.). Baseline (METAL-ANALYSIS MA-101): allowed apps average 4 to 6 ms of GPU time with 0 over a frame, WindowServer idle 2.2 ms GPU and 1.7% CPU, window move 24.8 ms average with 26% over, mode switches 26.6 ms with 27% over (clustered at 50 to 100 ms), 0 stale uploads. Measurement documented in METAL §5. End state M7, 0 failures in all regressions
+- WI-26.004
+  - [X] The changes and before and after values (gap distribution, rate of GPU work over one frame, WindowServer CPU) are recorded, nothing got worse and regressions have 0 failures (NFR-026) — 2026-12-09: the delay was split and the cause found: GPU time in WindowServer mode switches clustered at 50 to 100 ms because 275 buffer releases (mapped memory release, T-12) each blocked for 105 ms on average (METAL-ANALYSIS MA-102). Host-visible buffer memory is now allocated in power-of-two classes, kept in a pool (cap 64 MiB) on release and reused (zero-filled, emptied on window quota failure, released before backend teardown). 10 mode switches: GPU average 30.1 → 1.5 ms, over a frame 31% → 0.7%, buffer releases 275 → 9. Allowed app `mtlcompute` 64.4 → 7.3 s, other GPU averages unchanged. Idle WindowServer CPU 1.7 → 1.4%. The window move phase had too few submissions to compare (recorded). Measurements added (commit, submit, service, deliver, depth, free, imagefree); `mtlbuffer` compares after emptying the pool and tests zero fill. METAL §4 and METAL-DESIGN updated. End state M7, 0 failures in all regressions
+- WI-26.005
+  - [X] Before and after copy counts and bytes are recorded, all allowed-app scenes match the reference, WindowServer has 0 stale uploads and regressions have 0 failures (NFR-026) — 2026-12-09: uploads are skipped when the IOSurface seed is unchanged since the image last matched (METAL-ANALYSIS MA-103, METAL-DESIGN). A test with CPU edits in between (cpuedit) added to `mtlsurfaceseq`; both the old and new bundle pass. WindowServer, 10 mode switches: uploads 315 (249 MiB) → 117 (69 MiB, 84 skipped), 0 stale uploads, GPU average unchanged at 1.5 ms, no display problems (user). Writebacks are not reduced since another process may read them. End state M7, 0 failures in all regressions
+- WI-26.006
+  - [X] Use counts per feature, the Vulkan mapping and device support, and the list to implement are in METAL-ANALYSIS (REQ-111, 118) — 2026-12-09: unsupported feature use counts (METAL-ANALYSIS MA-104): 161 QuartzCore and 37 SkyLight functions extracted with the new tool `mtlfuncdump` and converted (130 and 25 converted); framebuffer fetch 11, imageblocks 13, SIMD-group index 1, non-constant offsets 2. 0 conversion failures in WindowServer at run time (five switch-on boots), and the device answers no for every GPU family, so QuartzCore does not choose these paths. Vulkan mapping: framebuffer fetch → `VK_KHR_dynamic_rendering_local_read` (host and Venus support it), SIMD-group index → `SubgroupId`, no equivalent for imageblocks. List to implement: nothing used at run time → WI-26.007 and 008 await the user's decision
+- WI-26.007
+  - [-] ~~Test shaders pass conversion and `spirv-val`, allowed-app results match the reference, and the Linux converter tests and regressions have 0 failures (or the reason for cancelling if unused) (REQ-111, 118, NFR-019)~~ — **Cancelled (user decision 2026-12-09)**: framebuffer fetch is not used at run time (METAL-ANALYSIS MA-104)
+- WI-26.008
+  - [-] ~~Tests pass for every added feature, the before and after QuartzCore default library conversion counts are recorded, and the Linux converter tests and regressions have 0 failures (REQ-111, 118, NFR-019)~~ — **Cancelled (user decision 2026-12-09)**: none of the features to add is used at run time (MA-104)
+- WI-26.009
+  - [X] The decision material (`work-items/WI-26.009-binary-release-decision.md`) exists and the user decision is recorded with the date (REQ-124, Q-06, R-15, R-21) — 2026-12-09: decision material `work-items/WI-26.009-binary-release-decision.md` (R-15 Venera header reading record, no expert check yet; R-21 analysis principles; binary contents checked: only our code plus Mesa and LLVM, no Apple code or shaders, notices included; how similar projects distribute; options A, B, C). User decision "A. keep source only": no binaries attached to releases (REQUIREMENT v4.10). The distribution bundle (WI-26.010) is built and tested but not attached
+- WI-26.010
+  - [X] The bundle script produces the bundle and sha256 (exit code 0), the checks find nothing, and the bundle and guide alone install and uninstall on a test VM copy (REQ-124) — 2026-12-09: `packaging/make-dist.sh` (bundle, per-file SHA256SUMS, zip and sha256), install guides `packaging/dist/README-INSTALL.md` and `.en.md`, distribution mode of `metal-bundle.sh` (the bundle next to it, checks for 24H241, the driver and SIP; remove and purge need only sudo). Checks passed (bundle signature; no `.metallib` `.air` `.bc` `.dSYM`; no user name, home or host name in the bundle or expanded package); planting the home path made it fail with exit code 1. On a test VM copy (`pre-wi26010`), after removing the development install, the driver and Metal bundle were installed from the bundle and guide alone with 0 failures in all regressions, removing them as the guide says deleted everything, and the copy was restored. INSTALL §10 and §11, CLAUDE.md. Not attached to public releases (WI-26.009)
+- WI-26.011
+  - [X] 0 failures in all regressions, no panic, WindowServer crash or red boot logo frame with the switch on (black first scanout, WI-26.002), performance no worse than the v0.11.0 baseline, and the end state the same as M7 (AC-19, 21, 22, NFR-025, 026) — 2026-12-10: after installing the release build (164 unit tests, converter 34 kernels and 28 render), with the switch on: 0 red boot logo frames (recording), login, `perf-ws.sh all`, 20 mode switches, 3 sleeps, no panic or WindowServer crash, GPU average 1.5 to 1.6 ms with 0.3 to 0.8% over a frame (v0.11.0: 26.6 ms, 27%), 0 stale uploads. The first measurement found a buffer pool regression (at large HiDPI modes mapping failures could not be recovered and 5 command buffers were not submitted); after fixing it in WI-26.013 a new measurement recovered all of them. End state M7, 0 failures in all regressions (METAL-ANALYSIS MA-105, 106)
+- WI-26.012
+  - [X] Regressions pass with the 0.12.0 build, `main` and `v0.12.0` are in the development and public repositories, and the public release follows the WI-26.009 decision (REQ-124) — 2026-12-10: kext and helper kext `Info.plist` 0.12.0 (bundle, settings pane, package and distribution bundle follow). 164 kernel unit tests and the Linux converter (build, 34 kernels, 28 render) pass. Installed `VirtioVGA-0.12.0.pkg` and the bundle and restarted: kext 0.12.0 loaded, 0 failures in all regressions. Distribution bundle 0.12.0 passes its checks (not attached). After user confirmation ("proceed with everything" (전부 진행)): `main` fast-forward merge and annotated tag `v0.12.0`; public repository with the public copy, tag `v0.12.0` and a GitHub release (notes only, no binaries, WI-26.009). The OpenCore helper kext source did not change, so the older copy (0.9.0) in the EFI was kept
+- WI-26.013
+  - [X] At large HiDPI modes every mapping failure recovers with 0 unsubmitted command buffers, GPU time stays at the WI-26.004 level, and regressions have 0 failures (NFR-026, REQ-102) — 2026-12-10: buffer memory pool classes changed from powers of two to eight steps per octave (growth under 12.5%), minimum 4 KiB. In the same measurement all 6 mapping failures recovered with 0 unsubmitted, GPU average unchanged (1.5 ms), 0 failures in allowed-app regressions (METAL-ANALYSIS MA-105, METAL-DESIGN)
+
 ## 5. Requirements traceability
 
 Requirements marked `W` (excluded from this scope) have no WI.
@@ -925,7 +973,7 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-032  | M    | WI-2.007                        |
 | REQ-033  | S    | WI-4.004                        |
 | REQ-034  | M    | WI-3.002                        |
-| REQ-035  | S    | WI-2.009                        |
+| REQ-035  | S    | WI-2.009, WI-26.002             |
 | REQ-036  | M    | WI-2.003, WI-3.001              |
 | REQ-040  | M    | WI-3.001                        |
 | REQ-041  | S    | WI-3.004                        |
@@ -973,20 +1021,21 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-101  | M    | WI-12.007, WI-11.007, WI-13.002b, WI-18.001 |
 | REQ-102  | M    | WI-10.003, WI-13.002 |
 | REQ-103  | S    | WI-11.008 |
-| REQ-110  | S    | WI-14.004, WI-14.007, WI-14.008, WI-14.009, WI-15.007, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.001, WI-22.004, WI-23.001, WI-23.003, WI-24.001, WI-24.002, WI-24.003 (first screen MA-74, defect fixes in P19 to P22, display output path investigation in P23, stability and verdict in P24) |
-| REQ-111  | M    | WI-14.003, WI-14.007, WI-15.006, WI-16.004, WI-17.004, WI-18.002, WI-19.002, WI-20.003, WI-20.007, WI-21.002, WI-21.003, WI-22.001, WI-22.002 |
+| REQ-110  | S    | WI-14.004, WI-14.007, WI-14.008, WI-14.009, WI-15.007, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.001, WI-22.004, WI-23.001, WI-23.003, WI-24.001, WI-24.002, WI-24.003, WI-26.001, WI-26.002, WI-26.011 (first screen MA-74, defect fixes in P19 to P22, display output path investigation in P23, stability and verdict in P24) |
+| REQ-111  | M    | WI-14.003, WI-14.007, WI-15.006, WI-16.004, WI-17.004, WI-18.002, WI-19.002, WI-20.003, WI-20.007, WI-21.002, WI-21.003, WI-22.001, WI-22.002, WI-26.006, WI-26.007, WI-26.008 |
 | REQ-112  | M    | WI-14.003, WI-14.005, WI-14.007, WI-15.002, WI-15.003, WI-19.001, WI-20.001, WI-20.006, WI-21.002, WI-21.003, WI-22.001, WI-22.002, WI-22.003, WI-23.006 |
 | REQ-113  | S    | WI-14.003, WI-14.007, WI-15.003 (drawable textures), display after the M9b decision |
 | REQ-114  | W    | (excluded; stage after M7) |
 | REQ-115  | M    | WI-14.003, WI-14.004, WI-14.005, WI-14.005b, WI-14.006, WI-14.008, WI-23.001, WI-23.002 |
 | REQ-116  | M    | WI-14.002, WI-23.002, WI-24.003, WI-24.005 |
 | REQ-117  | M    | WI-14.001, WI-14.004, WI-24.004 |
-| REQ-118  | M    | WI-14.006 (scope table), WI-15.004, WI-15.005, WI-16.001, WI-16.002, WI-16.003, WI-17.001, WI-17.002, WI-17.003 |
+| REQ-118  | M    | WI-14.006 (scope table), WI-15.004, WI-15.005, WI-16.001, WI-16.002, WI-16.003, WI-17.001, WI-17.002, WI-17.003, WI-26.006, WI-26.007, WI-26.008 |
 | REQ-119  | S    | WI-14.003, WI-14.004, WI-14.007 |
 | REQ-120  | C    | WI-14.007 (only what WindowServer needs, in the decision material) |
 | REQ-121  | S    | WI-25.001, WI-25.002, WI-25.005, WI-25.006 |
 | REQ-122  | S    | WI-25.003, WI-25.005, WI-25.006 |
 | REQ-123  | S    | WI-25.004, WI-25.005 |
+| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012 |
 | NFR-001  |      | WI-4.003, WI-5.001              |
 | NFR-002  |      | WI-5.002                        |
 | NFR-003  |      | WI-5.003                        |
@@ -1005,14 +1054,14 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | NFR-016  |      | WI-8.004                        |
 | NFR-017  |      | WI-7.008, WI-8.004              |
 | NFR-018  |      | WI-10.004, WI-13.003 |
-| NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001 |
+| NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001, WI-26.007, WI-26.008 |
 | NFR-020  |      | WI-9.001, WI-14.005b, WI-23.002, WI-23.003 |
 | NFR-021  |      | WI-9.005, WI-12.001, WI-12.001b |
 | NFR-022  |      | WI-11.002 |
 | NFR-023  |      | WI-13.003 |
 | NFR-024  |      | WI-12.001 |
-| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005 |
-| NFR-026  |      | WI-14.004, WI-14.007, WI-14.008 |
+| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011 |
+| NFR-026  |      | WI-14.004, WI-14.007, WI-14.008, WI-26.003, WI-26.004, WI-26.005, WI-26.011, WI-26.013 |
 
 ## 6. Technical points found during planning
 

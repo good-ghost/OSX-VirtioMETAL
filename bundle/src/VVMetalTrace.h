@@ -18,6 +18,13 @@ void VVMetalTraceEvent(NSString *event);
 void VVMetalTraceTick(NSString *key);
 // 시각 기록(WI-23.001): 드문 사건(큰 IOSurface 이미지·명령 큐의 만들기와 해제)을 매번 남긴다.
 void VVMetalTraceTimeline(NSString *event);
+// 화면 표면 저장(WI-26.001): 켬 조건 부팅의 부트 로고 결함을 보려고, 문 파일 /private/var/tmp/vvmetal-dump-frames가 있을 때만
+// GPU 결과를 되돌린 큰 BGRA IOSurface를 /private/var/tmp/vvmetal-frames/에 1/4 크기 PPM으로 남긴다. 부팅 중에는 SSH로
+// 표시 파일을 바꿀 수 없어, 문 파일은 재부팅 뒤에도 남는 /private/var/tmp에 둔다. 처음 저장부터 정해진 시간·개수까지만 남긴다.
+// 이름 조각(WI-21.002·WI-26.001): 환경 변수 VVMETAL_DUMP_FUNCTIONS, 없으면 문 파일 /private/var/tmp/vvmetal-dump-functions의
+// 첫 줄. 이 조각이 이름에 든 함수는 변환에 성공해도 비트코드를 남기고, 그 함수를 쓰는 그리기는 묶인 조각 버퍼·텍스처를 남긴다.
+NSString *_Nullable VVMetalTraceRequestedNames(void);
+void VVMetalTraceDumpSurface(uint32_t surfaceID, const void *bytes, size_t width, size_t height, size_t rowBytes, uint32_t pixelFormat);
 #endif
 
 NS_ASSUME_NONNULL_END

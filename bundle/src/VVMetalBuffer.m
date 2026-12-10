@@ -1,7 +1,9 @@
 // MTLBuffer 구현 (WI-11.004, REQ-095).
 //
 // 알려진 한계(docs/VULKAN.md §5): Venus의 host-visible 메모리는 write-combine이라 CPU 읽기가 느리고(HOST_CACHED 없음),
-// 매핑한 메모리를 해제할 때 장치가 약 80~95 ms 멈춘다(T-12). 버퍼 재사용 풀은 성능 단계(NFR-023)에서 다시 본다.
+// 매핑한 메모리를 해제할 때 장치가 약 80~95 ms 멈춘다(T-12). WindowServer는 모드 전환 때 버퍼를 자주 만들고 놓아 해제마다
+// 약 100 ms씩 막혔다(METAL-ANALYSIS MA-102). 그래서 host-visible 버퍼의 메모리는 크기 단위(2의 거듭제곱)로 잡고, 해제할 때
+// 매핑한 채 풀에 넣었다가 다음 버퍼에 다시 쓴다(WI-26.004). VkBuffer는 요청한 길이 그대로 만든다(셰이더가 보는 길이 유지).
 #import "VVMetalBuffer.h"
 
 #import "VVMetalPolicy.h"
@@ -23,6 +25,126 @@ static const VkBufferUsageFlags kBufferUsage =
 // 이 프로세스에서 살아 있는 버퍼 수(디버그 로그와 시험용). 원자적으로 센다.
 static _Atomic long gLiveBuffers;
 
+// 버퍼 메모리 풀(WI-26.004). 크기 단위는 4 KiB ~ 32 MiB이고, 더 큰 버퍼는 풀에 넣지 않는다. 단위는 2의 거듭제곱 구간을
+// 8칸으로 나눈 값이다(WI-26.013): 2의 거듭제곱으로 올리면 쓰는 중인 버퍼가 최대 2배가 되어 커널의 창 몫을 일찍 채웠다
+// (큰 HiDPI 모드에서 매핑 실패를 복구하지 못함, METAL-ANALYSIS MA-105). 8칸이면 늘어나는 양이 12.5% 미만이다.
+// 쉬는 메모리 상한은 커널의 컨텍스트별 창 몫(128 MiB, MA-94)과 임시 버퍼 풀을 생각해 64 MiB로 둔다. 넘으면 지금처럼 놓는다.
+static const VkDeviceSize kPoolMinClassBytes = 4ull * 1024;  // 한 페이지
+static const VkDeviceSize kPoolMaxClassBytes = 32ull * 1024 * 1024;
+static const VkDeviceSize kPoolIdleCapBytes = 64ull * 1024 * 1024;
+static const unsigned kPoolStepsPerOctave = 8;
+
+@interface VVPooledBufferMemory : NSObject
+// 붙잡지 않는다: 백엔드는 사라지기 전에 VVMetalBufferPoolPurge로 자기 항목을 모두 꺼낸다(VVMetalVulkan dealloc).
+@property(nonatomic, unsafe_unretained) VVMetalVulkan *vulkan;
+@property(nonatomic) VkDeviceMemory memory;
+@property(nonatomic) void *contents;
+@property(nonatomic) VkDeviceSize size;
+@property(nonatomic) uint32_t typeIndex;
+@end
+
+@implementation VVPooledBufferMemory
+@end
+
+static os_unfair_lock gPoolLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<VVPooledBufferMemory *> *gPool;  // gPoolLock
+static VkDeviceSize gPoolBytes;                         // gPoolLock
+
+// 풀에 넣을 크기 단위. 풀에 넣지 않는 크기면 0.
+static VkDeviceSize poolClassBytes(VkDeviceSize size)
+{
+    if (size > kPoolMaxClassBytes) {
+        return 0;
+    }
+    if (size <= kPoolMinClassBytes) {
+        return kPoolMinClassBytes;
+    }
+    // size를 넘지 않는 가장 큰 2의 거듭제곱을 8칸으로 나눈 간격의 배수로 올린다
+    VkDeviceSize octave = kPoolMinClassBytes;
+    while (octave * 2 <= size) {
+        octave <<= 1;
+    }
+    const VkDeviceSize step = octave / kPoolStepsPerOctave;
+    return (size + step - 1) / step * step;
+}
+
+static VVPooledBufferMemory *_Nullable takePooledMemory(VVMetalVulkan *vulkan, VkDeviceSize size, uint32_t typeIndex)
+{
+    os_unfair_lock_lock(&gPoolLock);
+    VVPooledBufferMemory *found = nil;
+    for (NSUInteger i = 0; i < gPool.count; i++) {
+        VVPooledBufferMemory *entry = gPool[i];
+        if (entry.vulkan == vulkan && entry.size == size && entry.typeIndex == typeIndex) {
+            found = entry;
+            [gPool removeObjectAtIndex:i];
+            gPoolBytes -= size;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gPoolLock);
+    return found;
+}
+
+// 상한 안이면 풀에 넣고 YES. 아니면 NO(부른 쪽이 놓는다).
+static BOOL putPooledMemory(VVPooledBufferMemory *entry)
+{
+    os_unfair_lock_lock(&gPoolLock);
+    const BOOL accepted = gPoolBytes + entry.size <= kPoolIdleCapBytes;
+    if (accepted) {
+        if (gPool == nil) {
+            gPool = [NSMutableArray array];
+        }
+        [gPool addObject:entry];
+        gPoolBytes += entry.size;
+    }
+    os_unfair_lock_unlock(&gPoolLock);
+    return accepted;
+}
+
+static void releasePooledMemory(VVPooledBufferMemory *entry)
+{
+    if (entry.vulkan.deviceLost) {
+        return;  // 장치 손실 뒤에는 Vulkan을 부르지 않는다
+    }
+    const VkDevice device = entry.vulkan.device;
+    ((PFN_vkUnmapMemory)[entry.vulkan deviceProcAddr:"vkUnmapMemory"])(device, entry.memory);
+    ((PFN_vkFreeMemory)[entry.vulkan deviceProcAddr:"vkFreeMemory"])(device, entry.memory, NULL);
+}
+
+void VVMetalBufferPoolPurge(VVMetalVulkan *vulkan)
+{
+    NSMutableArray<VVPooledBufferMemory *> *purged = [NSMutableArray array];
+    os_unfair_lock_lock(&gPoolLock);
+    for (NSUInteger i = gPool.count; i > 0; i--) {
+        VVPooledBufferMemory *entry = gPool[i - 1];
+        if (entry.vulkan == vulkan) {
+            [purged addObject:entry];
+            gPoolBytes -= entry.size;
+            [gPool removeObjectAtIndex:i - 1];
+        }
+    }
+    os_unfair_lock_unlock(&gPoolLock);
+    for (VVPooledBufferMemory *entry in purged) {
+        releasePooledMemory(entry);
+    }
+}
+
+NSUInteger VVMetalBufferPoolTrim(void)
+{
+    os_unfair_lock_lock(&gPoolLock);
+    NSArray<VVPooledBufferMemory *> *entries = [gPool copy];
+    [gPool removeAllObjects];
+    gPoolBytes = 0;
+    os_unfair_lock_unlock(&gPoolLock);
+    for (VVPooledBufferMemory *entry in entries) {
+        releasePooledMemory(entry);
+    }
+    if (entries.count > 0) {
+        os_log(VVMetalLog(), "buffer: released %lu pooled buffer memory blocks", (unsigned long)entries.count);
+    }
+    return entries.count;
+}
+
 @implementation VVMetalBuffer {
     id<MTLDevice> _device;
     VVMetalVulkan *_vulkan;
@@ -42,6 +164,9 @@ static _Atomic long gLiveBuffers;
     os_unfair_lock _syncLock;
     uint64_t _syncedSerial;  // 마지막으로 복사한 기록(_syncLock)
     BOOL _counted;
+    uint32_t _memoryTypeIndex;
+    BOOL _poolable;      // 메모리가 풀 크기 단위로 잡혀 해제 때 풀에 넣을 수 있다(WI-26.004)
+    BOOL _reusedMemory;  // 풀의 메모리를 다시 썼다(앞 내용이 남아 있다)
 }
 
 static MTLStorageMode storageModeOf(MTLResourceOptions options)
@@ -105,7 +230,7 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
     if (![buffer allocateHostVisible:mode != MTLStorageModePrivate]) {
         buffer = nil;  // dealloc이 만든 데까지 해제한다
         // 매핑할 버퍼가 커널의 창 몫에 막혔을 수 있다(WI-24.001, MA-94). 쉬는 임시 버퍼를 내놓고 한 번만 다시 해 본다.
-        if (mode == MTLStorageModePrivate || VVMetalStagingTrimAll() == 0) {
+        if (mode == MTLStorageModePrivate || VVMetalStagingTrimAll() + VVMetalBufferPoolTrim() == 0) {
             return nil;
         }
         buffer = [[VVMetalBuffer alloc] initWithDevice:device vulkan:vulkan length:length options:options];
@@ -116,6 +241,8 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
     }
     if (bytes != NULL) {
         memcpy(buffer->_contents, bytes, length);
+    } else if (buffer->_reusedMemory) {
+        memset(buffer->_contents, 0, length);  // 앞 버퍼의 내용을 보이지 않게(새 버퍼처럼 0으로 시작)
     }
     return buffer;
 }
@@ -207,17 +334,36 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
         os_log_error(VVMetalLog(), "buffer: no memory type with flags 0x%x", required);
         return NO;
     }
+    _memoryTypeIndex = typeIndex;
+    // host-visible이면 풀 크기 단위로 잡고, 풀에 같은 단위의 메모리가 있으면 그것을 다시 쓴다(WI-26.004).
+    const VkDeviceSize classBytes = hostVisible ? poolClassBytes(requirements.size) : 0;
+    VVPooledBufferMemory *pooled = classBytes != 0 ? takePooledMemory(_vulkan, classBytes, typeIndex) : nil;
+    if (pooled != nil) {
+        _memory = pooled.memory;
+        _contents = pooled.contents;
+        _allocatedSize = classBytes;
+        _poolable = YES;
+        _reusedMemory = YES;
+        VVMetalCountSurfaceEvent(VVMetalBufferMemoryReused);
+        result = bindMemory(device, _buffer, _memory, 0);
+        if (result != VK_SUCCESS) {
+            os_log_error(VVMetalLog(), "buffer: vkBindBufferMemory %d (pooled)", result);
+            return NO;
+        }
+        return YES;
+    }
     const VkMemoryAllocateInfo allocateInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = requirements.size,
+        .allocationSize = classBytes != 0 ? classBytes : requirements.size,
         .memoryTypeIndex = typeIndex,
     };
     result = allocateMemory(device, &allocateInfo, NULL, &_memory);
     if (result != VK_SUCCESS) {
-        os_log_error(VVMetalLog(), "buffer: vkAllocateMemory %d (size %llu)", result, requirements.size);
+        os_log_error(VVMetalLog(), "buffer: vkAllocateMemory %d (size %llu)", result, allocateInfo.allocationSize);
         return NO;
     }
-    _allocatedSize = requirements.size;
+    _allocatedSize = allocateInfo.allocationSize;
+    _poolable = classBytes != 0;
     result = bindMemory(device, _buffer, _memory, 0);
     if (result != VK_SUCCESS) {
         os_log_error(VVMetalLog(), "buffer: vkBindBufferMemory %d", result);
@@ -248,14 +394,32 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
         }
         return;  // 장치 손실 뒤에는 Vulkan을 부르지 않는다(VVMetalVulkan.deviceLost)
     }
-    if (_contents != NULL) {
-        _unmapMemory(device, _memory);
-    }
     if (_buffer != VK_NULL_HANDLE) {
         _destroyBuffer(device, _buffer, NULL);
     }
+    if (_memory != VK_NULL_HANDLE && _poolable && _contents != NULL) {
+        // 매핑한 채 풀에 넣는다(WI-26.004). 상한을 넘으면 아래에서 놓는다.
+        VVPooledBufferMemory *entry = [[VVPooledBufferMemory alloc] init];
+        entry.vulkan = _vulkan;
+        entry.memory = _memory;
+        entry.contents = _contents;
+        entry.size = _allocatedSize;
+        entry.typeIndex = _memoryTypeIndex;
+        if (putPooledMemory(entry)) {
+            VVMetalCountSurfaceEvent(VVMetalBufferMemoryPooled);
+            _memory = VK_NULL_HANDLE;
+            _contents = NULL;
+        }
+    }
+    const uint64_t freeStarted = VVMetalMeasureNow();
+    if (_contents != NULL) {
+        _unmapMemory(device, _memory);
+    }
     if (_memory != VK_NULL_HANDLE) {
         _freeMemory(device, _memory, NULL);
+        if (freeStarted != 0) {
+            VVMetalMeasureAdd(VVMetalMeasureFreeBuffer, VVMetalMeasureNow() - freeStarted, _length);
+        }
     }
     if (_counted) {
         gLiveBuffers--;
@@ -269,13 +433,11 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
 
 - (void)copyUserRange:(NSRange)range
 {
-#ifdef VV_DEBUG
     const uint64_t started = VVMetalMeasureNow();
-#endif
     memcpy((uint8_t *)_contents + range.location, (const uint8_t *)_userBytes + range.location, range.length);
-#ifdef VV_DEBUG
-    VVMetalMeasureAdd(VVMetalMeasureUserMemoryCopy, VVMetalMeasureNow() - started, range.length);
-#endif
+    if (started != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureUserMemoryCopy, VVMetalMeasureNow() - started, range.length);
+    }
 }
 
 // 같은 기록에서 여러 번 붙잡혀도 한 번만 복사한다. 앞 명령 버퍼가 아직 이 버퍼를 읽는 중이면 그 내용도 바뀐다(Metal에서도

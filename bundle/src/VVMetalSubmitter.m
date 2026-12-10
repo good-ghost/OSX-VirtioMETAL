@@ -14,9 +14,7 @@ static const uint64_t kWaitSliceNanoseconds = 100ull * 1000 * 1000;
 
 @interface VVMetalPendingSubmission : NSObject
 @property(nonatomic) uint64_t value;
-#ifdef VV_DEBUG
-@property(nonatomic) uint64_t submittedAt;  // WI-19.003 측정
-#endif
+@property(nonatomic) uint64_t submittedAt;  // 측정(WI-19.003·WI-26.003). 측정이 꺼져 있으면 0
 @property(nonatomic, copy) VVMetalCompletion completion;
 @end
 
@@ -39,8 +37,8 @@ static const uint64_t kWaitSliceNanoseconds = 100ull * 1000 * 1000;
 #ifdef VV_DEBUG
     long _injectLostAfter;  // 시험용: 이 수만큼 완료한 뒤 장치 손실을 흉내 낸다(0이면 끔)
     long _completedCount;
-    uint64_t _lastCompletionAt;  // WI-19.003 측정(완료 스레드에서만 씀)
 #endif
+    uint64_t _lastCompletionAt;  // 측정(WI-19.003·WI-26.003, 완료 스레드에서만 씀)
 }
 
 + (instancetype)submitterWithVulkan:(VVMetalVulkan *)vulkan
@@ -130,7 +128,14 @@ static const uint64_t kWaitSliceNanoseconds = 100ull * 1000 * 1000;
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &_timeline,
     };
+    const uint64_t submitStarted = VVMetalMeasureNow();
+    if (submitStarted != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureDepth, (uint64_t)_pending.count * 1000000ull, 0);
+    }
     const VkResult result = _queueSubmit(_vulkan.queue, 1, &submitInfo, VK_NULL_HANDLE);
+    if (submitStarted != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureSubmit, VVMetalMeasureNow() - submitStarted, 0);
+    }
     if (result != VK_SUCCESS) {
         if (result == VK_ERROR_DEVICE_LOST) {
             _deviceLost = YES;
@@ -147,9 +152,7 @@ static const uint64_t kWaitSliceNanoseconds = 100ull * 1000 * 1000;
     VVMetalPendingSubmission *pending = [[VVMetalPendingSubmission alloc] init];
     pending.value = value;
     pending.completion = completion;
-#ifdef VV_DEBUG
     pending.submittedAt = VVMetalMeasureNow();
-#endif
     [_pending addObject:pending];
     [_condition signal];
     [_condition unlock];
@@ -218,14 +221,16 @@ static const uint64_t kWaitSliceNanoseconds = 100ull * 1000 * 1000;
         }
         for (VVMetalPendingSubmission *submission in finished) {
             VVMetalCount(result == VK_SUCCESS ? VVMetalCounterCommandBuffersCompleted : VVMetalCounterCommandBufferErrors);
-#ifdef VV_DEBUG
             const uint64_t now = VVMetalMeasureNow();
-            VVMetalMeasureAdd(VVMetalMeasureGPU, now - submission.submittedAt, 0);
-            if (_lastCompletionAt != 0) {
-                VVMetalMeasureAdd(VVMetalMeasureCompletionGap, now - _lastCompletionAt, 0);
+            if (now != 0 && submission.submittedAt != 0) {
+                VVMetalMeasureAdd(VVMetalMeasureGPU, now - submission.submittedAt, 0);
+                const uint64_t began = MAX(submission.submittedAt, _lastCompletionAt);
+                VVMetalMeasureAdd(VVMetalMeasureService, now - began, 0);
+                if (_lastCompletionAt != 0) {
+                    VVMetalMeasureAdd(VVMetalMeasureCompletionGap, now - _lastCompletionAt, 0);
+                }
+                _lastCompletionAt = now;
             }
-            _lastCompletionAt = now;
-#endif
             submission.completion(result);
 #ifdef VV_DEBUG
             _completedCount++;

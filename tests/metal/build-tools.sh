@@ -149,6 +149,13 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     "$SRC_DIR/mtlcarender.m" -o "$OUT_DIR/mtlcarender"
 echo "built $OUT_DIR/mtlcarender"
 
+# WI-26.006: metallib의 함수마다 비트코드 꺼내기(셰이더 기능 조사, 출력은 저장소에 넣지 않음)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlfuncdump.m" -o "$OUT_DIR/mtlfuncdump"
+echo "built $OUT_DIR/mtlfuncdump"
+
 # WI-16.001: 변환 실패 진단(실패한 함수의 비트코드 남기기, debug 번들)
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \

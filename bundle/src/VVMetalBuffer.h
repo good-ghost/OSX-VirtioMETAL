@@ -42,6 +42,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+// 버퍼 메모리 풀(WI-26.004)의 쉬는 메모리를 모두 놓는다(매핑 해제 정지 T-12가 생긴다). 놓은 수.
+// 매핑할 버퍼가 커널의 창 몫에 막혔을 때 부른다.
+NSUInteger VVMetalBufferPoolTrim(void);
+// 이 Vulkan 백엔드의 풀 메모리를 모두 놓는다. 백엔드가 장치를 없애기 직전에 부른다. 풀은 백엔드를 붙잡지 않으므로
+// (장치·커널 컨텍스트가 남지 않게) 백엔드가 사라지기 전에 반드시 불러야 한다. 장치 손실 뒤에는 Vulkan을 부르지 않고 버린다.
+void VVMetalBufferPoolPurge(VVMetalVulkan *vulkan);
+
 // 이 프로세스에서 살아 있는 VVMetalBuffer 수(자원 회수 시험용, WI-11.004).
 long VVMetalLiveBufferCount(void);
 

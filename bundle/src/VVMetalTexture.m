@@ -102,6 +102,11 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
     // 쓰기를 기록했지만 아직 IOSurface로 되돌리지 않은 명령 버퍼 수(WI-20.001). 0보다 크면 이미지가 IOSurface보다 새롭다.
     _Atomic int _pendingWrites;
     BOOL _counted;
+    // 이미지와 IOSurface 내용이 같아졌을 때의 IOSurface seed(WI-26.005). 올린 직후와 GPU 결과를 되돌린 직후에 기록하고,
+    // 다음 올리기에서 seed가 그대로면 CPU 복사를 건너뛴다. 되돌리기를 버리면(이미지가 IOSurface와 다를 수 있음) 지운다.
+    os_unfair_lock _seedLock;
+    uint32_t _syncedSeed;  // _seedLock
+    BOOL _seedValid;       // _seedLock
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device formatInfo:(VVMetalFormatInfo)formatInfo
@@ -110,6 +115,7 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
     if (self == nil) {
         return nil;
     }
+    _seedLock = OS_UNFAIR_LOCK_INIT;
     _device = device;
     _vulkan = [internalOf(device) vvVulkan];
     _formatInfo = formatInfo;
@@ -299,11 +305,15 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
         return;  // 장치 손실 뒤에는 Vulkan을 부르지 않는다(VVMetalVulkan.deviceLost)
     }
     const VkDevice device = _vulkan.device;
+    const uint64_t freeStarted = VVMetalMeasureNow();
     if (_image != VK_NULL_HANDLE) {
         ((PFN_vkDestroyImage)[_vulkan deviceProcAddr:"vkDestroyImage"])(device, _image, NULL);
     }
     if (_memory != VK_NULL_HANDLE) {
         ((PFN_vkFreeMemory)[_vulkan deviceProcAddr:"vkFreeMemory"])(device, _memory, NULL);
+    }
+    if (freeStarted != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureFreeImage, VVMetalMeasureNow() - freeStarted, 0);
     }
     if (_counted) {
         gLiveImages--;
@@ -425,8 +435,7 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
 
 #pragma mark VVMetalCopiedSurface
 
-#ifdef VV_DEBUG
-// IOSurface(ID)마다 기록했지만 아직 되돌리지 않은 GPU 결과 수(WI-19.003 측정). 같은 IOSurface를 감싼 이미지가 따로 있을 수
+// IOSurface(ID)마다 기록했지만 아직 되돌리지 않은 GPU 결과 수(WI-19.003 측정, WI-26.003부터 측정이 켜져 있을 때만 셈). 같은 IOSurface를 감싼 이미지가 따로 있을 수
 // 있어(WI-20.001에서 나눌 수 없는 경우) 이미지가 아니라 IOSurface ID로 센다. delta를 더한 뒤의 값을 돌려준다.
 static int pendingDownloads(IOSurfaceRef surface, int delta)
 {
@@ -449,7 +458,6 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
     os_unfair_lock_unlock(&lock);
     return value;
 }
-#endif
 
 // 버퍼 텍스처(WI-20.006): 버퍼 → 이미지를 GPU 복사로 기록한다. 버퍼를 기록에 붙잡아 NoCopy 흉내 버퍼면 사용자 메모리가
 // 복사본에 반영되게 한다. 앞 쓰기가 되돌려지지 않았으면 IOSurface와 같은 이유로 건너뛴다.
@@ -485,27 +493,37 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
     // 그대로 쓴다. 한 장치의 명령 버퍼는 한 Vulkan 큐에 커밋 순서로 제출되므로 GPU에서도 앞 쓰기 뒤에 실행된다. 임시 버퍼는
     // 이 기록이 쓰면 되돌리기에 쓴다.
     if (_pendingWrites > 0) {
-#ifdef VV_DEBUG
         VVMetalCountSurfaceEvent(VVMetalSurfaceSkippedUpload);
-#endif
         return lease;
     }
-#ifdef VV_DEBUG
+    // 앞에서 맞춘 뒤 IOSurface가 바뀌지 않았으면(seed 그대로) 이미지가 이미 같은 내용이다(WI-26.005).
+    os_unfair_lock_lock(&_seedLock);
+    const BOOL unchanged = _seedValid && IOSurfaceGetSeed(_iosurface) == _syncedSeed;
+    os_unfair_lock_unlock(&_seedLock);
+    if (unchanged) {
+        VVMetalCountSurfaceEvent(VVMetalSurfaceUnchangedUpload);
+        return lease;
+    }
     const uint64_t started = VVMetalMeasureNow();
-    if (pendingDownloads(_iosurface, 0) > 0) {
+    if (started != 0 && pendingDownloads(_iosurface, 0) > 0) {
         VVMetalCountSurfaceEvent(VVMetalSurfaceStaleUpload);
     }
-#endif
-    const kern_return_t locked = IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL);
+    uint32_t seed = 0;
+    const kern_return_t locked = IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, &seed);
     if (locked != KERN_SUCCESS) {
         os_log_error(VVMetalLog(), "texture: IOSurfaceLock 0x%x, upload not recorded", locked);
         return nil;
     }
     memcpy(lease.contents, [self planeBaseAddress], [self surfaceCopyLength]);
     IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
-#ifdef VV_DEBUG
-    VVMetalMeasureAdd(VVMetalMeasureSurfaceUpload, VVMetalMeasureNow() - started, [self surfaceCopyLength]);
-#endif
+    // 기록한 복사가 GPU에서 실행되면 이미지는 이 seed의 내용이다. 앞선 GPU 쓰기는 없으므로(_pendingWrites 0) 바로 기록한다.
+    os_unfair_lock_lock(&_seedLock);
+    _syncedSeed = seed;
+    _seedValid = YES;
+    os_unfair_lock_unlock(&_seedLock);
+    if (started != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureSurfaceUpload, VVMetalMeasureNow() - started, [self surfaceCopyLength]);
+    }
     const VkBufferImageCopy region = [self surfaceCopyRegion];
     copy(recording.commandBuffer, lease.buffer.vkBuffer, _image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     [recording barrierAfterCommand];
@@ -524,22 +542,26 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
 - (void)vvBeginWrite
 {
     _pendingWrites++;
-#ifdef VV_DEBUG
-    pendingDownloads(_iosurface, 1);
-#endif
+    if (VVMetalMeasuring()) {
+        pendingDownloads(_iosurface, 1);
+    }
 }
 
 // 되돌리기를 끝냈거나 버렸을 때. 복사가 끝난 뒤에 불러야 그 사이의 올리기가 낡은 내용을 읽지 않는다.
 - (void)endWrite
 {
     _pendingWrites--;
-#ifdef VV_DEBUG
-    pendingDownloads(_iosurface, -1);
-#endif
+    if (VVMetalMeasuring()) {
+        pendingDownloads(_iosurface, -1);
+    }
 }
 
 - (void)vvAbandonWrite
 {
+    // GPU가 이미지에 일부만 썼을 수 있다. 다음 올리기는 IOSurface에서 다시 맞춘다(WI-26.005).
+    os_unfair_lock_lock(&_seedLock);
+    _seedValid = NO;
+    os_unfair_lock_unlock(&_seedLock);
     [self endWrite];
 }
 
@@ -550,21 +572,34 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
         return;
     }
     VVMetalStagingLease *lease = state;
-#ifdef VV_DEBUG
     const uint64_t started = VVMetalMeasureNow();
-#endif
     const kern_return_t locked = IOSurfaceLock(_iosurface, 0, NULL);
     if (locked != KERN_SUCCESS) {
         os_log_error(VVMetalLog(), "texture: IOSurfaceLock 0x%x, GPU result not written back", locked);
+        os_unfair_lock_lock(&_seedLock);
+        _seedValid = NO;  // 이미지가 IOSurface보다 새롭다
+        os_unfair_lock_unlock(&_seedLock);
         [self endWrite];
         return;
     }
     memcpy([self planeBaseAddress], lease.contents, [self surfaceCopyLength]);
-    IOSurfaceUnlock(_iosurface, 0, NULL);
-    [self endWrite];
 #ifdef VV_DEBUG
-    VVMetalMeasureAdd(VVMetalMeasureSurfaceDownload, VVMetalMeasureNow() - started, [self surfaceCopyLength]);
+    if (_plane == 0) {
+        VVMetalTraceDumpSurface(IOSurfaceGetID(_iosurface), [self planeBaseAddress], IOSurfaceGetWidth(_iosurface),
+                                IOSurfaceGetHeight(_iosurface), IOSurfaceGetBytesPerRow(_iosurface), IOSurfaceGetPixelFormat(_iosurface));
+    }
 #endif
+    IOSurfaceUnlock(_iosurface, 0, NULL);
+    // 되돌린 뒤 IOSurface는 이미지와 같다. 쓰기 잠금을 풀면 seed가 바뀌므로 푼 뒤의 값을 기록한다. 푼 직후 다른 쪽이 쓰면
+    // 그 쓰기를 놓칠 수 있지만, 같은 IOSurface에 우리 결과와 다른 쪽의 CPU 쓰기가 동시에 오는 경우는 순서가 정해지지 않는다.
+    os_unfair_lock_lock(&_seedLock);
+    _syncedSeed = IOSurfaceGetSeed(_iosurface);
+    _seedValid = YES;
+    os_unfair_lock_unlock(&_seedLock);
+    [self endWrite];
+    if (started != 0) {
+        VVMetalMeasureAdd(VVMetalMeasureSurfaceDownload, VVMetalMeasureNow() - started, [self surfaceCopyLength]);
+    }
 }
 
 @end
@@ -718,14 +753,10 @@ static VVMetalImage *sharedSurfaceImage(NSString *key, VVMetalFormatInfo format,
         // 따로 만든다. 그 두 이미지 사이에서는 낡은 올리기가 남는다(debug 측정의 staleSurfaceUploads).
         os_log_info(VVMetalLog(), "texture (IOSurface): image not shared (format %d usage 0x%x, image format %d)", format.format,
                     usage, image.formatInfo.format);
-#ifdef VV_DEBUG
         VVMetalCountSurfaceEvent(VVMetalSurfaceSeparateImage);
-#endif
         return nil;
     }
-#ifdef VV_DEBUG
     VVMetalCountSurfaceEvent(VVMetalSurfaceSharedImage);
-#endif
     return image;
 }
 

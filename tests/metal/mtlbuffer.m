@@ -107,6 +107,14 @@ static long liveBufferCount(void)
     return count != NULL ? count() : -1;
 }
 
+// 번들의 버퍼 메모리 풀을 비운다(VVMetalBufferPoolTrim, WI-26.004). 놓은 블록 수, 찾지 못하면 -1.
+static long trimBufferPool(void)
+{
+    void *handle = dlopen(kBundleExecutable, RTLD_NOLOAD | RTLD_LAZY);
+    NSUInteger (*trim)(void) = handle != NULL ? (NSUInteger (*)(void))dlsym(handle, "VVMetalBufferPoolTrim") : NULL;
+    return trim != NULL ? (long)trim() : -1;
+}
+
 static void checkCPUAccess(id<MTLBuffer> buffer, const char *label)
 {
     uint32_t *words = buffer.contents;
@@ -301,6 +309,28 @@ static NSString *settledStats(const char *label)
     return stats;
 }
 
+// 버퍼 메모리 재사용(WI-26.004): 같은 크기의 Shared 버퍼를 놓고 다시 만들면 풀의 메모리를 다시 쓴다. 앞 버퍼의 내용이
+// 보이지 않고 0이어야 한다(새 버퍼처럼).
+static void testPoolReuseIsZeroed(id<MTLDevice> device)
+{
+    const NSUInteger length = 256 * 1024;
+    @autoreleasepool {
+        id<MTLBuffer> first = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        check(first != nil, "pool: first buffer created");
+        memset(first.contents, 0xab, length);
+    }
+    BOOL zero = YES;
+    @autoreleasepool {
+        id<MTLBuffer> second = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        check(second != nil, "pool: second buffer created");
+        const uint8_t *bytes = second.contents;
+        for (NSUInteger i = 0; zero && i < length; i++) {
+            zero = bytes[i] == 0;
+        }
+    }
+    check(zero, "pool: a reused buffer starts zeroed");
+}
+
 static void testChurn(id<MTLDevice> device, long iterations, NSString *baseline)
 {
     const long liveBefore = liveBufferCount();
@@ -316,6 +346,10 @@ static void testChurn(id<MTLDevice> device, long iterations, NSString *baseline)
     }
     const NSTimeInterval seconds = NSProcessInfo.processInfo.systemUptime - start;
     printf("churn: iterations=%ld created=%ld seconds=%.1f\n", iterations, created, seconds);
+    // 번들은 해제한 Shared 버퍼의 메모리를 풀에 두었다 다시 쓴다(WI-26.004). 풀을 비우면 모두 돌아와야 한다.
+    const long trimmed = trimBufferPool();
+    printf("churn: pooled blocks released=%ld\n", trimmed);
+    check(trimmed >= 0, "churn: bundle exports VVMetalBufferPoolTrim");
     NSString *after = settledStats("after churn");
     const long liveAfter = liveBufferCount();
     check(created == iterations, "churn: every buffer created");
@@ -390,6 +424,7 @@ int main(int argc, char **argv)
         NSString *baseline = settledStats("baseline");
         testStorageModes(device);
         testRefusals(device);
+        testPoolReuseIsZeroed(device);
         settledStats("after modes");
         if (iterations > 0) {
             testChurn(device, iterations, baseline);

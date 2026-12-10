@@ -28,19 +28,31 @@ void VVMetalStatsStart(void);
 // 지금 값을 요약 한 줄로 로그에 남긴다(reason: periodic, device-released, exit 등).
 void VVMetalStatsLog(const char *reason);
 
-#ifdef VV_DEBUG
-// 잔상·끊김 조사용 측정(WI-19.003, debug 번들만). 요약 줄 뒤에 "timing" 줄로 남는다. 시간은 ns.
+// 성능 측정(WI-19.003, WI-26.003부터 release에서도 켤 수 있음). 켜져 있을 때만 요약 줄 뒤에 "timing" 줄로 남는다. 시간은 ns.
+// 켜는 법: 환경 변수 VVMETAL_MEASURE=1, 또는 문 파일 /private/var/tmp/vvmetal-measure(WindowServer처럼 환경 변수를 줄 수
+// 없는 프로세스용, 재부팅 뒤에도 남음). 프로세스 시작 뒤 처음 물을 때 한 번 정한다. 꺼져 있으면 시각을 읽지 않고 세지 않는다.
+BOOL VVMetalMeasuring(void);
 typedef NS_ENUM(NSUInteger, VVMetalMeasure) {
     VVMetalMeasureSurfaceUpload,    // IOSurface → 임시 버퍼 CPU 복사(인코딩 때, 잠금 포함)
     VVMetalMeasureSurfaceDownload,  // 임시 버퍼 → IOSurface CPU 복사(완료 때, 잠금 포함)
     VVMetalMeasureGPU,              // vkQueueSubmit → 완료 통지
     VVMetalMeasureCompletionGap,    // 앞 완료 통지와의 간격
     VVMetalMeasureUserMemoryCopy,   // NoCopy 흉내: 사용자 메모리 → 버퍼 복사(WI-20.003)
+    // 구간 나누기(WI-26.004)
+    VVMetalMeasureCommit,   // -commit 호출 전체(vkEndCommandBuffer, 순서대로 제출까지)
+    VVMetalMeasureSubmit,   // vkQueueSubmit 호출
+    VVMetalMeasureService,  // 완료 - max(제출, 앞 완료): 앞 제출을 기다린 시간을 뺀 처리 시간
+    VVMetalMeasureDeliver,  // 완료 통지 → 처리기 큐에서 완료 처리(되돌리기·처리기 포함)가 끝날 때까지
+    VVMetalMeasureDepth,    // 제출할 때 완료를 기다리는 앞 제출 수. 값 1개를 1 ms로 넣어 같은 구간 분포를 쓴다
+    VVMetalMeasureFreeBuffer,  // 버퍼 해제(매핑 해제·vkDestroyBuffer·vkFreeMemory). 바이트는 버퍼 길이
+    VVMetalMeasureFreeImage,   // 이미지 해제(vkDestroyImage·vkFreeMemory)
     VVMetalMeasureCount,
 };
+// 측정이 꺼져 있으면 0을 돌려준다.
 uint64_t VVMetalMeasureNow(void);
+// 측정이 꺼져 있거나 started가 0이면 아무것도 하지 않는다.
 void VVMetalMeasureAdd(VVMetalMeasure measure, uint64_t nanoseconds, uint64_t bytes);
-// IOSurface 연결의 debug 횟수(WI-19.003·WI-20.001).
+// IOSurface 연결 횟수(WI-19.003·WI-20.001). 측정이 켜져 있을 때만 센다.
 typedef NS_ENUM(NSUInteger, VVMetalSurfaceEvent) {
     // 같은 IOSurface의 앞 결과(쓰기 기록)가 아직 되돌려지지 않았는데 IOSurface 메모리에서 올림. 올린 내용에는 앞 결과가 없다.
     // WI-20.001 뒤에는 같은 IOSurface를 감싼 이미지가 따로 있을 때만 생긴다.
@@ -51,10 +63,14 @@ typedef NS_ENUM(NSUInteger, VVMetalSurfaceEvent) {
     VVMetalSurfaceSharedImage,
     // 같은 IOSurface의 이미지가 있지만 맞지 않아 따로 만듦(WI-20.001)
     VVMetalSurfaceSeparateImage,
+    // 버퍼 메모리 재사용(WI-26.004): 풀의 메모리로 버퍼를 만듦 / 해제한 버퍼의 메모리를 풀에 넣음
+    VVMetalBufferMemoryReused,
+    VVMetalBufferMemoryPooled,
+    // IOSurface seed가 이미지와 맞춘 뒤 그대로라 올리기를 건너뜀(WI-26.005)
+    VVMetalSurfaceUnchangedUpload,
     VVMetalSurfaceEventCount,
 };
 void VVMetalCountSurfaceEvent(VVMetalSurfaceEvent event);
-#endif
 
 // 같은 프로세스 안에서 값을 읽는다(시험용). 키는 로그 줄의 이름과 같다.
 NSDictionary<NSString *, NSNumber *> *VVMetalCopyStatistics(void);

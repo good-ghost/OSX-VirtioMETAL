@@ -1,4 +1,5 @@
 // 허용 프로세스 판단 (WI-11.002, REQ-094, NFR-022).
+#include <unistd.h>
 #import "VVMetalPolicy.h"
 
 #import "VVMetalLimits.h"
@@ -136,6 +137,14 @@ BOOL VVMetalProcessIsAllowed(void)
             os_log_debug(VVMetalLog(), "device refused: %{public}s is not 1", kEnableEnvironmentName);
             return NO;
         }
+#ifdef VV_DEBUG
+        // 조사용(WI-26.001): 문 파일이 있으면 켬 조건이어도 WindowServer에 장치를 주지 않는다. 커널 쪽 켬 조건은
+        // 그대로 둔 채 번들만 빼서, 부트 로고 결함이 번들 경로인지 커널·프레임버퍼 경로인지 가른다.
+        if (access("/private/var/tmp/vvmetal-deny-windowserver", F_OK) == 0) {
+            os_log(VVMetalLog(), "windowserver: refused by /private/var/tmp/vvmetal-deny-windowserver (debug)");
+            return NO;
+        }
+#endif
         gAllowedAsWindowServer = YES;
         os_log(VVMetalLog(), "windowserver: allowed by kernel property VVMetalWindowServer");
     }
