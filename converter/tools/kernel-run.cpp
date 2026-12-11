@@ -5,7 +5,8 @@
 // 대응은 METAL-DESIGN §5.3: 버퍼는 set 0 binding n의 storage buffer, threadgroup 크기는 SpecId 0·1·2,
 // [[threadgroup(n)]] 길이(워드)는 SpecId 100+n.
 //
-// 사용: kernel-run <spv 폴더>   (converter/build.sh가 만든 build/converter/spv/kernel_*.spv, control_*.spv, gap_*.spv, call_*.spv, local_*.spv)
+// 사용: kernel-run <spv 폴더>   (converter/build.sh가 만든 build/converter/spv/kernel_*.spv, control_*.spv, gap_*.spv, call_*.spv, local_*.spv,
+//       atomic_*.spv, simd_*.spv, narrow_*.spv)
 // 종료 코드: 0 = 모든 비교 통과, 1 = 불일치, 2 = Vulkan 장치 없음·파일 없음.
 #include <vulkan/vulkan.h>
 
@@ -13,6 +14,9 @@
 #include "../tests/fixtures/gap_reference.h"
 #include "../tests/fixtures/call_reference.h"
 #include "../tests/fixtures/local_reference.h"
+#include "../tests/fixtures/atomic_reference.h"
+#include "../tests/fixtures/simd_reference.h"
+#include "../tests/fixtures/narrow_reference.h"
 
 #include <algorithm>
 #include <cmath>
@@ -57,11 +61,14 @@ struct Vulkan {
     uint32_t family = 0;
     VkPhysicalDeviceMemoryProperties memory{};
     std::string name;
+    // 0이 아니면 다음 dispatch의 compute subgroup 크기를 이 값으로 고정한다(SIMD 커널, WI-27.003. 번들과 같게 32)
+    uint32_t requiredSubgroupSize = 0;
+    bool subgroupSizeControl = false;
 
     bool init()
     {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        app.apiVersion = VK_API_VERSION_1_2;
+        app.apiVersion = VK_API_VERSION_1_3;  // subgroupSizeControl(WI-27.003)
         VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         info.pApplicationInfo = &app;
         if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS) {
@@ -102,12 +109,17 @@ struct Vulkan {
         queueInfo.queueFamilyIndex = family;
         queueInfo.queueCount = 1;
         queueInfo.pQueuePriorities = &priority;
-        VkPhysicalDeviceFeatures features{};
-        features.shaderInt64 = VK_TRUE;  // 변환 결과는 getelementptr 첨자 때문에 Int64를 쓴다
-        VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        VkPhysicalDeviceVulkan13Features supported13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported13};
+        vkGetPhysicalDeviceFeatures2(physical, &supported);
+        subgroupSizeControl = supported13.subgroupSizeControl == VK_TRUE;
+        VkPhysicalDeviceVulkan13Features enabled13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        enabled13.subgroupSizeControl = supported13.subgroupSizeControl;
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &enabled13};
+        features.features.shaderInt64 = VK_TRUE;  // 변환 결과는 getelementptr 첨자 때문에 Int64를 쓴다
+        VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features};
         deviceInfo.queueCreateInfoCount = 1;
         deviceInfo.pQueueCreateInfos = &queueInfo;
-        deviceInfo.pEnabledFeatures = &features;
         if (vkCreateDevice(physical, &deviceInfo, nullptr, &device) != VK_SUCCESS) {
             return false;
         }
@@ -209,7 +221,11 @@ bool dispatch(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer
     const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {100, 12, 4}};
     VkSpecializationInfo spec{4, entries, sizeof specValues, specValues};
     VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module,
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSize{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    subgroupSize.requiredSubgroupSize = vk.requiredSubgroupSize;
+    const void *stageNext = vk.requiredSubgroupSize != 0 && vk.subgroupSizeControl ? &subgroupSize : nullptr;
+    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stageNext, 0, VK_SHADER_STAGE_COMPUTE_BIT, module,
                           "main", &spec};
     pipelineInfo.layout = pipelineLayout;
     VkPipeline pipeline;
@@ -428,7 +444,18 @@ void runCall(Vulkan &vk, const std::string &dir)
         const char *name;
         void (*reference)(const int32_t *, int32_t *);
     } cases[] = {{"call_value", callValue},         {"call_pointer", callPointer},  {"local_reference", localReference},
-                 {"local_array", localArray},       {"local_struct", localStruct}};
+                 {"local_array", localArray},       {"local_struct", localStruct},
+                 // 원자 연산(WI-27.002, atomic.metal): 출력은 0으로 시작하고 결과는 실행 순서와 관계없다
+                 {"atomic_add_sub", atomicAddSub},  {"atomic_min_max", atomicMinMax}, {"atomic_exchange_cas", atomicExchangeCas},
+                 {"atomic_counter", atomicCounter}, {"atomic_threadgroup", atomicThreadgroup},
+                 {"atomic_float_add", atomicFloatAdd},
+                 // SIMD 그룹·quad(WI-27.003, simd.metal): subgroup 크기 32로 실행
+                 {"simd_builtin", simdBuiltin},     {"simd_reduce", simdReduce},       {"simd_bits", simdBits},
+                 {"simd_scan", simdScan},           {"simd_move", simdMove},           {"simd_broadcast_fill", simdBroadcastFill},
+                 {"simd_vote", simdVote},           {"simd_quad", simdQuad},           {"simd_barrier", simdBarrier},
+                 // 8·16비트 쓰기(WI-27.008, narrow.metal)
+                 {"narrow_bytes", narrowBytes},     {"narrow_shorts", narrowShorts},   {"narrow_vectors", narrowVectors},
+                 {"narrow_local", narrowLocal},     {"narrow_threadgroup", narrowThreadgroup}};
     for (const auto &c : cases) {
         const std::vector<uint32_t> spirv = readSpirv(dir + "/" + c.name + ".spv");
         if (spirv.empty()) {
@@ -439,7 +466,9 @@ void runCall(Vulkan &vk, const std::string &dir)
         c.reference(input, expect.data());
         const std::vector<int32_t> zero(2 * kCallCount, 0);
         std::vector<Buffer> buffers = {makeBuffer(vk, input, sizeof input), makeBuffer(vk, zero.data(), zero.size() * 4)};
+        vk.requiredSubgroupSize = std::string(c.name).rfind("simd_", 0) == 0 ? static_cast<uint32_t>(kSimdWidth) : 0;
         const bool ran = dispatch(vk, spirv, buffers, kCallThreadgroup, 1, 1, kCallCount / kCallThreadgroup, 1);
+        vk.requiredSubgroupSize = 0;
         const int32_t *out = static_cast<const int32_t *>(buffers[1].mapped);
         uint32_t bad = 0;
         for (size_t i = 0; i < expect.size(); ++i) {

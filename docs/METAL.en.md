@@ -5,7 +5,7 @@ English | [한국어](METAL.md)
 | Item | Details |
 | ---- | ------- |
 | Status | Testing stage. Runs compute kernels in allowed processes. WindowServer compositing is an experimental feature, off by default (§8). Installed only on test VMs (SIP 0x203) |
-| Version | kext and bundle 0.12.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5)) |
+| Version | kext and bundle 0.13.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5). 0.13.0 adds atomics and SIMD-group functions, an allow list for apps opened from Finder, and depth textures, gradient sampling and 8/16-bit writes) |
 | Verified environment | macOS 15.8.3 `24H241` x86_64 guest, QEMU 10.0.13, virglrenderer 1.1.0, host AMD Radeon (RADV GFX1151) |
 | Design and evidence | [METAL-DESIGN.en.md](METAL-DESIGN.en.md), METAL-ANALYSIS.en.md |
 
@@ -45,12 +45,22 @@ The installation details are in [INSTALL.en.md](INSTALL.en.md) §10. Only the or
 
 ## 3. Using it
 
-The device is visible only to processes started with the environment variable `VVMETAL_ENABLE=1`. In every other process (WindowServer, apps opened from Finder and so on) the bundle creates no device, so they behave as in 0.9.3.
+The device is visible only to processes started with the environment variable `VVMETAL_ENABLE=1` and, from 0.13.0, apps on the allow list (apps opened from Finder or with `open`). In every other process (WindowServer, apps not on the list and so on) the bundle creates no device, so they behave as in 0.9.3.
 
 ```bash
 VVMETAL_ENABLE=1 ./my-metal-tool
 ```
 
+- Apps opened from Finder (allow list, 0.13.0): use `metal-apps.sh`, installed by the pkg, to put an app's bundle ID in the list (`/Library/Application Support/VirtioVGA/metal-apps.txt`, owned by root). The device is visible from the next launch of that app. WindowServer, executables under `/System` and Apple apps (`com.apple.*`) get no device even if listed. If the list file is not owned by root or is writable by other users, the bundle ignores the list.
+
+  ```bash
+  sudo "/Library/Application Support/VirtioVGA/metal-apps.sh" add /Applications/MyMetalApp.app
+  "/Library/Application Support/VirtioVGA/metal-apps.sh" list
+  sudo "/Library/Application Support/VirtioVGA/metal-apps.sh" remove /Applications/MyMetalApp.app
+  sudo "/Library/Application Support/VirtioVGA/metal-apps.sh" clear
+  ```
+
+  A defect in an allowed app affects only that app. Remove apps from the list, or `clear` it, when not in use.
 - Check test: build the tools with `tests/metal/build-tools.sh`, then run `VVMETAL_ENABLE=1 build/metal-tools/mtlcompute "$PWD"` (compares the reference kernels with CPU values, ending with `failures=0`).
 - Creating the device also requires OS build `24H241`, Metal private interfaces in the verified shape, and a published kernel service. If any is missing there are 0 devices (design §4).
 - Host GPU work goes through Venus, so waiting for one dispatch takes about 10 ms (QEMU checks completion every 10 ms). Putting several dispatches in one command buffer brings this down to 0.04 to 0.4 ms each (reference kernel measurements, MA-49).
@@ -59,10 +69,12 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 
 | Item | Details |
 | ---- | ------- |
-| Allowed processes only | Only processes started with `VVMETAL_ENABLE=1` see the device. WindowServer and ordinary apps run without a Metal device (still no Sequoia wallpaper or transparency effects) |
+| Allowed processes only | Only processes started with `VVMETAL_ENABLE=1` and apps on the allow list (0.13.0) see the device. WindowServer and ordinary apps run without a Metal device (still no Sequoia wallpaper or transparency effects) |
 | Compute only | No render pipelines, textures, samplers, indirect commands, function tables or raytracing. Their creation methods return `nil` |
 | Feature queries | `supportsFamily:` answers `NO` for every family. Programs that choose features by family may not use the device |
-| Shader scope | Anything outside the scope in §1 (math functions, `half`, `char`, `short`, unaligned access, atomics, SIMD-group functions and so on) is a pipeline creation error |
+| Shader scope | Anything outside the scope in §1 (math functions, `half`, `char`, `short`, unaligned access, 64-bit atomics, imageblocks and so on) is a pipeline creation error. From 0.13.0, 32-bit integer atomics and floating-point atomic add and subtract on device and threadgroup memory, `threadgroup` variables declared inside kernels, SIMD-group and quad functions (reductions, scans, shuffles, votes, SIMD barrier) with their built-in arguments, 8- and 16-bit writes to buffers (`uchar`, `half` and so on), compare sampling, sampling and reads of depth textures (`depth2d`), and gradient sampling (`gradient2d`) are accepted. Framebuffer fetch (reading `[[color(n)]]`) is not accepted (an Apple GPU family feature that x86 apps do not use) |
+| SIMD width | If the device can fix the subgroup size, compute pipelines run with a SIMD width of 32 and `threadExecutionWidth` is 32 (up to 0.12.0 it was the device default of 64). On devices that cannot fix it, the device default applies |
+| Floating-point atomics | The device has no floating-point atomic extension, so they are handled with a compare-exchange loop. Many threads adding to the same address is slow (2^20 threads adding to one address take about 1.6 seconds, close to the host GPU 2-second limit). Spreading over addresses is close to integer speed |
 | Non-uniform threadgroups | `dispatchThreads:` works only when the grid divides evenly by the threadgroup size. Otherwise the command buffer ends with an error |
 | Reflection | Pipeline reflection is not created (`nil`) |
 | Validation layer | Turning on the validation layer with `MTL_DEBUG_LAYER=1` drops the device from the list (MA-39, MU-17, cause not investigated) |

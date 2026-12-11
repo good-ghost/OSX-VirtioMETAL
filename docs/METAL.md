@@ -5,7 +5,7 @@
 | 항목 | 내용 |
 | ---- | ---- |
 | 상태 | 시험 단계. 허용한 프로세스에서 compute 커널을 실행합니다. WindowServer 합성은 기본 꺼짐인 시험 기능입니다(§8). 시험용 VM(SIP 0x203)에만 설치합니다 |
-| 버전 | kext·번들 0.12.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5)) |
+| 버전 | kext·번들 0.13.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5). 0.13.0은 원자 연산·SIMD 그룹 함수, Finder로 연 앱의 허용 목록, 깊이 텍스처·기울기 표본·8/16비트 쓰기) |
 | 확인한 환경 | macOS 15.8.3 `24H241` x86_64 게스트, QEMU 10.0.13, virglrenderer 1.1.0, 호스트 AMD Radeon(RADV GFX1151) |
 | 설계와 근거 | [METAL-DESIGN.md](METAL-DESIGN.md), METAL-ANALYSIS.md |
 
@@ -45,12 +45,22 @@ macOS 게스트의 프로그램이 Metal API로 호스트 GPU에서 compute 커�
 
 ## 3. 쓰는 법
 
-장치는 환경 변수 `VVMETAL_ENABLE=1`로 실행한 프로세스에만 보입니다. 그 밖의 프로세스(WindowServer, Finder로 연 앱 등)에서는 번들이 장치를 만들지 않으므로 0.9.3과 같이 동작합니다.
+장치는 환경 변수 `VVMETAL_ENABLE=1`로 실행한 프로세스와, 0.13.0부터 허용 목록에 넣은 앱(Finder나 `open`으로 연 앱)에만 보입니다. 그 밖의 프로세스(WindowServer, 목록에 없는 앱 등)에서는 번들이 장치를 만들지 않으므로 0.9.3과 같이 동작합니다.
 
 ```bash
 VVMETAL_ENABLE=1 ./my-metal-tool
 ```
 
+- Finder로 여는 앱(허용 목록, 0.13.0): pkg가 설치한 `metal-apps.sh`로 앱의 번들 ID를 목록(`/Library/Application Support/VirtioVGA/metal-apps.txt`, root 소유)에 넣습니다. 그 앱을 새로 실행할 때부터 장치가 보입니다. WindowServer, `/System` 아래 실행 파일, Apple 앱(`com.apple.*`)은 목록에 있어도 장치를 받지 않습니다. 목록 파일이 root 소유가 아니거나 다른 사용자가 쓸 수 있으면 번들이 목록을 무시합니다.
+
+  ```bash
+  sudo "/Library/Application Support/VirtioVGA/metal-apps.sh" add /Applications/MyMetalApp.app
+  "/Library/Application Support/VirtioVGA/metal-apps.sh" list
+  sudo "/Library/Application Support/VirtioVGA/metal-apps.sh" remove /Applications/MyMetalApp.app
+  sudo "/Library/Application Support/VirtioVGA/metal-apps.sh" clear
+  ```
+
+  허용한 앱의 결함은 그 앱에만 미칩니다. 쓰지 않을 때는 목록에서 빼거나 `clear`로 지웁니다.
 - 확인용 시험: `tests/metal/build-tools.sh`로 도구를 만든 뒤 `VVMETAL_ENABLE=1 build/metal-tools/mtlcompute "$PWD"`(기준 커널을 CPU 값과 비교, 끝에 `failures=0`).
 - 장치를 만들려면 이 밖에도 OS 빌드가 `24H241`이고, Metal 비공개 인터페이스가 확인한 모양과 같고, 커널 서비스가 공개돼 있어야 합니다. 하나라도 아니면 장치 0개입니다(설계 §4).
 - 호스트 GPU 작업은 Venus를 거치므로 dispatch 하나를 기다리는 데 약 10 ms가 걸립니다(QEMU가 10 ms마다 완료를 확인). 여러 dispatch를 한 명령 버퍼에 담으면 하나당 0.04~0.4 ms로 줄어듭니다(기준 커널 측정, MA-49).
@@ -59,10 +69,12 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 
 | 항목 | 내용 |
 | ---- | ---- |
-| 허용 프로세스만 | `VVMETAL_ENABLE=1`로 실행한 프로세스만 장치를 봅니다. WindowServer와 일반 앱은 Metal 장치 없이 동작합니다(Sequoia 배경·투명 효과는 계속 없음) |
+| 허용 프로세스만 | `VVMETAL_ENABLE=1`로 실행한 프로세스와 허용 목록의 앱(0.13.0)만 장치를 봅니다. WindowServer와 일반 앱은 Metal 장치 없이 동작합니다(Sequoia 배경·투명 효과는 계속 없음) |
 | compute만 | 렌더 파이프라인, 텍스처, 샘플러, 간접 명령, 함수 테이블, raytracing은 없습니다. 만들기 메서드는 `nil`을 돌려줍니다 |
 | 기능 조회 | `supportsFamily:`는 모든 패밀리에 `NO`를 답합니다. 패밀리로 기능을 고르는 프로그램은 장치를 쓰지 않을 수 있습니다 |
-| 셰이더 범위 | §1의 범위 밖(수학 함수, `half`·`char`·`short`, 정렬되지 않은 접근, 원자 연산, SIMD 그룹 함수 등)은 파이프라인 생성 오류입니다 |
+| 셰이더 범위 | §1의 범위 밖(수학 함수, `half`·`char`·`short`, 정렬되지 않은 접근, 64비트 원자 연산, imageblock 등)은 파이프라인 생성 오류입니다. 0.13.0부터 장치·threadgroup 메모리의 32비트 정수 원자 연산과 실수 원자 더하기·빼기, 커널 안의 `threadgroup` 변수, SIMD 그룹·quad 함수(축소·스캔·shuffle·투표·SIMD 장벽)와 그 내장 인자, 버퍼의 8·16비트 쓰기(`uchar`·`half` 등), 깊이 텍스처(`depth2d`)의 비교 표본·표본·읽기, 기울기 표본(`gradient2d`)을 받습니다. framebuffer fetch(`[[color(n)]]` 읽기)는 받지 않습니다(Apple GPU 계열 전용 기능이라 x86 앱이 쓰지 않음) |
+| SIMD 폭 | 장치가 subgroup 크기를 고정할 수 있으면 compute 파이프라인을 SIMD 폭 32로 실행하고 `threadExecutionWidth`도 32입니다(0.12.0까지는 장치 기본값 64). 고정할 수 없는 장치에서는 장치 기본값입니다 |
+| 실수 원자 연산 | 장치에 실수 원자 확장이 없어 비교 교환 반복으로 처리합니다. 많은 스레드가 같은 주소에 더하면 느립니다(2^20 스레드가 한 주소에 더하면 약 1.6초, 호스트 GPU 2초 제한에 가까움). 주소를 나누면 정수와 비슷합니다 |
 | non-uniform threadgroup | `dispatchThreads:`는 격자가 threadgroup 크기로 나누어떨어질 때만 됩니다. 그렇지 않으면 명령 버퍼가 오류로 끝납니다 |
 | reflection | 파이프라인 reflection을 만들지 않습니다(`nil`) |
 | 검증 레이어 | `MTL_DEBUG_LAYER=1`로 검증 레이어를 켜면 장치가 목록에서 빠집니다(MA-39, MU-17, 원인은 조사하지 않음) |

@@ -136,6 +136,7 @@ uint32_t Reader::constant(llvm::Constant *c)
         out.kind = ir::ConstantKind::Global;
         out.text = global->getName().str();
         out.addressSpace = global->getAddressSpace();
+        out.valueType = type(global->getValueType());
         mConstantIndex[c] = static_cast<uint32_t>(mModule.constants.size());  // 초기값이 자신을 가리켜도 끝나게 먼저 등록
         mModule.constants.push_back(out);
         const uint32_t index = static_cast<uint32_t>(mModule.constants.size() - 1);
@@ -243,6 +244,9 @@ bool Reader::readInstruction(llvm::Instruction &instruction, ir::Instruction &ou
         operands(instruction);
     } else if (llvm::isa<llvm::UnaryOperator>(instruction) && instruction.getOpcode() == llvm::Instruction::FNeg) {
         out.opcode = ir::Opcode::FNeg;
+        operands(instruction);
+    } else if (llvm::isa<llvm::FreezeInst>(instruction)) {
+        out.opcode = ir::Opcode::Freeze;  // WI-27.003
         operands(instruction);
     } else if (auto *compare = llvm::dyn_cast<llvm::CmpInst>(&instruction)) {
         out.opcode = llvm::isa<llvm::ICmpInst>(compare) ? ir::Opcode::ICmp : ir::Opcode::FCmp;
@@ -461,6 +465,20 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
             arg.role = ir::ArgumentRole::ThreadgroupsPerGrid;
         } else if (role == "air.thread_index_in_threadgroup") {
             arg.role = ir::ArgumentRole::ThreadIndexInThreadgroup;
+        } else if (role == "air.thread_index_in_simdgroup") {
+            arg.role = ir::ArgumentRole::ThreadIndexInSimdgroup;
+        } else if (role == "air.simdgroup_index_in_threadgroup") {
+            arg.role = ir::ArgumentRole::SimdgroupIndexInThreadgroup;
+        } else if (role == "air.threads_per_simdgroup") {
+            arg.role = ir::ArgumentRole::ThreadsPerSimdgroup;
+        } else if (role == "air.simdgroups_per_threadgroup") {
+            arg.role = ir::ArgumentRole::SimdgroupsPerThreadgroup;
+        } else if (role == "air.thread_index_in_quadgroup") {
+            arg.role = ir::ArgumentRole::ThreadIndexInQuadgroup;
+        } else if (role == "air.quadgroup_index_in_threadgroup") {
+            arg.role = ir::ArgumentRole::QuadgroupIndexInThreadgroup;
+        } else if (role == "air.quadgroups_per_threadgroup") {
+            arg.role = ir::ArgumentRole::QuadgroupsPerThreadgroup;
         } else if (role == "air.point_coord") {
             arg.role = ir::ArgumentRole::PointCoord;
         } else if (role == "air.vertex_id") {

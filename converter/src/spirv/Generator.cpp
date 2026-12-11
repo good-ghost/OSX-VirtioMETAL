@@ -91,6 +91,9 @@ struct PendingLoad {
     uint32_t variable = 0;
     bool direct = false;
     bool narrow = false;  // direct일 때 변수는 uint이고 값은 인자 형식(ushort)으로 좁힌다(WI-16.003)
+    // quad 내장 인자(WI-27.003): 읽은 uint에서 값을 만든다. 0 없음, 1 & 3(quad 안 번호), 2 >> 2(quad 번호),
+    // 3 threadgroup 크기 곱 >> 2(quad 수, variable 0)
+    uint32_t derive = 0;
 };
 
 class Generator {
@@ -150,8 +153,17 @@ private:
     uint32_t wordIndexAt(const PointerValue &pointer, uint32_t extraWords);
     void emitLoad(const ir::Instruction &instruction, uint32_t result);
     void emitNarrowLoad(const ir::Instruction &instruction, uint32_t result);
+    void emitNarrowStore(const ir::Instruction &instruction);
     void emitStore(const ir::Instruction &instruction);
     void emitCall(const ir::Instruction &instruction, uint32_t index);
+    bool emitAtomic(const ir::Instruction &instruction, uint32_t result);
+    bool emitSimd(const ir::Instruction &instruction, uint32_t result);
+    uint32_t subgroupBuiltinVariable(BuiltIn builtIn);
+    uint32_t loadSubgroupBuiltin(BuiltIn builtIn);
+    uint32_t subgroupShuffle(uint32_t valueType, uint32_t value, uint32_t index);
+    uint32_t atomicWordPointer(const ir::ValueRef &ref, const std::string &call, Scope &scope);
+    uint32_t atomicFloatHelper(uint32_t base, bool subtract);
+    uint32_t threadgroupGlobalBase(uint32_t constantIndex);
     void emitConvert(const ir::Instruction &instruction, uint32_t result);
     // 정점·조각(WI-15.004)
     bool graphics() const { return mFunction.stage != ir::Stage::Kernel; }
@@ -171,6 +183,7 @@ private:
         Dim dim = Dim::Dim2D;
         bool arrayed = false;
         TexelKind texel = TexelKind::Float;
+        bool depth = false;  // depth2d·depth2d_array(WI-27.008): OpTypeImage Depth 1, 값은 float 하나
     };
     uint32_t signedIntType();
     uint32_t texelVectorType(TexelKind texel);
@@ -188,6 +201,10 @@ private:
     uint32_t toUint32(const ir::ValueRef &ref);
     void emitSample(const ir::Instruction &in, uint32_t index, Dim dim, bool arrayed);
     void emitTextureRead(const ir::Instruction &in, uint32_t index);
+    void emitSampleGrad(const ir::Instruction &in, uint32_t index);
+    void emitDepthSample(const ir::Instruction &in, uint32_t index, bool compare, bool arrayed);
+    void emitDepthRead(const ir::Instruction &in, uint32_t index);
+    uint32_t sampledImage(const TextureVariable &texture, const ir::ValueRef &samplerRef, const std::string &call);
     void emitTextureWrite(const ir::Instruction &in);
     void emitTextureQuery(const ir::Instruction &in, uint32_t result, const std::string &what);
     bool emitMath(const ir::Instruction &in, uint32_t result, const std::string &name);
@@ -221,6 +238,10 @@ private:
     ir::TypeId mFloat4 = 0;
     StructureResult mStructure;
     std::vector<uint32_t> mLabels;   // 블록 → label id
+    std::map<uint32_t, uint32_t> mGlobalBase;  // threadgroup 전역 변수의 상수 번호 → mBases 번호(WI-27.002)
+    std::map<std::pair<uint32_t, bool>, uint32_t> mAtomicFloatHelpers;  // (mBases 번호, 빼기) → 보조 함수 id
+    uint32_t mAtomicHelperType = 0;
+    std::map<BuiltIn, uint32_t> mSubgroupBuiltins;  // SIMD 내장 변수(Input uint, WI-27.003)  // 보조 함수 형식 uint(uint, uint). 같은 형식은 한 번만 선언할 수 있다
     std::vector<uint8_t> mEmitted;   // 블록을 내보내는지(입구에서 도달 가능한지)
     uint32_t mCurrentBlock = 0;
     SpirvWriter mWriter;
@@ -789,6 +810,14 @@ void Generator::emitInstruction(const ir::Instruction &in, uint32_t index)
     case ir::Opcode::FNeg:
         op(Op::FNegate, {type(in.type), result, value(in.operands.at(0))});
         break;
+    case ir::Opcode::Freeze:
+        // Metal 컴파일러가 shuffle 레인 번호 계산 뒤에 남긴다(WI-27.003). 우리 값에는 poison이 없어 그대로 넘긴다.
+        if (irType(in.type).kind == ir::TypeKind::Pointer) {
+            mPointers[index] = pointerOf(in.operands.at(0));
+            break;
+        }
+        op(Op::CopyObject, {type(in.type), result, value(in.operands.at(0))});
+        break;
     case ir::Opcode::ICmp:
     case ir::Opcode::FCmp:
         emitCompare(in, result);
@@ -1143,9 +1172,44 @@ void Generator::setupArguments()
             if (t.kind != ir::TypeKind::Int || (t.bits != 32 && t.bits != 16)) {
                 unsupported(label + " of type " + typeName(arg.type), "expected uint or ushort");
             }
-            const uint32_t variable = interfaceVariable(StorageClass::Input, mUint);
-            decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(BuiltIn::LocalInvocationIndex)});
+            // quadgroup_index_in_threadgroup(WI-27.003)도 같은 내장 변수를 쓰므로 하나만 만든다
+            const uint32_t variable = subgroupBuiltinVariable(BuiltIn::LocalInvocationIndex);
             mPendingArgumentLoads.push_back({i, variable, true, t.bits == 16});
+            break;
+        }
+        case ir::ArgumentRole::ThreadIndexInSimdgroup:
+        case ir::ArgumentRole::SimdgroupIndexInThreadgroup:
+        case ir::ArgumentRole::ThreadsPerSimdgroup:
+        case ir::ArgumentRole::SimdgroupsPerThreadgroup:
+        case ir::ArgumentRole::ThreadIndexInQuadgroup:
+        case ir::ArgumentRole::QuadgroupIndexInThreadgroup:
+        case ir::ArgumentRole::QuadgroupsPerThreadgroup: {
+            // SIMD 그룹 = Vulkan subgroup(번들이 compute subgroup 크기를 32로 고정, WI-27.003). quad는 연속한 4스레드라
+            // subgroup 안 번호 & 3, threadgroup 안 번호 >> 2로 만든다(subgroup 크기가 4의 배수).
+            if (graphics()) {
+                unsupported(label + " (" + ir::roleName(arg.role) + " outside a kernel)");
+            }
+            const ir::Type &t = irType(arg.type);
+            if (t.kind != ir::TypeKind::Int || (t.bits != 32 && t.bits != 16)) {
+                unsupported(label + " of type " + typeName(arg.type), "expected uint or ushort");
+            }
+            mCapabilities.insert(Capability::GroupNonUniform);
+            BuiltIn builtIn = BuiltIn::SubgroupLocalInvocationId;
+            uint32_t derive = 0;
+            switch (arg.role) {
+            case ir::ArgumentRole::SimdgroupIndexInThreadgroup: builtIn = BuiltIn::SubgroupId; break;
+            case ir::ArgumentRole::ThreadsPerSimdgroup: builtIn = BuiltIn::SubgroupSize; break;
+            case ir::ArgumentRole::SimdgroupsPerThreadgroup: builtIn = BuiltIn::NumSubgroups; break;
+            case ir::ArgumentRole::ThreadIndexInQuadgroup: derive = 1; break;
+            case ir::ArgumentRole::QuadgroupIndexInThreadgroup: builtIn = BuiltIn::LocalInvocationIndex; derive = 2; break;
+            case ir::ArgumentRole::QuadgroupsPerThreadgroup: derive = 3; break;
+            default: break;
+            }
+            uint32_t variable = 0;
+            if (derive != 3) {
+                variable = subgroupBuiltinVariable(builtIn);
+            }
+            mPendingArgumentLoads.push_back({i, variable, true, t.bits == 16, derive});
             break;
         }
         case ir::ArgumentRole::VertexId:
@@ -1174,11 +1238,33 @@ void Generator::setupArguments()
 // 내장 변수 인자의 값: uvec3에서 인자 형식(uint, uint2, uint3)에 맞게 꺼낸다.
 void Generator::emitArgumentLoads()
 {
-    for (const auto &[index, variable, direct, narrow] : mPendingArgumentLoads) {
+    for (const auto &[index, variable, direct, narrow, derive] : mPendingArgumentLoads) {
         const ir::Argument &arg = mFunction.arguments.at(index);
         if (direct) {
-            const uint32_t loaded = mWriter.newId();
-            op(Op::Load, {type(narrow ? mUint : arg.type), loaded, variable});
+            uint32_t loaded = mWriter.newId();
+            const uint32_t uintType = type(mUint);
+            if (derive == 3) {
+                // quadgroups_per_threadgroup = threadgroup 스레드 수 / 4
+                const uint32_t size = workgroupSize();
+                uint32_t parts[3];
+                for (uint32_t k = 0; k < 3; ++k) {
+                    parts[k] = mWriter.newId();
+                    op(Op::CompositeExtract, {uintType, parts[k], size, k});
+                }
+                const uint32_t xy = mWriter.newId();
+                op(Op::IMul, {uintType, xy, parts[0], parts[1]});
+                const uint32_t xyz = mWriter.newId();
+                op(Op::IMul, {uintType, xyz, xy, parts[2]});
+                op(Op::ShiftRightLogical, {uintType, loaded, xyz, uintId(2)});
+            } else {
+                op(Op::Load, {type(narrow || derive != 0 ? mUint : arg.type), loaded, variable});
+                if (derive == 1 || derive == 2) {
+                    const uint32_t derived = mWriter.newId();
+                    op(derive == 1 ? Op::BitwiseAnd : Op::ShiftRightLogical,
+                       {uintType, derived, loaded, uintId(derive == 1 ? 3 : 2)});
+                    loaded = derived;
+                }
+            }
             mArgumentValues[index] = loaded;
             if (narrow) {
                 const uint32_t narrowed = mWriter.newId();
@@ -1240,6 +1326,10 @@ PointerValue Generator::pointerOf(const ir::ValueRef &ref)
             return found->second;
         }
         unsupported("pointer from '" + mFunction.instructions.at(ref.index).opcodeName + "'");
+    }
+    if (ref.kind == ir::ValueKind::Constant && mModule.constants.at(ref.index).kind == ir::ConstantKind::Global &&
+        mModule.constants.at(ref.index).addressSpace == 3 && !graphics()) {
+        return {threadgroupGlobalBase(ref.index), {}};
     }
     unsupported("constant pointer");
 }
@@ -1428,6 +1518,39 @@ void Generator::setupLocalVariables()
     }
 }
 
+// 커널 안에 선언한 threadgroup 변수(`threadgroup T x;`, AIR에서는 주소 공간 3의 전역 변수, WI-27.002)는 워드 배열
+// Workgroup 변수로 만든다. 크기는 담는 형식에서 정해지고 [[threadgroup(n)]] 인자와 달리 dispatch에서 바꾸지 않는다.
+// 초기값은 없다(Metal도 threadgroup 변수를 초기화하지 않는다).
+uint32_t Generator::threadgroupGlobalBase(uint32_t constantIndex)
+{
+    const auto found = mGlobalBase.find(constantIndex);
+    if (found != mGlobalBase.end()) {
+        return found->second;
+    }
+    const ir::Constant &global = mModule.constants.at(constantIndex);
+    const std::optional<ir::Layout> layout = ir::layoutOf(mModule, global.valueType);
+    if (!layout) {
+        unsupported("threadgroup variable '" + global.text + "' of " + typeName(global.valueType));
+    }
+    const uint64_t words = (layout->size + kWordBytes - 1) / kWordBytes;
+    if (words == 0 || words > kMaxLocalWords) {
+        unsupported("threadgroup variable '" + global.text + "' of " + std::to_string(layout->size) + " bytes");
+    }
+    const uint32_t arrayType = mWriter.newId();
+    mWriter.emit(Section::TypesConstantsGlobals, Op::TypeArray, {arrayType, wordType(), uintConstant32(static_cast<uint32_t>(words))});
+    PointerBase base;
+    base.storage = StorageClass::Workgroup;
+    base.variable = mWriter.newId();
+    base.name = global.text;
+    mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
+                 {pointerType(StorageClass::Workgroup, arrayType), base.variable, static_cast<uint32_t>(StorageClass::Workgroup)});
+    mInterface.push_back(base.variable);
+    mBases.push_back(base);
+    const uint32_t index = static_cast<uint32_t>(mBases.size() - 1);
+    mGlobalBase[constantIndex] = index;
+    return index;
+}
+
 uint32_t Generator::wordPointer(const PointerValue &pointer, uint32_t wordIndex)
 {
     const PointerBase &base = mBases.at(pointer.base);
@@ -1541,9 +1664,114 @@ void Generator::emitLoad(const ir::Instruction &in, uint32_t result)
     }
 }
 
+// 8·16비트 원소(스칼라·벡터 4개까지)의 쓰기(WI-27.008). 워드 배열 메모리라 원소가 담긴 워드의 다른 바이트를 건드리면 안 된다
+// (다른 스레드가 같은 워드의 다른 원소를 쓸 수 있음). 그래서:
+//   - 원소 전체가 4바이트 배수이고 4바이트로 정렬돼 있으면(uchar4, half2, half4 등) 워드 단위로 묶어 그대로 쓴다.
+//   - 아니면 원소마다 워드에서 자기 바이트만 바꾼다: 장치·threadgroup 메모리는 원자 and(자기 바이트 지우기)와 원자 or(값 넣기),
+//     지역 변수(스레드 혼자 씀)는 읽고 고쳐 쓰기. 같은 원소를 두 스레드가 쓰는 경우의 결과는 Metal에서도 정해지지 않는다.
+void Generator::emitNarrowStore(const ir::Instruction &in)
+{
+    const ir::TypeId valueType = operandType(in.operands.at(0));
+    const ir::Type &t = irType(valueType);
+    const ir::Type &scalar = scalarOf(valueType);
+    const uint32_t elementBytes = scalar.bits / 8;
+    const uint32_t count = t.kind == ir::TypeKind::Vector ? static_cast<uint32_t>(t.count) : 1;
+    if (in.alignment % elementBytes != 0) {
+        unsupported("store of " + typeName(valueType) + " with alignment " + std::to_string(in.alignment));
+    }
+    const PointerValue pointer = pointerOf(in.operands.at(1));
+    const uint32_t stored = value(in.operands.at(0));
+    const uint32_t totalBytes = elementBytes * count;
+    const uint32_t uintType = wordType();
+    if (totalBytes % kWordBytes == 0 && in.alignment % kWordBytes == 0) {
+        const uint32_t words = totalBytes / kWordBytes;
+        ir::TypeId packedType = mUint;
+        if (words > 1) {
+            ir::Type v;
+            v.kind = ir::TypeKind::Vector;
+            v.element = mUint;
+            v.count = words;
+            packedType = mModule.internType(v);
+        }
+        const uint32_t packed = mWriter.newId();
+        op(Op::Bitcast, {type(packedType), packed, stored});
+        for (uint32_t k = 0; k < words; ++k) {
+            uint32_t part = packed;
+            if (words > 1) {
+                part = mWriter.newId();
+                op(Op::CompositeExtract, {uintType, part, packed, k});
+            }
+            op(Op::Store, {wordPointer(pointer, wordIndexAt(pointer, k)), part});
+        }
+        return;
+    }
+    const PointerBase &base = mBases.at(pointer.base);
+    const uint32_t narrowInt = scalarType(ir::TypeKind::Int, scalar.bits);
+    const uint32_t elementMask = uintId(scalar.bits == 8 ? 0xFFu : 0xFFFFu);
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t element = stored;
+        if (count > 1) {
+            element = mWriter.newId();
+            op(Op::CompositeExtract, {type(t.element), element, stored, k});
+        }
+        if (scalar.kind == ir::TypeKind::Float) {
+            const uint32_t bits = mWriter.newId();
+            op(Op::Bitcast, {narrowInt, bits, element});
+            element = bits;
+        }
+        const uint32_t wide = mWriter.newId();
+        op(Op::UConvert, {uintType, wide, element});
+        const Offset offset = addOffsets(pointer.offset, {true, k * elementBytes, 0});
+        uint32_t wordIndex = 0;
+        uint32_t shift = 0;
+        if (offset.isConstant) {
+            wordIndex = uintId(offset.constant / kWordBytes);
+            shift = uintId((offset.constant % kWordBytes) * 8);
+        } else {
+            wordIndex = mWriter.newId();
+            op(Op::ShiftRightLogical, {uintType, wordIndex, offset.id, uintId(2)});
+            const uint32_t byte = mWriter.newId();
+            op(Op::BitwiseAnd, {uintType, byte, offset.id, uintId(kWordBytes - 1)});
+            shift = mWriter.newId();
+            op(Op::ShiftLeftLogical, {uintType, shift, byte, uintId(3)});
+        }
+        const uint32_t bits = mWriter.newId();
+        op(Op::ShiftLeftLogical, {uintType, bits, wide, shift});
+        const uint32_t placedMask = mWriter.newId();
+        op(Op::ShiftLeftLogical, {uintType, placedMask, elementMask, shift});
+        const uint32_t keep = mWriter.newId();
+        op(Op::Not, {uintType, keep, placedMask});
+        const uint32_t target = wordPointer({pointer.base, offset}, wordIndex);
+        if (base.storage == StorageClass::Function) {
+            const uint32_t word = mWriter.newId();
+            op(Op::Load, {uintType, word, target});
+            const uint32_t cleared = mWriter.newId();
+            op(Op::BitwiseAnd, {uintType, cleared, word, keep});
+            const uint32_t merged = mWriter.newId();
+            op(Op::BitwiseOr, {uintType, merged, cleared, bits});
+            op(Op::Store, {target, merged});
+            continue;
+        }
+        const uint32_t scope = uintId(static_cast<uint32_t>(base.storage == StorageClass::Workgroup ? Scope::Workgroup : Scope::Device));
+        const uint32_t relaxed = uintId(kSemanticsRelaxed);
+        op(Op::AtomicAnd, {uintType, mWriter.newId(), target, scope, relaxed, keep});
+        op(Op::AtomicOr, {uintType, mWriter.newId(), target, scope, relaxed, bits});
+    }
+}
+
 void Generator::emitStore(const ir::Instruction &in)
 {
     const ir::TypeId valueType = operandType(in.operands.at(0));
+    {
+        const ir::Type &storedType = irType(valueType);
+        const ir::Type &storedScalar = scalarOf(valueType);
+        if ((storedScalar.bits == 8 || storedScalar.bits == 16) &&
+            (storedScalar.kind == ir::TypeKind::Int || storedScalar.kind == ir::TypeKind::Float) &&
+            (storedType.kind != ir::TypeKind::Vector || storedType.count <= 4)) {
+            emitNarrowStore(in);
+            return;
+        }
+    }
     const uint32_t words = wordCountOf(valueType, "store");
     if (in.alignment % kWordBytes != 0) {
         unsupported("store of " + typeName(valueType) + " with alignment " + std::to_string(in.alignment));
@@ -1875,7 +2103,7 @@ uint32_t Generator::descriptorSet() const
 }
 
 // "texture2d<float, sample>" 같은 형식 이름에서 차원·배열 여부·원소 형식을 읽는다(MA-62).
-static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, std::string &element)
+static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, std::string &element, bool &depth)
 {
     const size_t open = name.find('<');
     if (open == std::string::npos) {
@@ -1891,12 +2119,20 @@ static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, s
     } kinds[] = {{"texture1d", Dim::Dim1D, false},       {"texture1d_array", Dim::Dim1D, true},
                  {"texture2d", Dim::Dim2D, false},       {"texture2d_array", Dim::Dim2D, true},
                  {"texture3d", Dim::Dim3D, false},       {"texturecube", Dim::Cube, false}};
+    depth = false;
     for (const auto &k : kinds) {
         if (kind == k.name) {
             dim = k.dim;
             arrayed = k.arrayed;
             return true;
         }
+    }
+    // 깊이 텍스처(WI-27.008): 값은 float 하나
+    if (kind == "depth2d" || kind == "depth2d_array") {
+        dim = Dim::Dim2D;
+        arrayed = kind == "depth2d_array";
+        depth = true;
+        return element == "float";
     }
     return false;
 }
@@ -1910,8 +2146,11 @@ void Generator::setupTexture(uint32_t index)
     }
     TextureVariable texture;
     std::string element;
-    if (!parseTextureType(arg.argTypeName, texture.dim, texture.arrayed, element)) {
-        unsupported(label, "only texture1d, texture1d_array, texture2d, texture2d_array, texture3d and texturecube");
+    if (!parseTextureType(arg.argTypeName, texture.dim, texture.arrayed, element, texture.depth)) {
+        unsupported(label, "only texture1d, texture1d_array, texture2d, texture2d_array, texture3d, texturecube and depth2d(_array)<float>");
+    }
+    if (texture.depth && (arg.textureAccess == ir::TextureAccess::Write || arg.textureAccess == ir::TextureAccess::ReadWrite)) {
+        unsupported(label, "depth textures are read or sampled only");
     }
     if (element == "float" || element == "half") {
         texture.texel = TexelKind::Float;
@@ -1933,8 +2172,10 @@ void Generator::setupTexture(uint32_t index)
     if (texture.storage) {
         mCapabilities.insert(Capability::StorageImageWriteWithoutFormat);
     }
+    // 깊이 텍스처는 Depth 1인 다른 형식이다(비교 표본 OpImageSampleDref*가 요구). texel 자리에 구별 값을 더한다.
+    constexpr uint32_t kDepthKey = 16;
     const auto key = std::make_tuple(static_cast<uint32_t>(texture.dim), texture.arrayed ? 1u : 0u, sampled,
-                                     static_cast<uint32_t>(texture.texel));
+                                     static_cast<uint32_t>(texture.texel) + (texture.depth ? kDepthKey : 0u));
     const auto found = mImageTypes.find(key);
     if (found != mImageTypes.end()) {
         texture.imageType = found->second;
@@ -1946,8 +2187,8 @@ void Generator::setupTexture(uint32_t index)
                                                                         : signedIntType();
         texture.imageType = mWriter.newId();
         mWriter.emit(Section::TypesConstantsGlobals, Op::TypeImage,
-                     {texture.imageType, sampledType, static_cast<uint32_t>(texture.dim), 0, texture.arrayed ? 1u : 0u, 0, sampled,
-                      kImageFormatUnknown});
+                     {texture.imageType, sampledType, static_cast<uint32_t>(texture.dim), texture.depth ? 1u : 0u,
+                      texture.arrayed ? 1u : 0u, 0, sampled, kImageFormatUnknown});
         mImageTypes[key] = texture.imageType;
     }
     texture.variable = mWriter.newId();
@@ -2269,6 +2510,165 @@ void Generator::emitSample(const ir::Instruction &in, uint32_t index, Dim dim, b
     }
     mWriter.emitWords(Section::Functions, implicit ? Op::ImageSampleImplicitLod : Op::ImageSampleExplicitLod, operands);
     mPairValues[index] = texelResult(texture, in.type, sampled, call);
+}
+
+// 텍스처와 샘플러를 묶은 값(OpSampledImage)
+uint32_t Generator::sampledImage(const TextureVariable &texture, const ir::ValueRef &samplerRef, const std::string &call)
+{
+    const uint32_t image = mWriter.newId();
+    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t sampler = loadSampler(samplerRef, call.c_str());
+    auto sampledType = mSampledImageTypes.find(texture.imageType);
+    if (sampledType == mSampledImageTypes.end()) {
+        const uint32_t id = mWriter.newId();
+        mWriter.emit(Section::TypesConstantsGlobals, Op::TypeSampledImage, {id, texture.imageType});
+        sampledType = mSampledImageTypes.emplace(texture.imageType, id).first;
+    }
+    const uint32_t combined = mWriter.newId();
+    op(Op::SampledImage, {sampledType->second, combined, image, sampler});
+    return combined;
+}
+
+// @air.sample_texture_2d_grad.<T>(텍스처, 샘플러, 좌표, dPdx, dPdy, min_lod_clamp, i1 오프셋 있음, 오프셋, i32) → {T, i8}
+// (WI-27.008, 시험 셰이더 IR로 확인). 기울기를 주는 표본은 어느 단계에서나 OpImageSampleExplicitLod + Grad다.
+void Generator::emitSampleGrad(const ir::Instruction &in, uint32_t index)
+{
+    const std::string call = in.callee;
+    if (in.operands.size() != 9) {
+        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
+    if (texture.storage || texture.depth || texture.dim != Dim::Dim2D || texture.arrayed) {
+        unsupported(call + " on a texture of another kind");
+    }
+    const uint32_t combined = sampledImage(texture, in.operands[1], call);
+    uint32_t mask = kImageOperandGrad;
+    std::vector<uint32_t> imageOperands = {value(in.operands[3]), value(in.operands[4])};
+    const ir::ValueRef &offset = in.operands[7];
+    if (!isZeroConstant(offset)) {
+        if (offset.kind != ir::ValueKind::Constant) {
+            unsupported(call + " with a non-constant offset");
+        }
+        mask |= kImageOperandConstOffset;
+        imageOperands.push_back(value(offset));
+    }
+    const ir::ValueRef &minLod = in.operands[5];
+    if (!isZeroConstant(minLod)) {
+        mask |= kImageOperandMinLod;
+        mCapabilities.insert(Capability::MinLod);
+        imageOperands.push_back(value(minLod));
+    }
+    const uint32_t sampled = mWriter.newId();
+    std::vector<uint32_t> operands = {texelVectorType(texture.texel), sampled, combined, value(in.operands[2]), mask};
+    operands.insert(operands.end(), imageOperands.begin(), imageOperands.end());
+    mWriter.emitWords(Section::Functions, Op::ImageSampleExplicitLod, operands);
+    mPairValues[index] = texelResult(texture, in.type, sampled, call);
+}
+
+// 깊이 표본(WI-27.008, 시험 셰이더 IR로 확인. 샘플러 뒤의 i32 1은 깊이 함수에만 있음):
+//   @air.sample_depth_2d.f32(텍스처, 샘플러, i32, 좌표, i1, 오프셋, i1 level, bias 또는 level, min_lod_clamp, i32) → {float, i8}
+//   @air.sample_compare_depth_2d.f32(텍스처, 샘플러, i32, 좌표, 기준값, i1, 오프셋, i1 level, level, min_lod_clamp, i32)
+//   배열(_array)은 좌표 뒤에 배열 번호(uint)가 하나 더 온다.
+// 비교는 OpImageSampleDref*(샘플러의 compareOp는 번들이 MTLSamplerDescriptor.compareFunction·상수 샘플러에서 정함), 그냥
+// 표본은 결과 벡터의 x다. 조각 단계가 아니면 Metal처럼 LOD 0으로 읽는다.
+void Generator::emitDepthSample(const ir::Instruction &in, uint32_t index, bool compare, bool arrayed)
+{
+    const std::string call = in.callee;
+    const size_t expected = (compare ? 11 : 10) + (arrayed ? 1 : 0);
+    if (in.operands.size() != expected) {
+        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
+    if (!texture.depth || texture.arrayed != arrayed) {
+        unsupported(call + " on a texture that is not a matching depth texture");
+    }
+    const uint32_t combined = sampledImage(texture, in.operands[1], call);
+    size_t next = 3;
+    uint32_t coordinate = value(in.operands[next++]);
+    if (arrayed) {
+        const uint32_t layer = mWriter.newId();
+        op(Op::ConvertUToF, {type(mFloat), layer, toUint32(in.operands[next++])});
+        ir::Type v3;
+        v3.kind = ir::TypeKind::Vector;
+        v3.element = mFloat;
+        v3.count = 3;
+        const uint32_t packed = mWriter.newId();
+        const uint32_t x = mWriter.newId();
+        const uint32_t y = mWriter.newId();
+        op(Op::CompositeExtract, {type(mFloat), x, coordinate, 0});
+        op(Op::CompositeExtract, {type(mFloat), y, coordinate, 1});
+        op(Op::CompositeConstruct, {type(mModule.internType(v3)), packed, x, y, layer});
+        coordinate = packed;
+    }
+    const uint32_t reference = compare ? value(in.operands[next++]) : 0;
+    ++next;  // i1(쓰임 미확인, 시험 셰이더에서 늘 true)
+    const ir::ValueRef &offset = in.operands[next++];
+    const bool level = constantBool(in.operands[next++], call);
+    const ir::ValueRef &amount = in.operands[next++];
+    const ir::ValueRef &minLod = in.operands[next++];
+    const bool implicit = mFunction.stage == ir::Stage::Fragment && !level;
+    uint32_t mask = 0;
+    std::vector<uint32_t> imageOperands;
+    if (implicit && !isZeroConstant(amount)) {
+        mask |= kImageOperandBias;
+        imageOperands.push_back(value(amount));
+    }
+    if (!implicit) {
+        mask |= kImageOperandLod;
+        imageOperands.push_back(level ? value(amount) : splatConstant(mFloat, 0, 0.0));
+    }
+    if (!isZeroConstant(offset)) {
+        if (offset.kind != ir::ValueKind::Constant) {
+            unsupported(call + " with a non-constant offset");
+        }
+        mask |= kImageOperandConstOffset;
+        imageOperands.push_back(value(offset));
+    }
+    if (!isZeroConstant(minLod)) {
+        mask |= kImageOperandMinLod;
+        mCapabilities.insert(Capability::MinLod);
+        imageOperands.push_back(value(minLod));
+    }
+    const uint32_t floatType = type(mFloat);
+    uint32_t depthValue = mWriter.newId();
+    if (compare) {
+        std::vector<uint32_t> operands = {floatType, depthValue, combined, coordinate, reference};
+        if (mask != 0) {
+            operands.push_back(mask);
+            operands.insert(operands.end(), imageOperands.begin(), imageOperands.end());
+        }
+        mWriter.emitWords(Section::Functions, implicit ? Op::ImageSampleDrefImplicitLod : Op::ImageSampleDrefExplicitLod, operands);
+    } else {
+        const uint32_t sampled = mWriter.newId();
+        std::vector<uint32_t> operands = {type(mFloat4), sampled, combined, coordinate};
+        if (mask != 0) {
+            operands.push_back(mask);
+            operands.insert(operands.end(), imageOperands.begin(), imageOperands.end());
+        }
+        mWriter.emitWords(Section::Functions, implicit ? Op::ImageSampleImplicitLod : Op::ImageSampleExplicitLod, operands);
+        op(Op::CompositeExtract, {floatType, depthValue, sampled, 0});
+    }
+    mPairValues[index] = depthValue;
+}
+
+// @air.read_depth_2d.f32(텍스처, i32, 좌표 uint2, LOD, i32 접근) → {float, i8}: OpImageFetch의 x (WI-27.008)
+void Generator::emitDepthRead(const ir::Instruction &in, uint32_t index)
+{
+    const std::string call = in.callee;
+    if (in.operands.size() != 5) {
+        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
+    if (!texture.depth || texture.arrayed) {
+        unsupported(call + " on a texture that is not depth2d");
+    }
+    const uint32_t image = mWriter.newId();
+    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t fetched = mWriter.newId();
+    op(Op::ImageFetch, {type(mFloat4), fetched, image, toUint32(in.operands[2]), kImageOperandLod, toUint32(in.operands[3])});
+    const uint32_t depthValue = mWriter.newId();
+    op(Op::CompositeExtract, {type(mFloat), depthValue, fetched, 0});
+    mPairValues[index] = depthValue;
 }
 
 // @air.read_texture_2d[.i16].<T>(텍스처, 좌표, LOD, i32 접근) → {T, i8}. 표본·읽기 텍스처는 OpImageFetch,
@@ -2597,6 +2997,513 @@ bool Generator::emitMath(const ir::Instruction &in, uint32_t result, const std::
     return false;
 }
 
+// ---------------------------------------------------------------- 원자 연산 (WI-27.002, METAL-DESIGN §5.9, MA-109)
+
+// 원자 연산의 대상 워드 포인터와 범위. 장치 메모리는 Device, threadgroup 메모리는 Workgroup 범위다. 버퍼·threadgroup 메모리는
+// 32비트 워드 배열이라 워드 하나에 원자 명령을 그대로 쓴다.
+uint32_t Generator::atomicWordPointer(const ir::ValueRef &ref, const std::string &call, Scope &scope)
+{
+    const PointerValue pointer = pointerOf(ref);
+    const PointerBase &base = mBases.at(pointer.base);
+    if (base.storage == StorageClass::StorageBuffer) {
+        scope = Scope::Device;
+    } else if (base.storage == StorageClass::Workgroup) {
+        scope = Scope::Workgroup;
+    } else {
+        unsupported(call + " on memory that is not a buffer or threadgroup memory");
+    }
+    return wordPointer(pointer, wordIndexAt(pointer, 0));
+}
+
+// 실수 더하기·빼기의 비교 교환 반복. 장치에 VK_EXT_shader_atomic_float가 없어서(MA-109) 진입 함수 뒤의 보조 함수로 만든다.
+// 진입 함수의 블록 구조를 바꾸지 않으려고 함수로 뺐다. Vulkan 논리 주소 지정에서는 포인터를 함수 인자로 넘길 수 없어
+// 기준 메모리(전역 변수)마다 함수를 따로 두고 워드 번호를 받는다. 돌려주는 값은 바꾸기 전 값의 비트다.
+//   uint helper(uint word, uint valueBits) { expected = atomicLoad(base[word]);
+//     loop { next = bits(float(expected) ± float(valueBits)); seen = atomicCompareExchange(base[word], next, expected);
+//            if (seen == expected) break; expected = seen; } return expected; }
+uint32_t Generator::atomicFloatHelper(uint32_t baseIndex, bool subtract)
+{
+    const auto key = std::make_pair(baseIndex, subtract);
+    const auto found = mAtomicFloatHelpers.find(key);
+    if (found != mAtomicFloatHelpers.end()) {
+        return found->second;
+    }
+    const PointerBase &base = mBases.at(baseIndex);
+    const Scope scope = base.storage == StorageClass::Workgroup ? Scope::Workgroup : Scope::Device;
+    const uint32_t uintType = wordType();
+    const uint32_t floatType = scalarType(ir::TypeKind::Float, 32);
+    const uint32_t boolType = scalarType(ir::TypeKind::Bool, 1);
+    if (mAtomicHelperType == 0) {
+        mAtomicHelperType = mWriter.newId();
+        mWriter.emit(Section::TypesConstantsGlobals, Op::TypeFunction, {mAtomicHelperType, uintType, uintType, uintType});
+    }
+    const uint32_t functionType = mAtomicHelperType;
+    const uint32_t function = mWriter.newId();
+    const uint32_t word = mWriter.newId();
+    const uint32_t valueBits = mWriter.newId();
+    const uint32_t entry = mWriter.newId();
+    const uint32_t header = mWriter.newId();
+    const uint32_t body = mWriter.newId();
+    const uint32_t continueBlock = mWriter.newId();
+    const uint32_t merge = mWriter.newId();
+    const uint32_t pointer = mWriter.newId();
+    const uint32_t initial = mWriter.newId();
+    const uint32_t expected = mWriter.newId();
+    const uint32_t current = mWriter.newId();
+    const uint32_t operand = mWriter.newId();
+    const uint32_t combined = mWriter.newId();
+    const uint32_t next = mWriter.newId();
+    const uint32_t seen = mWriter.newId();
+    const uint32_t done = mWriter.newId();
+    const uint32_t scopeId = uintId(static_cast<uint32_t>(scope));
+    const uint32_t relaxed = uintId(kSemanticsRelaxed);
+    const auto emit = [&](Op opcode, std::initializer_list<uint32_t> operands) {
+        mWriter.emit(Section::HelperFunctions, opcode, operands);
+    };
+    emit(Op::Function, {uintType, function, kFunctionControlNone, functionType});
+    emit(Op::FunctionParameter, {uintType, word});
+    emit(Op::FunctionParameter, {uintType, valueBits});
+    emit(Op::Label, {entry});
+    if (base.storage == StorageClass::StorageBuffer) {
+        emit(Op::AccessChain, {pointerType(StorageClass::StorageBuffer, uintType), pointer, base.variable, uintId(0), word});
+    } else {
+        emit(Op::AccessChain, {pointerType(base.storage, uintType), pointer, base.variable, word});
+    }
+    emit(Op::AtomicLoad, {uintType, initial, pointer, scopeId, relaxed});
+    emit(Op::Branch, {header});
+    emit(Op::Label, {header});
+    emit(Op::Phi, {uintType, expected, initial, entry, seen, continueBlock});
+    constexpr uint32_t kLoopControlNone = 0;
+    emit(Op::LoopMerge, {merge, continueBlock, kLoopControlNone});
+    emit(Op::Branch, {body});
+    emit(Op::Label, {body});
+    emit(Op::Bitcast, {floatType, current, expected});
+    emit(Op::Bitcast, {floatType, operand, valueBits});
+    emit(subtract ? Op::FSub : Op::FAdd, {floatType, combined, current, operand});
+    emit(Op::Bitcast, {uintType, next, combined});
+    emit(Op::AtomicCompareExchange, {uintType, seen, pointer, scopeId, relaxed, relaxed, next, expected});
+    emit(Op::IEqual, {boolType, done, seen, expected});
+    emit(Op::BranchConditional, {done, merge, continueBlock});
+    emit(Op::Label, {continueBlock});
+    emit(Op::Branch, {header});
+    emit(Op::Label, {merge});
+    emit(Op::ReturnValue, {expected});
+    emit(Op::FunctionEnd, {});
+    mAtomicFloatHelpers[key] = function;
+    return function;
+}
+
+// @air.atomic.<global|local>.<연산>[.<u|s>].<i32|f32>(포인터, ...값, i32 순서..., i32 범위, i1 volatile) (MA-109):
+//   읽고 고치기(add·sub·min·max·and·or·xor·xchg): (포인터, 값, 순서, 범위, volatile) → 이전 값
+//   load: (포인터, 순서, 범위, volatile) → 값 / store: (포인터, 값, 순서, 범위, volatile)
+//   cmpxchg.weak: (포인터, 기대값 포인터, 새 값, 성공 순서, 실패 순서, 범위, volatile) → 이전 값. 기대값 포인터에는 이전 값을
+//   써 준다(호출한 쪽이 이전 값과 기대값을 비교해 성공을 판단한다, 시험 커널 IR로 확인).
+// 순서는 relaxed(0)만 받는다. 범위는 피연산자가 아니라 메모리 종류로 정한다(장치 Device, threadgroup Workgroup).
+// 처리하지 않는 이름이면 false(호출한 쪽이 이름을 담아 거절한다).
+bool Generator::emitAtomic(const ir::Instruction &in, uint32_t result)
+{
+    std::vector<std::string> parts;
+    for (size_t start = 0;;) {
+        const size_t dot = in.callee.find('.', start);
+        parts.push_back(in.callee.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
+        if (dot == std::string::npos) {
+            break;
+        }
+        start = dot + 1;
+    }
+    // air . atomic . <space> . <op> [. weak|strong] [. u|s] . <type>
+    if (parts.size() < 5 || (parts[2] != "global" && parts[2] != "local")) {
+        return false;
+    }
+    std::string operation = parts[3];
+    size_t next = 4;
+    if (operation == "cmpxchg") {
+        if (parts[next] != "weak" && parts[next] != "strong") {
+            return false;
+        }
+        ++next;
+    }
+    bool isSigned = false;
+    if (parts[next] == "u" || parts[next] == "s") {
+        isSigned = parts[next] == "s";
+        ++next;
+    }
+    if (next + 1 != parts.size()) {
+        return false;
+    }
+    const std::string &valueType = parts[next];
+    const bool isFloat = valueType == "f32";
+    if (valueType != "i32" && !isFloat) {
+        return false;  // 64비트 원자 연산은 쓰임이 없어 아직 넣지 않았다(MA-109)
+    }
+    const bool isLoad = operation == "load";
+    const bool isStore = operation == "store";
+    const bool isCompareExchange = operation == "cmpxchg";
+    // 순서 피연산자: 읽고 고치기·store는 2번, load는 1번, cmpxchg는 3·4번
+    const size_t expectedOperands = isLoad ? 4 : isCompareExchange ? 7 : 5;
+    if (in.operands.size() != expectedOperands) {
+        unsupported("call to " + in.callee + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const size_t firstOrder = isLoad ? 1 : isCompareExchange ? 3 : 2;
+    const size_t lastOrder = isCompareExchange ? 4 : firstOrder;
+    for (size_t k = firstOrder; k <= lastOrder; ++k) {
+        if (!isZeroConstant(in.operands[k])) {
+            unsupported("call to " + in.callee + " with a memory order other than relaxed");
+        }
+    }
+    Scope scope = Scope::Device;
+    const uint32_t pointer = atomicWordPointer(in.operands[0], in.callee, scope);
+    const uint32_t scopeId = uintId(static_cast<uint32_t>(scope));
+    const uint32_t relaxed = uintId(kSemanticsRelaxed);
+    const uint32_t uintType = wordType();
+    const auto asWord = [&](const ir::ValueRef &ref) {
+        const uint32_t v = value(ref);
+        if (!isFloat) {
+            return v;
+        }
+        const uint32_t cast = mWriter.newId();
+        op(Op::Bitcast, {uintType, cast, v});
+        return cast;
+    };
+    const auto finish = [&](uint32_t word) {
+        // 결과는 미리 정한 id로: 정수는 같은 형식이라 복사, 실수는 비트 변환
+        op(isFloat ? Op::Bitcast : Op::CopyObject, {type(in.type), result, word});
+    };
+    if (isLoad) {
+        const uint32_t loaded = mWriter.newId();
+        op(Op::AtomicLoad, {uintType, loaded, pointer, scopeId, relaxed});
+        finish(loaded);
+        return true;
+    }
+    if (isStore) {
+        op(Op::AtomicStore, {pointer, scopeId, relaxed, asWord(in.operands[1])});
+        return true;
+    }
+    if (isCompareExchange) {
+        if (isFloat) {
+            unsupported("call to " + in.callee);
+        }
+        const PointerValue expectedPointer = pointerOf(in.operands[1]);
+        const uint32_t expectedWordPointer = wordPointer(expectedPointer, wordIndexAt(expectedPointer, 0));
+        const uint32_t expected = mWriter.newId();
+        op(Op::Load, {uintType, expected, expectedWordPointer});
+        const uint32_t old = mWriter.newId();
+        op(Op::AtomicCompareExchange, {uintType, old, pointer, scopeId, relaxed, relaxed, value(in.operands[2]), expected});
+        // 실패하면 기대값이 현재 값으로 바뀐다. 성공하면 old == expected라 같은 값을 쓴다.
+        op(Op::Store, {expectedWordPointer, old});
+        finish(old);
+        return true;
+    }
+    if (isFloat) {
+        if (operation != "add" && operation != "sub" && operation != "xchg") {
+            unsupported("call to " + in.callee);
+        }
+        if (operation == "xchg") {
+            const uint32_t old = mWriter.newId();
+            op(Op::AtomicExchange, {uintType, old, pointer, scopeId, relaxed, asWord(in.operands[1])});
+            finish(old);
+            return true;
+        }
+        const PointerValue target = pointerOf(in.operands[0]);
+        const uint32_t helper = atomicFloatHelper(target.base, operation == "sub");
+        const uint32_t old = mWriter.newId();
+        op(Op::FunctionCall, {uintType, old, helper, wordIndexAt(target, 0), asWord(in.operands[1])});
+        finish(old);
+        return true;
+    }
+    Op opcode;
+    if (operation == "add") {
+        opcode = Op::AtomicIAdd;
+    } else if (operation == "sub") {
+        opcode = Op::AtomicISub;
+    } else if (operation == "min") {
+        opcode = isSigned ? Op::AtomicSMin : Op::AtomicUMin;
+    } else if (operation == "max") {
+        opcode = isSigned ? Op::AtomicSMax : Op::AtomicUMax;
+    } else if (operation == "and") {
+        opcode = Op::AtomicAnd;
+    } else if (operation == "or") {
+        opcode = Op::AtomicOr;
+    } else if (operation == "xor") {
+        opcode = Op::AtomicXor;
+    } else if (operation == "xchg") {
+        opcode = Op::AtomicExchange;
+    } else {
+        return false;
+    }
+    const uint32_t old = mWriter.newId();
+    op(opcode, {uintType, old, pointer, scopeId, relaxed, value(in.operands[1])});
+    finish(old);
+    return true;
+}
+
+// ---------------------------------------------------------------- SIMD 그룹·quad (WI-27.003, METAL-DESIGN §5.9, MA-109)
+
+uint32_t Generator::subgroupBuiltinVariable(BuiltIn builtIn)
+{
+    const auto found = mSubgroupBuiltins.find(builtIn);
+    if (found != mSubgroupBuiltins.end()) {
+        return found->second;
+    }
+    // uint 내장 입력 변수(subgroup 번호들, LocalInvocationIndex). Vulkan은 같은 BuiltIn의 입력 변수를 둘 둘 수 없으므로
+    // 하나만 만든다(builtinInput은 uvec3용이라 따로 둔다).
+    const uint32_t variable = interfaceVariable(StorageClass::Input, mUint);
+    decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(builtIn)});
+    mSubgroupBuiltins[builtIn] = variable;
+    return variable;
+}
+
+uint32_t Generator::loadSubgroupBuiltin(BuiltIn builtIn)
+{
+    mCapabilities.insert(Capability::GroupNonUniform);
+    const uint32_t loaded = mWriter.newId();
+    op(Op::Load, {type(mUint), loaded, subgroupBuiltinVariable(builtIn)});
+    return loaded;
+}
+
+uint32_t Generator::subgroupShuffle(uint32_t valueType, uint32_t value, uint32_t index)
+{
+    mCapabilities.insert(Capability::GroupNonUniformShuffle);
+    const uint32_t result = mWriter.newId();
+    op(Op::GroupNonUniformShuffle, {valueType, result, uintId(static_cast<uint32_t>(Scope::Subgroup)), value, index});
+    return result;
+}
+
+// @air.simd_<이름>[.<u|s>].<형식>, @air.quad_<이름>…, @air.get_simdgroup_size.<형식>, @air.simdgroup.barrier(플래그, 범위).
+// 축소·스캔은 GroupNonUniform 산술, shuffle 계열은 레인 번호를 계산해 OpGroupNonUniformShuffle 하나로 만든다(범위 밖 레인은
+// Metal처럼 자기 값을 유지: shuffle_down의 위쪽 delta개, shuffle_up의 아래쪽 delta개). quad는 subgroup 안 연속 4레인이다.
+// 처리하지 않는 이름이면 false.
+bool Generator::emitSimd(const ir::Instruction &in, uint32_t result)
+{
+    const std::string &callee = in.callee;
+    const uint32_t uintType = type(mUint);
+    const uint32_t boolType = scalarType(ir::TypeKind::Bool, 1);
+    const uint32_t subgroup = uintId(static_cast<uint32_t>(Scope::Subgroup));
+    if (callee == "air.simdgroup.barrier") {
+        if (in.operands.size() != 2 || in.operands[0].kind != ir::ValueKind::Constant) {
+            unsupported("air.simdgroup.barrier with non-constant flags");
+        }
+        const uint64_t flags = mModule.constants.at(in.operands[0].index).intBits;
+        constexpr uint64_t kDeviceMemory = 1;
+        constexpr uint64_t kThreadgroupMemory = 2;
+        if ((flags & ~(kDeviceMemory | kThreadgroupMemory)) != 0) {
+            unsupported("air.simdgroup.barrier memory flags " + std::to_string(flags));
+        }
+        uint32_t semantics = flags == 0 ? 0 : kSemanticsAcquireRelease;
+        if ((flags & kThreadgroupMemory) != 0) {
+            semantics |= kSemanticsWorkgroupMemory;
+        }
+        if ((flags & kDeviceMemory) != 0) {
+            semantics |= kSemanticsUniformMemory;
+        }
+        const Scope memoryScope = (flags & kDeviceMemory) != 0 ? Scope::Device : Scope::Workgroup;
+        op(Op::ControlBarrier, {subgroup, uintId(static_cast<uint32_t>(memoryScope)), uintId(semantics)});
+        return true;
+    }
+    if (callee.rfind("air.get_simdgroup_size.", 0) == 0) {
+        const uint32_t size = loadSubgroupBuiltin(BuiltIn::SubgroupSize);
+        const ir::Type &t = irType(in.type);
+        op(t.kind == ir::TypeKind::Int && t.bits == 32 ? Op::CopyObject : Op::UConvert, {type(in.type), result, size});
+        return true;
+    }
+    const bool isSimd = callee.rfind("air.simd_", 0) == 0;
+    const bool isQuad = callee.rfind("air.quad_", 0) == 0;
+    if (!isSimd && !isQuad) {
+        return false;
+    }
+    // 이름과 꼬리(.u|.s, 형식) 나누기
+    const std::string rest = callee.substr(isSimd ? 9 : 9);  // "air.simd_" 또는 "air.quad_" 뒤
+    const size_t dot = rest.find('.');
+    const std::string name = rest.substr(0, dot);
+    const bool isSigned = rest.find(".s.") != std::string::npos;
+    const ir::Type &scalar = scalarOf(in.type);
+    const bool isFloat = scalar.kind == ir::TypeKind::Float;
+    const uint32_t resultType = type(in.type);
+    const auto lane = [&]() { return loadSubgroupBuiltin(BuiltIn::SubgroupLocalInvocationId); };
+    const auto bin = [&](Op opcode, uint32_t t, uint32_t a, uint32_t b) {
+        const uint32_t r = mWriter.newId();
+        op(opcode, {t, r, a, b});
+        return r;
+    };
+    const auto select = [&](uint32_t t, uint32_t condition, uint32_t a, uint32_t b) {
+        const uint32_t r = mWriter.newId();
+        op(Op::Select, {t, r, condition, a, b});
+        return r;
+    };
+    const auto shuffleTo = [&](uint32_t index) {
+        const uint32_t shuffled = subgroupShuffle(resultType, value(in.operands.at(0)), index);
+        op(Op::CopyObject, {resultType, result, shuffled});
+    };
+    // 축소·스캔
+    struct Arith {
+        const char *name;
+        Op intOp;
+        Op signedOp;
+        Op floatOp;
+    };
+    static const Arith kArith[] = {
+        {"sum", Op::GroupNonUniformIAdd, Op::GroupNonUniformIAdd, Op::GroupNonUniformFAdd},
+        {"product", Op::GroupNonUniformIMul, Op::GroupNonUniformIMul, Op::GroupNonUniformFMul},
+        {"max", Op::GroupNonUniformUMax, Op::GroupNonUniformSMax, Op::GroupNonUniformFMax},
+        {"min", Op::GroupNonUniformUMin, Op::GroupNonUniformSMin, Op::GroupNonUniformFMin},
+        {"and", Op::GroupNonUniformBitwiseAnd, Op::GroupNonUniformBitwiseAnd, Op::GroupNonUniformBitwiseAnd},
+        {"or", Op::GroupNonUniformBitwiseOr, Op::GroupNonUniformBitwiseOr, Op::GroupNonUniformBitwiseOr},
+        {"xor", Op::GroupNonUniformBitwiseXor, Op::GroupNonUniformBitwiseXor, Op::GroupNonUniformBitwiseXor},
+    };
+    for (const std::string prefix : {"", "prefix_inclusive_", "prefix_exclusive_"}) {
+        for (const Arith &a : kArith) {
+            if (name != prefix + a.name) {
+                continue;
+            }
+            const bool bitwise = a.intOp == a.floatOp;
+            if (in.operands.size() != 1 || (bitwise && (isFloat || scalar.kind != ir::TypeKind::Int)) ||
+                (!prefix.empty() && isQuad)) {
+                return false;
+            }
+            GroupOperation operation = GroupOperation::Reduce;
+            if (prefix == "prefix_inclusive_") {
+                operation = GroupOperation::InclusiveScan;
+            } else if (prefix == "prefix_exclusive_") {
+                operation = GroupOperation::ExclusiveScan;
+            }
+            if (isQuad) {
+                operation = GroupOperation::ClusteredReduce;
+                mCapabilities.insert(Capability::GroupNonUniformClustered);
+            } else {
+                mCapabilities.insert(Capability::GroupNonUniformArithmetic);
+            }
+            const Op opcode = isFloat ? a.floatOp : isSigned ? a.signedOp : a.intOp;
+            std::vector<uint32_t> operands = {resultType, result, subgroup, static_cast<uint32_t>(operation),
+                                              value(in.operands[0])};
+            if (isQuad) {
+                operands.push_back(uintId(4));
+            }
+            mWriter.emitWords(Section::Functions, opcode, operands);
+            return true;
+        }
+    }
+    // 투표
+    if (name == "any" || name == "all") {
+        if (in.operands.size() != 1 || !isBoolTyped(in.type)) {
+            return false;
+        }
+        if (isSimd) {
+            mCapabilities.insert(Capability::GroupNonUniformVote);
+            op(name == "any" ? Op::GroupNonUniformAny : Op::GroupNonUniformAll, {boolType, result, subgroup, value(in.operands[0])});
+            return true;
+        }
+        // quad: 0/1을 4레인 묶음으로 or·and 축소
+        mCapabilities.insert(Capability::GroupNonUniformClustered);
+        const uint32_t asUint = select(uintType, value(in.operands[0]), uintId(1), uintId(0));
+        const uint32_t reduced = mWriter.newId();
+        op(name == "any" ? Op::GroupNonUniformBitwiseOr : Op::GroupNonUniformBitwiseAnd,
+           {uintType, reduced, subgroup, static_cast<uint32_t>(GroupOperation::ClusteredReduce), asUint, uintId(4)});
+        op(Op::INotEqual, {boolType, result, reduced, uintId(0)});
+        return true;
+    }
+    if (isSimd && name == "is_first" && in.operands.empty()) {
+        op(Op::GroupNonUniformElect, {boolType, result, subgroup});
+        mCapabilities.insert(Capability::GroupNonUniform);
+        return true;
+    }
+    if (isSimd && name == "ballot" && in.operands.size() == 1) {
+        // simd_vote의 비트(레인 i = 비트 i). subgroup 크기 64까지 담는다.
+        const ir::Type &t = irType(in.type);
+        if (t.kind != ir::TypeKind::Int || t.bits != 64) {
+            return false;
+        }
+        mCapabilities.insert(Capability::GroupNonUniformBallot);
+        ir::Type uvec4Ir;
+        uvec4Ir.kind = ir::TypeKind::Vector;
+        uvec4Ir.element = mUint;
+        uvec4Ir.count = 4;
+        const uint32_t uvec4Type = type(mModule.internType(uvec4Ir));  // 같은 형식은 한 번만 선언
+        const uint32_t uvec4 = mWriter.newId();
+        op(Op::GroupNonUniformBallot, {uvec4Type, uvec4, subgroup, value(in.operands[0])});
+        const uint32_t pair = mWriter.newId();
+        op(Op::VectorShuffle, {type(mUint2), pair, uvec4, uvec4, 0, 1});
+        op(Op::Bitcast, {resultType, result, pair});
+        return true;
+    }
+    if (isSimd && name == "broadcast_first" && in.operands.size() == 1) {
+        mCapabilities.insert(Capability::GroupNonUniformBallot);
+        op(Op::GroupNonUniformBroadcastFirst, {resultType, result, subgroup, value(in.operands[0])});
+        return true;
+    }
+    // shuffle 계열: 두 번째 피연산자(레인·delta·마스크)는 ushort 또는 uint
+    if (in.operands.size() < 2) {
+        return false;
+    }
+    if (name == "shuffle_and_fill_down" || name == "shuffle_and_fill_up") {
+        if (!isSimd || in.operands.size() != 4) {
+            return false;
+        }
+        // 레인을 modulo개씩 나눈 묶음 안에서 아래(위)로 delta만큼 옮기고, 묶음 밖으로 나간 자리는 filling의 값으로 채운다.
+        const uint32_t self = lane();
+        const uint32_t delta = toUint32(in.operands[2]);
+        const uint32_t modulo = toUint32(in.operands[3]);
+        const uint32_t local = bin(Op::UMod, uintType, self, modulo);
+        const uint32_t segment = bin(Op::ISub, uintType, self, local);
+        uint32_t index = 0;
+        uint32_t fromData = 0;
+        if (name == "shuffle_and_fill_down") {
+            const uint32_t j = bin(Op::IAdd, uintType, local, delta);
+            fromData = bin(Op::ULessThan, boolType, j, modulo);
+            const uint32_t wrapped = bin(Op::ISub, uintType, j, modulo);
+            index = bin(Op::IAdd, uintType, segment, select(uintType, fromData, j, wrapped));
+        } else {
+            fromData = bin(Op::UGreaterThanEqual, boolType, local, delta);
+            const uint32_t j = bin(Op::ISub, uintType, local, delta);
+            const uint32_t wrapped = bin(Op::IAdd, uintType, j, modulo);
+            index = bin(Op::IAdd, uintType, segment, select(uintType, fromData, j, wrapped));
+        }
+        const uint32_t data = subgroupShuffle(resultType, value(in.operands[0]), index);
+        const uint32_t filling = subgroupShuffle(resultType, value(in.operands[1]), index);
+        op(Op::Select, {resultType, result, fromData, data, filling});
+        return true;
+    }
+    if (in.operands.size() != 2) {
+        return false;
+    }
+    const uint32_t amount = toUint32(in.operands[1]);
+    if (name == "shuffle" || name == "broadcast") {
+        if (isSimd) {
+            shuffleTo(amount);
+            return true;
+        }
+        // quad_shuffle·quad_broadcast: 같은 quad의 레인
+        const uint32_t base = bin(Op::BitwiseAnd, uintType, lane(), uintId(~3u));
+        shuffleTo(bin(Op::BitwiseOr, uintType, base, bin(Op::BitwiseAnd, uintType, amount, uintId(3))));
+        return true;
+    }
+    if (name == "shuffle_xor") {
+        shuffleTo(bin(Op::BitwiseXor, uintType, lane(), isSimd ? amount : bin(Op::BitwiseAnd, uintType, amount, uintId(3))));
+        return true;
+    }
+    if (name == "shuffle_down" || name == "shuffle_up" || name == "shuffle_rotate_down" || name == "shuffle_rotate_up") {
+        const uint32_t self = lane();
+        const uint32_t position = isSimd ? self : bin(Op::BitwiseAnd, uintType, self, uintId(3));
+        const uint32_t width = isSimd ? loadSubgroupBuiltin(BuiltIn::SubgroupSize) : uintId(4);
+        uint32_t target = 0;
+        if (name == "shuffle_down") {
+            const uint32_t moved = bin(Op::IAdd, uintType, position, amount);
+            const uint32_t inside = bin(Op::ULessThan, boolType, moved, width);
+            target = select(uintType, inside, bin(Op::IAdd, uintType, self, amount), self);
+        } else if (name == "shuffle_up") {
+            const uint32_t inside = bin(Op::UGreaterThanEqual, boolType, position, amount);
+            target = select(uintType, inside, bin(Op::ISub, uintType, self, amount), self);
+        } else {
+            // 회전: 폭 안에서 돈다
+            const uint32_t step = name == "shuffle_rotate_down" ? amount : bin(Op::ISub, uintType, width, bin(Op::UMod, uintType, amount, width));
+            const uint32_t rotated = bin(Op::UMod, uintType, bin(Op::IAdd, uintType, position, step), width);
+            target = bin(Op::IAdd, uintType, bin(Op::ISub, uintType, self, position), rotated);
+        }
+        shuffleTo(target);
+        return true;
+    }
+    return false;
+}
+
 // AIR 내장 함수 호출. threadgroup barrier(커널, METAL-DESIGN §5.2)와 형 변환(air.convert.*, WI-15.004).
 
 // @air.wg.barrier(i32 메모리 플래그, i32 범위): 기준 커널은 (2, 1) = threadgroup 메모리, threadgroup 범위(MA-27).
@@ -2611,8 +3518,29 @@ void Generator::emitCall(const ir::Instruction &in, uint32_t index)
         emitConvert(in, result);
         return;
     }
+    if (in.callee.rfind("air.atomic.", 0) == 0 && emitAtomic(in, result)) {
+        return;
+    }
+    if ((in.callee.rfind("air.simd", 0) == 0 || in.callee.rfind("air.quad_", 0) == 0 ||
+         in.callee.rfind("air.get_simdgroup_size.", 0) == 0) &&
+        emitSimd(in, result)) {
+        return;
+    }
     // 텍스처(이름 뒤의 형식 접미사는 결과 형식이 정한다)
     const auto startsWith = [&](const char *prefix) { return in.callee.rfind(prefix, 0) == 0; };
+    if (startsWith("air.sample_texture_2d_grad.")) {
+        emitSampleGrad(in, index);
+        return;
+    }
+    if (startsWith("air.sample_compare_depth_2d.") || startsWith("air.sample_depth_2d.") ||
+        startsWith("air.sample_compare_depth_2d_array.") || startsWith("air.sample_depth_2d_array.")) {
+        emitDepthSample(in, index, startsWith("air.sample_compare_"), in.callee.find("_array.") != std::string::npos);
+        return;
+    }
+    if (startsWith("air.read_depth_2d.")) {
+        emitDepthRead(in, index);
+        return;
+    }
     if (startsWith("air.sample_texture_2d.")) {
         emitSample(in, index, Dim::Dim2D, false);
         return;

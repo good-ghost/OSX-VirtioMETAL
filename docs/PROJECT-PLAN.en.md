@@ -48,7 +48,8 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P24   | WindowServer compositing wrap-up: stability and defect cleanup | 6 | 5 | 284.5 | **M9**: judge the current WindowServer compositing with AC-19, 21, 22 and decide distribution, real use (Q-06, Q-27) and the next stage — done (2026-12-08, AC-19, 21, 22 passed, M9 partially achieved, decisions: v0.11.0, M7 default, settings pane and recovery script) |
 | P25   | Wrap-up: settings pane, recovery script, release | 7 | 6.5 | 291.0 | **v0.11.0**: add the settings pane, recovery script and agent display name, then `main` merge and `v0.11.0` — done (2026-12-08, `v0.11.0`, with license notices, source made public, GitHub release) |
 | P26   | Deferred items: boot logo, performance, shaders, binary release | 13 | 17.0 | 308.0 | **v0.12.0**: boot logo fix, performance measurement and improvements, shader features in use, distribution bundle (attaching is the user's decision), then `main` merge and `v0.12.0`. WI-26.007 and 008 cancelled (4 man-days, user decision 2026-12-09) — done (2026-12-10, `v0.12.0`, mode switch GPU average 26.6 → 1.6 ms, no binary release, source published, GitHub release) |
-| Total |                      | 180   | 308.0   |       |                                            |
+| P27   | Compute usability, tool polish, shader resumption, new macOS build survey | 12 | 17.0 | 325.0 | **v0.13.0**: atomics and SIMD-group functions, allowing apps opened from Finder, tools on a boot with the driver off, remaining shader features, a new macOS build survey (widening support is the user's decision), then `main` merge and `v0.13.0` WI-27.007 cancelled (2 man-days, user decision 2026-12-10) — done (2026-12-11, `v0.13.0`, no binary release. Support for 13, 14, 15 and 26 in P28) |
+| Total |                      | 192   | 325.0   |       |                                            |
 
 ## 3. Working rules
 
@@ -939,6 +940,50 @@ This phase handles the boot logo, remaining shaders and performance work deferre
 - WI-26.013
   - [X] At large HiDPI modes every mapping failure recovers with 0 unsubmitted command buffers, GPU time stays at the WI-26.004 level, and regressions have 0 failures (NFR-026, REQ-102) — 2026-12-10: buffer memory pool classes changed from powers of two to eight steps per octave (growth under 12.5%), minimum 4 KiB. In the same measurement all 6 mapping failures recovered with 0 unsubmitted, GPU average unchanged (1.5 ms), 0 failures in allowed-app regressions (METAL-ANALYSIS MA-105, METAL-DESIGN)
 
+### P27. Compute usability, tool polish, shader resumption, new macOS build survey
+
+This phase handles the four lines left after P26 (compute usability, tool and boot polish, resuming the cancelled shader features, and a new macOS build survey) in one phase (user choice 2026-12-10, REQUIREMENT v4.11). The four lines do not wait for each other, and the phase ends with an integrated retest and `v0.13.0` (**v0.13.0**). The user decides the Finder allowance method (Q-28) and the build to survey (Q-29) when those WIs start, and whether to widen the supported builds in WI-27.010. Details are in phases/PHASE-PLAN-27.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [X]    | WI-27.001 | Compute feature survey (device support, AIR calls, list to add) | 0.5 |
+| [X]    | WI-27.002 | Converter: atomics | 2 |
+| [X]    | WI-27.003 | Converter: SIMD-group functions and built-ins | 2 |
+| [X]    | WI-27.004 | Allowing apps opened from Finder (Q-28) | 2 |
+| [X]    | WI-27.005 | Tools: overlay detection on a boot with the driver off | 0.5 |
+| [X]    | WI-27.006 | First-scanout blink observation and improvement attempt | 1 |
+| [-]    | WI-27.007 | ~~Converter: framebuffer fetch and attachment reads (WI-26.007 resumed)~~ (cancelled) | 2 |
+| [X]    | WI-27.008 | Converter: remaining shader features (WI-26.008 resumed) | 2 |
+| [X]    | WI-27.009 | New macOS build survey (Q-29, the user prepares the VM) | 2 |
+| [X]    | WI-27.010 | Supported build decision material (user decision) | 1 |
+| [X]    | WI-27.011 | Integrated retest | 1.5 |
+| [X]    | WI-27.012 | Release: 0.13.0, `main` merge, `v0.13.0`, public repository | 0.5 |
+
+- WI-27.001
+  - [X] Device support, AIR call names and SPIR-V mappings, and the list to add are in METAL-ANALYSIS (REQ-120) — 2026-12-10: device (new tool `vkcaps`): all subgroup operations supported (default 64, can be fixed to 32 with `subgroupSizeControl`), 32- and 64-bit integer atomics supported, no floating-point atomic extension. AIR call names of test kernels and their SPIR-V mappings; 46 of 118 system metallibs use atomic, SIMD or quad calls (most used: integer atomic add 20, `simd_shuffle_down` 18). The current converter refuses them with names. The list to add is METAL-DESIGN §5.9 (METAL-ANALYSIS MA-109)
+- WI-27.002
+  - [X] Test kernels pass conversion and `spirv-val`, results match CPU values, and the Linux converter tests and regressions have 0 failures (REQ-120, NFR-019) — 2026-12-10: all 32-bit integer atomics (device and threadgroup), floating-point add and subtract (compare-exchange loop, user decision "add it with a compare-exchange loop" (비교-교환 반복으로 넣음)) and exchange, and `threadgroup` variables inside kernels were added. Six test kernels (`atomic.metal`) match the CPU reference on Linux RADV (40 checks) and the VM bundle (`mtlcompute` 323, 4 times). 67 converter unit tests, 116 spirv-val, 28 render, random 221, 0 failures in allowed-app regressions. Floating-point atomic add is slow under contention on one address (2^20 threads 1.57 seconds, recorded as a known limitation in the METAL document) (METAL-ANALYSIS MA-110)
+- WI-27.003
+  - [X] Test kernels pass conversion and `spirv-val`, results match CPU values, `threadExecutionWidth` matches the device, and regressions have 0 failures (REQ-120, NFR-019) — 2026-12-10: 7 SIMD built-in arguments, reductions, scans, shuffles (out-of-range lanes keep their value), fills, broadcasts, votes, ballot, quad functions, the SIMD barrier and LLVM `freeze` were added. The bundle fixes the subgroup size of all compute pipelines at 32 with `threadExecutionWidth` 32 (previously 64) and enables `shaderSubgroupExtendedTypes`. Nine test kernels (`simd.metal`) match the CPU reference on Linux RADV (49 checks) and the VM bundle (`mtlcompute` 351, 4 times). 68 converter unit tests, 127 spirv-val, 28 render, random 221, 0 failures in allowed-app regressions and `vk_check` (METAL-ANALYSIS MA-111)
+- WI-27.004
+  - [X] An app on the list opened from Finder sees the device, apps not on the list and WindowServer do not, login and restart work, and regressions have 0 failures (REQ-125, REQ-094) — 2026-12-10: as decided in Q-28 ("root-owned allow list file"), the bundle checks `/Library/Application Support/VirtioVGA/metal-apps.txt` (root-owned, bundle IDs). WindowServer, `/System` and `com.apple.*` excluded; management script `metal-apps.sh` (in the pkg). Test app with `open`: listed → device and compute correct, not listed → 0 devices. Rebooted with the list present: login and WindowServer normal, 0 crashes. 168 unit tests, 0 regression failures. The allowance state is shown by `metal-apps.sh list` and bundle records (METAL-ANALYSIS MA-112)
+- WI-27.005
+  - [X] Both tools work on an overlay booted with `-vvideooff`, the original VM check is unchanged, and unit tests and regressions have 0 failures (REQ-126) — 2026-12-10: with the driver attached the tools decide by `VVDeviceFeatures` as before, otherwise by the virtio-gpu PCI BAR4 size (test VM hostmem 256 MiB, original MSI-X 4 KiB, threshold 64 MiB). The original side's BAR4 was checked by a host QEMU comparison, and a simulated original is refused in function tests. On a `-vvideooff` boot the user ran `metal-bundle.sh install` and `p10-overlay.sh args` and neither stopped. INSTALL ko/en updated. 164 unit tests, end state M7 with 0 regression failures (METAL-ANALYSIS MA-107)
+- WI-27.006
+  - [X] Tried methods and recordings are in METAL-ANALYSIS; a better method is added if found, otherwise it stays a known limitation; 0 red frames and 0 regression failures (REQ-035) — 2026-12-10: the first SET_SCANOUT is postponed until the first mode change (or 30 seconds) and our screen is mirrored into VGA memory every 50 ms meanwhile (the fourth byte gets the blue byte, because the host VGA display reads that byte as blue). 4 recordings: no 0.7-second flicker in the middle of boot, continuous logo and progress bar, about 0.5 seconds of black screen right before the login screen, 0 red frames. User decision "make it the default" (기본으로 바꿈) (`vvideo_boot_hold=0` restores the old behaviour), REQ-035 v4.12, INSTALL ko/en. 164 unit tests, end state M7 with 0 regression failures (METAL-ANALYSIS MA-108)
+- WI-27.007
+  - [-] ~~Test shaders pass conversion and `spirv-val`, allowed-app results match the reference, and the Linux converter tests and regressions have 0 failures (REQ-111, 118, NFR-019)~~ — **Cancelled (user decision "cancel again and go to WI-27.008" (다시 취소하고 WI-27.008로), 2026-12-10)**: the Venus device (104 extensions) lacks `VK_KHR_dynamic_rendering_local_read` and `VK_EXT_rasterization_order_attachment_access` (host RADV supports them), the only remaining way is copying the render target to a texture per draw (without ordering overlapping primitives in one draw), and x86 macOS apps use framebuffer fetch only on Apple GPU families, so they do not use it on our device (all families no; MA-104 runtime use 0)
+- WI-27.008
+  - [X] Each added feature passes its tests, before and after conversion counts of the QuartzCore default library are recorded, and the Linux converter tests and regressions have 0 failures (REQ-111, 118, NFR-019) — 2026-12-10: depth texture (`depth2d`) compare sampling, sampling and reads, gradient sampling, and 8- and 16-bit buffer writes (word packing or atomic and and or) were added. Tests: 5 narrow write kernels match CPU values on Linux RADV (54 checks) and the VM (`mtlcompute` 366), depth and gradient on VM `mtlsample` 15. 70 converter unit tests, 139 spirv-val, 28 render, 0 regression failures. QuartzCore conversions 130 → 131, SkyLight unchanged at 25 (remaining failures: framebuffer fetch, imageblock, unspecialized function constants, non-constant offsets) (METAL-ANALYSIS MA-113)
+- WI-27.009
+  - [X] A per-build comparison table and test results are in METAL-ANALYSIS, and the original and existing test VMs were not touched (REQ-127, NFR-020, 022) — 2026-12-10: following the user decision (Q-29), surveyed the Ventura 13.7.8 `22H730`, Sonoma 14.8.9 `23J631`, Tahoe 26.7.3 `25G342` and Sequoia 15.8.3 `24H241` images in turn. `mtlifacedump` and `iface-compare.py`: `_limits` is the same on Sonoma and Tahoe, Ventura has 64 fields (refused by the bundle). `bitcodeData` is on `_MTLFunction` everywhere. Added required methods are implemented by `_MTLDevice` or already by the bundle (SDK 26.2). The products use deployment target 15.0 and kext KPI 24, so they cannot run on 13 or 14 (no run tests). On a Tahoe test VM (installed by the user) the kext and bundle work as they are and, with the build check overridden, create the device; compute, texture, state, blit, buffer and queue tests have 0 failures. The only failure cause is the Tahoe compiler's new read form (`air.get_read_sampler`, AIR v28): 3 read shaders, QuartzCore and MPS fail to convert. The development VM only built, the Ventura, Sonoma and Sequoia images only ran the tool (METAL-ANALYSIS MA-114)
+- WI-27.010
+  - [X] The decision material (`work-items/WI-27.010-macos-build-decision.md`) and the user decision are recorded with dates, and NFR-022 and the code match the decision (REQ-127, NFR-022) — 2026-12-10: decision material `work-items/WI-27.010-macos-build-decision.md` (options A keep, B add Tahoe, C add 13 and 14, D move to Tahoe, each with its size; recommended B1). User decision **C, the four builds 13, 14, 15 and 26, in the next phase (P28)**. It is large (8 man-day or more), so P27 does not change the check: NFR-022 v4.15 keeps `24H241` until P28 and the code is unchanged (REQUIREMENT v4.15, Q-05 changed)
+- WI-27.011
+  - [X] 0 failures in all regressions, no panic, WindowServer crash or red boot logo frame in the switch-on test, performance not worse than v0.12.0, and the end state is the same as M7 (AC-19, 21, 22, NFR-025, 026) — 2026-12-11: after installing the release build (`e140d12`), converter (70 unit, 54 kernels, 28 render), 168 unit and M7 regressions with 0 failures. Switch on: 0 red boot logo frames (recording), login, `perf-ws.sh all` (idle CPU 1.5%, mode switch GPU average 1.50 ms with 0.26% over one frame, 0 stale uploads), 20 mode switches, 3 sleeps, an allowed app opened from Finder works, no panic or WindowServer crash. One of 17 mapping failures was not recovered and one command buffer was not submitted (one frame) — user decision "record as a known limit" (알려진 한계로 기록) (the same window share limit as MA-92, a P28 candidate). End state M7, 0 regression failures (METAL-ANALYSIS MA-115)
+- WI-27.012
+  - [X] Regressions pass with the 0.13.0 build, `main` and `v0.13.0` are in the development and public repositories, and the public release has notes only (REQ-124) — 2026-12-11: kext and helper kext `Info.plist` 0.13.0 (the bundle, settings pane, package and distribution bundle follow). 168 kernel unit tests and the Linux converter (70 unit, 54 kernels, 28 render) pass. `VirtioVGA-0.13.0.pkg` and the bundle installed and rebooted, kext 0.13.0 loaded, 0 failures in all regressions. Distribution bundle 0.13.0 checks pass (not attached). After user confirmation ("proceed with all" (전부 진행)), `main` fast-forward merge and annotated tag `v0.13.0` pushed to the development repository, public copy, tag and notes-only release on the public repository
+
 ## 5. Requirements traceability
 
 Requirements marked `W` (excluded from this scope) have no WI.
@@ -974,7 +1019,7 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-032  | M    | WI-2.007                        |
 | REQ-033  | S    | WI-4.004                        |
 | REQ-034  | M    | WI-3.002                        |
-| REQ-035  | S    | WI-2.009, WI-26.002             |
+| REQ-035  | S    | WI-2.009, WI-26.002, WI-27.006 |
 | REQ-036  | M    | WI-2.003, WI-3.001              |
 | REQ-040  | M    | WI-3.001                        |
 | REQ-041  | S    | WI-3.004                        |
@@ -1023,20 +1068,23 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-102  | M    | WI-10.003, WI-13.002 |
 | REQ-103  | S    | WI-11.008 |
 | REQ-110  | S    | WI-14.004, WI-14.007, WI-14.008, WI-14.009, WI-15.007, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.001, WI-22.004, WI-23.001, WI-23.003, WI-24.001, WI-24.002, WI-24.003, WI-26.001, WI-26.002, WI-26.011 (first screen MA-74, defect fixes in P19 to P22, display output path investigation in P23, stability and verdict in P24) |
-| REQ-111  | M    | WI-14.003, WI-14.007, WI-15.006, WI-16.004, WI-17.004, WI-18.002, WI-19.002, WI-20.003, WI-20.007, WI-21.002, WI-21.003, WI-22.001, WI-22.002, WI-26.006, WI-26.007, WI-26.008 |
+| REQ-111  | M    | WI-14.003, WI-14.007, WI-15.006, WI-16.004, WI-17.004, WI-18.002, WI-19.002, WI-20.003, WI-20.007, WI-21.002, WI-21.003, WI-22.001, WI-22.002, WI-26.006, WI-26.007, WI-26.008, WI-27.007, WI-27.008 |
 | REQ-112  | M    | WI-14.003, WI-14.005, WI-14.007, WI-15.002, WI-15.003, WI-19.001, WI-20.001, WI-20.006, WI-21.002, WI-21.003, WI-22.001, WI-22.002, WI-22.003, WI-23.006 |
 | REQ-113  | S    | WI-14.003, WI-14.007, WI-15.003 (drawable textures), display after the M9b decision |
 | REQ-114  | W    | (excluded; stage after M7) |
 | REQ-115  | M    | WI-14.003, WI-14.004, WI-14.005, WI-14.005b, WI-14.006, WI-14.008, WI-23.001, WI-23.002 |
 | REQ-116  | M    | WI-14.002, WI-23.002, WI-24.003, WI-24.005 |
 | REQ-117  | M    | WI-14.001, WI-14.004, WI-24.004 |
-| REQ-118  | M    | WI-14.006 (scope table), WI-15.004, WI-15.005, WI-16.001, WI-16.002, WI-16.003, WI-17.001, WI-17.002, WI-17.003, WI-26.006, WI-26.007, WI-26.008 |
+| REQ-118  | M    | WI-14.006 (scope table), WI-15.004, WI-15.005, WI-16.001, WI-16.002, WI-16.003, WI-17.001, WI-17.002, WI-17.003, WI-26.006, WI-26.007, WI-26.008, WI-27.007, WI-27.008 |
 | REQ-119  | S    | WI-14.003, WI-14.004, WI-14.007 |
-| REQ-120  | C    | WI-14.007 (only what WindowServer needs, in the decision material) |
+| REQ-120  | S    | WI-14.007 (only what WindowServer needs, in the decision material), WI-27.001, WI-27.002, WI-27.003 |
 | REQ-121  | S    | WI-25.001, WI-25.002, WI-25.005, WI-25.006 |
 | REQ-122  | S    | WI-25.003, WI-25.005, WI-25.006 |
 | REQ-123  | S    | WI-25.004, WI-25.005 |
-| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012 |
+| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012, WI-27.012 |
+| REQ-125  | S    | WI-27.004 |
+| REQ-126  | C    | WI-27.005 |
+| REQ-127  | S    | WI-27.009, WI-27.010 |
 | NFR-001  |      | WI-4.003, WI-5.001              |
 | NFR-002  |      | WI-5.002                        |
 | NFR-003  |      | WI-5.003                        |
@@ -1055,13 +1103,13 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | NFR-016  |      | WI-8.004                        |
 | NFR-017  |      | WI-7.008, WI-8.004              |
 | NFR-018  |      | WI-10.004, WI-13.003 |
-| NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001, WI-26.007, WI-26.008 |
+| NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001, WI-26.007, WI-26.008, WI-27.002, WI-27.003, WI-27.007, WI-27.008 |
 | NFR-020  |      | WI-9.001, WI-14.005b, WI-23.002, WI-23.003 |
 | NFR-021  |      | WI-9.005, WI-12.001, WI-12.001b |
-| NFR-022  |      | WI-11.002 |
+| NFR-022  |      | WI-11.002, WI-27.009, WI-27.010 |
 | NFR-023  |      | WI-13.003 |
 | NFR-024  |      | WI-12.001 |
-| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011 |
+| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011, WI-27.011 |
 | NFR-026  |      | WI-14.004, WI-14.007, WI-14.008, WI-26.003, WI-26.004, WI-26.005, WI-26.011, WI-26.013 |
 
 ## 6. Technical points found during planning

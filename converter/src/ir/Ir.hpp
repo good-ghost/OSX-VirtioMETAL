@@ -50,6 +50,7 @@ struct Constant {
     std::vector<uint32_t> elements;    // Aggregate: 원소 상수 번호, Global: 초기값 상수 번호(있으면 하나)
     std::string text;                  // Unsupported: LLVM 상수 문자열, Global: 전역 변수 이름
     uint32_t addressSpace = 0;         // Global
+    TypeId valueType = 0;              // Global: 전역 변수가 담는 형식(threadgroup 전역 변수의 크기, WI-27.002)
 };
 
 enum class Opcode {
@@ -61,6 +62,8 @@ enum class Opcode {
     ICmp, FCmp, Select,
     // 변환
     ZExt, SExt, Trunc, FPToUI, FPToSI, UIToFP, SIToFP, FPExt, FPTrunc, BitCast,
+    // freeze(WI-27.003): 값을 그대로 넘긴다(정의되지 않은 비트를 고정하는 명령, 우리 값에는 그런 비트가 없음)
+    Freeze,
     // 메모리
     // Alloca(WI-17.002): 지역 변수, sourceElementType이 할당 형식, operands[0]이 원소 수(상수)
     Load, Store, GetElementPtr, Alloca,
@@ -118,6 +121,14 @@ enum class ArgumentRole {
     ThreadgroupPositionInGrid,
     ThreadIndexInThreadgroup,  // air.thread_index_in_threadgroup (WI-16.003)
     ThreadgroupsPerGrid,       // air.threadgroups_per_grid (WI-16.003)
+    // SIMD 그룹·quad(WI-27.003): uint 또는 ushort
+    ThreadIndexInSimdgroup,        // air.thread_index_in_simdgroup
+    SimdgroupIndexInThreadgroup,   // air.simdgroup_index_in_threadgroup
+    ThreadsPerSimdgroup,           // air.threads_per_simdgroup
+    SimdgroupsPerThreadgroup,      // air.simdgroups_per_threadgroup
+    ThreadIndexInQuadgroup,        // air.thread_index_in_quadgroup
+    QuadgroupIndexInThreadgroup,   // air.quadgroup_index_in_threadgroup
+    QuadgroupsPerThreadgroup,      // air.quadgroups_per_threadgroup
     // 정점 단계(WI-15.004)
     VertexId,          // air.vertex_id
     InstanceId,        // air.instance_id

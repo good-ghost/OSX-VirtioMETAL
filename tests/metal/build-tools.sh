@@ -6,6 +6,8 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SRC_DIR/../.." && pwd)"
 OUT_DIR="$ROOT/build/metal-tools"
 DEPLOYMENT_TARGET="15.0"
+# 다른 macOS 빌드에서 돌리는 조사 도구(mtlifacedump, WI-27.009)는 macOS 13부터 실행되게 빌드한다
+SURVEY_DEPLOYMENT_TARGET="13.0"
 
 mkdir -p "$OUT_DIR"
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
@@ -43,6 +45,13 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -framework Foundation \
     "$SRC_DIR/vkbackend.m" -o "$OUT_DIR/vkbackend"
 echo "built $OUT_DIR/vkbackend"
+
+# WI-27.001: Venus 장치의 원자 연산·subgroup 기능 조회(읽기만). mesa-venus의 Vulkan 로더에 링크한다.
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -std=c11 -Wall -Wextra -Werror -O1 -g \
+    -isystem "$MESA_WORK/vk/include" -L "$MESA_WORK/vk/lib" -lvulkan -Wl,-rpath,"$MESA_WORK/vk/lib" \
+    "$SRC_DIR/vkcaps.c" -o "$OUT_DIR/vkcaps"
+echo "built $OUT_DIR/vkcaps"
 
 # WI-11.004: MTLBuffer 저장 방식·거절·생성·해제 반복 뒤 자원 (설치한 번들로 시험)
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
@@ -195,3 +204,42 @@ cat > "$CALAYER_APP/Contents/Info.plist" <<'PLIST'
 PLIST
 codesign --force --sign - "$CALAYER_APP" >/dev/null
 echo "built $CALAYER_APP"
+
+# WI-27.004: Finder(LaunchServices)로 연 앱의 허용 목록 시험. `open build/metal-tools/MetalProbe.app`으로 실행한다.
+PROBE_APP="$OUT_DIR/MetalProbe.app"
+rm -rf "$PROBE_APP"
+mkdir -p "$PROBE_APP/Contents/MacOS"
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlappprobe.m" -o "$PROBE_APP/Contents/MacOS/mtlappprobe"
+cat > "$PROBE_APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.virtiovga.metalprobe</string>
+    <key>CFBundleExecutable</key><string>mtlappprobe</string>
+    <key>CFBundleName</key><string>MetalProbe</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSUIElement</key><true/>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$PROBE_APP" >/dev/null
+echo "built $PROBE_APP"
+
+# WI-27.008: 깊이 텍스처 비교 표본·표본·읽기와 기울기 표본(converter/tests/fixtures/depth.metal)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlsample.m" -o "$OUT_DIR/mtlsample"
+echo "built $OUT_DIR/mtlsample"
+
+# WI-27.009: Metal 비공개·공개 인터페이스의 런타임 메타데이터(빌드끼리 비교, tests/metal/iface-compare.py)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$SURVEY_DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlifacedump.m" -o "$OUT_DIR/mtlifacedump"
+echo "built $OUT_DIR/mtlifacedump"

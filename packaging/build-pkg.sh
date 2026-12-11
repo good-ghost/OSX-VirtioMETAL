@@ -8,6 +8,7 @@
 #       opencore-setup.sh           OpenCore config.plist 설정 (사용자가 sudo로 직접 실행)
 #       uninstall.sh                제거
 #       metal-ws.sh                 WindowServer Metal 합성(시험 기능) 켬 조건 전환(WI-25.001)
+#       metal-apps.sh               Finder로 연 앱의 Metal 허용 목록 관리(WI-27.004)
 #       LICENSE, THIRD-PARTY-NOTICES.txt  이 프로젝트의 MIT 라이선스와 제3자 고지 모음(scripts/make-notices.sh)
 #       vvstat                      상태 조회 도구
 #       VirtioVGA Dynamic Resize.app 창 크기 자동 전환 에이전트(로그인 항목에 이 이름으로 보임, WI-25.004)
@@ -41,6 +42,7 @@ strip -S "$STAGE/Library/Extensions/VirtioVGA.kext/Contents/MacOS/VirtioVGA" \
 install -m 755 "$ROOT/packaging/opencore-setup.sh" "$SUPPORT/opencore-setup.sh"
 install -m 755 "$ROOT/packaging/uninstall.sh" "$SUPPORT/uninstall.sh"
 install -m 755 "$ROOT/packaging/metal-ws.sh" "$SUPPORT/metal-ws.sh"
+install -m 755 "$ROOT/packaging/metal-apps.sh" "$SUPPORT/metal-apps.sh"
 "$ROOT/prefpane/build.sh"
 ditto --norsrc --noextattr "$ROOT/build/VirtioVGA.prefPane" "$STAGE/Library/PreferencePanes/VirtioVGA.prefPane"
 # 라이선스와 고지 모음(prefpane/build.sh가 만든 것)

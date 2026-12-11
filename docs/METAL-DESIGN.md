@@ -108,7 +108,8 @@ Metal이 요구하는 순서(MA-13, MA-21, MA-32)에 맞춥니다.
 1. `+allocWithZone:`의 **첫 일**로 허용 여부를 판단합니다. 조건: 환경 변수 `VVMETAL_ENABLE=1`, OS 빌드 `24H241`(NFR-022), Metal 비공개 인터페이스(`MTLDeviceSPI`, `_limits` 배치, `_MTLFunctionInternal`의 `-bitcodeData`, WI-11.007), 커널 서비스가 공개됨. 하나라도 아니면 Metal·IOKit·Vulkan을 부르지 않고 `nil`을 돌려줍니다(MA-18). (WI-14.002) WindowServer는 환경 변수를 줄 수 없으므로, 실행 파일 경로가 WindowServer이고 커널 서비스에 `VVMetalWindowServer` 속성(boot-arg `vvideo_metal_ws=1`)이 있을 때 환경 변수 대신 허용합니다(REQ-116, MA-51). 경로 비교가 먼저라 다른 프로세스는 IOKit을 부르지 않습니다. 이렇게 허용됐거나 `VVMETAL_OBSERVE=1`이면 장치를 만들기 전에 관찰 기록(`VVMetalObserve`)을 깝니다.
 2. `-initWithAcceleratorPort:`는 **먼저 `[super init]`를 부르고**, 그 뒤 초기화(Vulkan 장치 등)가 실패하면 `nil`을 돌려줘 장치를 만들지 않습니다(MA-35, WI-11.002에서 정정). 상위 초기화 전에 `nil`을 돌려주면 `-[_MTLDevice dealloc]`에서 프로세스가 죽습니다(MA-17). 처음 설계한 "실패한 장치"로 남기는 방식은 쓰지 않습니다.
 3. 번들 코드에서 예외를 밖으로 던지지 않습니다. assertion으로 끝나는 Metal의 검사(MA-21)를 통과하지 못하는 상태에서는 장치를 만들지 않습니다.
-4. 시험 번들을 `/Library/GPUBundles`에 둔 채 재부팅하기 전에, 허용되지 않은 프로세스에서 `nil`로 끝나는지 먼저 확인합니다(CLAUDE.md).
+4. 허용 목록(WI-27.004, REQ-125, Q-28): 환경 변수가 없고 WindowServer가 아니면 `/Library/Application Support/VirtioVGA/metal-apps.txt`를 봅니다. 파일이 없으면 lstat 하나로 끝납니다(대부분의 GUI 프로세스). 있으면 파일과 폴더가 root 소유이고 그룹·다른 사용자가 쓸 수 없는지 보고(아니면 무시하고 오류 기록), 실행 파일이 `/System` 아래이거나 번들 ID가 `com.apple.`로 시작하면 거절, 아니면 `O_NOFOLLOW`로 연 파일(64 KiB 이하)에서 번들 ID 줄을 찾습니다. 결과는 프로세스마다 한 번 계산합니다. 판단 함수는 `bundle/src/VVMetalAllowList.h`(단위 시험 `tests/MetalAllowListTests.cpp`), 목록 관리는 `packaging/metal-apps.sh`.
+5. 시험 번들을 `/Library/GPUBundles`에 둔 채 재부팅하기 전에, 허용되지 않은 프로세스에서 `nil`로 끝나는지 먼저 확인합니다(CLAUDE.md).
 
 ## 5. 셰이더 변환기 `libvvair2spv` (P12)
 
@@ -242,7 +243,9 @@ AIR 형식은 MA-62입니다. 변환 결과의 `bindings`(종류, binding 번호
 | (WI-17.003) half 값의 `dfdx`·`dfdy`·`fwidth` | float로 넓혀 미분하고 좁힘(SPIR-V 미분은 32비트 실수만) | — |
 | (WI-17.003) 같은 내장 입력(`[[position]]` 등)을 받는 인자가 여럿 | 입력 변수 하나를 같이 씀(Vulkan은 같은 BuiltIn 입력 변수를 하나만 허용) | — |
 
-- 깊이 텍스처(`depth2d`)와 비교 표본, 기울기 표본(`sample_texture_2d_grad`), 버퍼의 8·16비트 쓰기, framebuffer fetch(조각에서 `[[color(n)]]` 읽기), SIMD 그룹 내장 변수, 상수가 아닌 표본 오프셋은 아직 없습니다(이름을 담은 `VVAIR2SPV_UNSUPPORTED`). 정수 텍스처는 WI-16.003, 함수 호출과 지역 변수는 WI-17.001·002(§5.8)에서 넣었습니다. 상수가 아닌 표본 오프셋은 SPIR-V `Offset` 피연산자가 Vulkan에서 gather 명령에만 허용되고(VUID-RuntimeSpirv-Offset-10213), 좌표로 흉내 내면 mip 단계 선택이 달라져 받지 않습니다(WI-17.003).
+- (WI-27.008) 깊이 텍스처 `depth2d`·`depth2d_array<float>`는 Depth 1인 이미지 형식이고, `sample_compare_depth_2d`는 `OpImageSampleDref*`(비교 함수는 샘플러의 compareOp: 번들이 `compareFunction`과 상수 샘플러의 `compare_func`에서 정함), `sample_depth_2d`는 표본의 x, `read_depth_2d`는 `OpImageFetch`의 x입니다. AIR의 깊이 함수에는 샘플러 뒤에 `i32 1`이 하나 더 있습니다. 기울기 표본 `sample_texture_2d_grad`(텍스처, 샘플러, 좌표, dPdx, dPdy, min_lod_clamp, i1, 오프셋, i32)는 `OpImageSampleExplicitLod` + Grad입니다.
+- (WI-27.008) 버퍼의 8·16비트 쓰기: 원소 전체가 4바이트 배수이고 4바이트로 정렬되면(`uchar4`, `half2`, `half4`) 워드로 묶어 그대로 쓰고, 아니면 원소가 든 워드에서 자기 바이트만 바꿉니다(장치·threadgroup 메모리는 원자 and로 지우고 원자 or로 넣음, 지역 변수는 읽고 고쳐 쓰기). 같은 워드의 다른 원소를 다른 스레드가 동시에 써도 서로 지우지 않습니다. LLVM `freeze`는 값 복사입니다(WI-27.003).
+- framebuffer fetch(조각에서 `[[color(n)]]` 읽기, WI-27.007 취소)와 상수가 아닌 표본 오프셋은 받지 않습니다(이름을 담은 `VVAIR2SPV_UNSUPPORTED`). 정수 텍스처는 WI-16.003, 함수 호출과 지역 변수는 WI-17.001·002(§5.8)에서 넣었습니다. 상수가 아닌 표본 오프셋은 SPIR-V `Offset` 피연산자가 Vulkan에서 gather 명령에만 허용되고(VUID-RuntimeSpirv-Offset-10213), 좌표로 흉내 내면 mip 단계 선택이 달라져 받지 않습니다(WI-17.003).
 - 상수 샘플러의 비교 함수는 `less`만 관찰했습니다. 다른 비교 함수의 값은 거절합니다.
 
 ### 5.7 구조화 제어 흐름 재작성 (WI-16.002)
@@ -275,6 +278,30 @@ Metal 컴파일러는 대부분의 함수를 인라인하지만 `noinline` 함�
 - 구조화 재작성(§5.7)에 더한 것: 공유 꼬리가 256 명령보다 크면 복제 대신 모음 블록 J로 고칩니다. 공유 대상 s(직접 지배자 P, P의 직후 후지배자 M)로 들어가는 간선과, P의 구문 안 s 밖에서 M으로 가는 간선을 J로 모으고, J의 표시 값(phi)으로 s나 M으로 갑니다. 짧은 회로 `if (a || b) { 큰 본문 }`을 `t = a || b; if (t) { 본문 }`으로 바꾸는 것과 같습니다. 인라인한 UberShader의 본문은 4천 명령이 넘었습니다(MA-69).
 - (WI-17.002) 지역 변수 `alloca`(주소 공간 0, 원소 수 상수): 워드 배열 `Function` 변수(입구 블록 맨 앞)로 만들고, 읽기·쓰기·`getelementptr`는 버퍼·threadgroup과 같은 기준 메모리 + 바이트 오프셋으로 다룹니다. 참조 인자(`thread T &`), 동적 첨자 배열, 구조체가 여기에 해당합니다. 16 KB 초과, 원소 수가 변하는 `alloca`는 오류입니다. `llvm.lifetime.*`은 무시합니다.
 - 구조화는 흐름 분석을 흐름이 바뀔 때만 다시 하고, 지배 관계는 지배자 트리의 전위·후위 번호로 봅니다. 인라인한 `Xgc`의 변환 시간은 리눅스 release 빌드에서 약 2.2초 → 0.6초입니다(MA-69).
+
+### 5.9 compute 원자 연산·SIMD 그룹 함수 (WI-27.001, REQ-120)
+
+장치 지원과 사용 수(METAL-ANALYSIS MA-109)로 정한 넣을 목록입니다. 순서는 사용 수가 많은 것부터이고, 장치가 지원하지 않는 것은 이름을 남기고 거절합니다(REQ-101).
+
+| 묶음 | AIR 호출 | SPIR-V·Vulkan 대응 | 넣는 곳 |
+| ---- | -------- | ------------------ | ------- |
+| 정수 원자(32비트) | `air.atomic.{global,local}.{add,sub,min,max,and,or,xor}.{u,s}.i32`, `xchg`, `cmpxchg.weak`, `load`, `store` | `OpAtomicIAdd`·`ISub`·`SMin`/`UMin`·`SMax`/`UMax`·`And`·`Or`·`Xor`·`Exchange`·`CompareExchange`·`Load`·`Store`. 범위는 장치 메모리 Device, threadgroup 메모리 Workgroup, 의미는 relaxed(0) | WI-27.002 |
+| 실수 원자 | `air.atomic.global.{add,sub}.f32` | 장치에 `VK_EXT_shader_atomic_float`가 없어 `OpAtomicCompareExchange` 반복(비트 변환). 진입 함수 뒤의 보조 함수(기준 메모리마다 하나, 인자는 워드 번호와 값 비트)로 두어 진입 함수의 블록 구조를 바꾸지 않음. 교환은 `OpAtomicExchange` | WI-27.002 (사용자 결정 "비교-교환 반복으로 넣음") |
+| 64비트 원자 | (시스템 라이브러리에서 쓰이지 않음) | 장치는 지원(`Int64Atomics`). 쓰임이 확인되면 넣음 | — |
+| SIMD 내장 변수 | `thread_index_in_simdgroup`, `simdgroup_index_in_threadgroup`, `threads_per_simdgroup`, `simdgroups_per_threadgroup`, `get_simdgroup_size` | `SubgroupLocalInvocationId`, `SubgroupId`, `SubgroupSize`, `NumSubgroups` | WI-27.003 |
+| SIMD 축소·스캔 | `simd_{sum,product,max,min,and,or,xor}`, `simd_prefix_{inclusive,exclusive}_sum` | `OpGroupNonUniform{FAdd,IAdd,FMul,…}` Reduce·InclusiveScan·ExclusiveScan | WI-27.003 |
+| SIMD 이동 | `simd_shuffle`, `_down`, `_up`, `_xor`, `simd_broadcast`, `_first`, `simd_shuffle_and_fill_{down,up}` | `OpGroupNonUniformShuffle`·`ShuffleDown`·`ShuffleUp`·`ShuffleXor`·`Broadcast`·`BroadcastFirst`, fill은 shuffle과 선택의 조합 | WI-27.003 |
+| SIMD 투표 | `simd_any`, `simd_all`, `simd_ballot`, `simd_is_first` | `OpGroupNonUniformAny`·`All`·`Ballot`·`Elect` | WI-27.003 |
+| quad | `quad_shuffle*`, `quad_sum` 등, `thread_index_in_quadgroup` | `OpGroupNonUniformQuad*`, clustered reduce(4), 레인 번호 & 3 | WI-27.003 |
+| 장벽 | `air.simdgroup.barrier` | `OpControlBarrier` Subgroup 범위 | WI-27.003 |
+
+- 비교 교환(`cmpxchg.weak`)은 이전 값을 돌려주고 기대값 포인터에 이전 값을 씁니다(호출한 쪽이 이전 값과 기대값을 비교해 성공을 판단, 시험 커널 IR로 확인). 순서는 relaxed만 받고 범위는 메모리 종류로 정합니다(장치 Device, threadgroup Workgroup). 64비트 원자 연산은 이름을 남기고 거절합니다.
+- 커널 안의 `threadgroup` 변수(AIR의 주소 공간 3 전역 변수)는 담는 형식 크기의 워드 배열 Workgroup 변수로 만듭니다(WI-27.002에서 함께 넣음, 원자 변수를 그렇게 선언하는 경우가 많음).
+- SIMD 폭(WI-27.003에서 확정): Metal 코드는 폭 32를 가정하는 경우가 많습니다. 장치가 `subgroupSizeControl`을 지원하고 32가 compute 단계의 [min, max]에 들면 **모든** compute 파이프라인에 `requiredSubgroupSize=32`를 주고 `threadExecutionWidth`도 32로 답합니다(파이프라인마다 폭이 다르면 threadgroup 크기를 고르는 코드가 헷갈림). `computeFullSubgroups`는 주지 않습니다(Metal도 threadgroup이 폭의 배수가 아니면 마지막 SIMD 그룹이 덜 참). 지원하지 않는 장치에서는 장치 크기로 답합니다. half·short 값의 SIMD 함수를 위해 `shaderSubgroupExtendedTypes`를 켭니다.
+- shuffle 계열은 레인 번호를 계산해 `OpGroupNonUniformShuffle` 하나로 만듭니다. 범위 밖 레인은 Metal처럼 자기 값을 유지합니다(`simd_shuffle_down`의 위쪽 delta개, `simd_shuffle_up`의 아래쪽 delta개, quad는 4레인 안). `simd_shuffle_and_fill_{down,up}`(data, filling, delta, modulo)는 modulo개 묶음 안에서 옮기고 넘친 자리를 filling의 같은 위치 레인으로 채웁니다(shuffle 두 번과 선택).
+- quad 내장 인자: `thread_index_in_quadgroup` = subgroup 안 번호 & 3, `quadgroup_index_in_threadgroup` = threadgroup 안 번호 >> 2, `quadgroups_per_threadgroup` = threadgroup 스레드 수 / 4. quad 축소·투표는 묶음 크기 4의 clustered reduce입니다.
+- 받지 않는 것: `simd_shuffle_rotate_*`를 뺀 회전·`quad_is_first`·`quad_active_threads_mask` 등 쓰임이 1개 이하인 함수, 정점·조각 단계의 SIMD 내장 인자(이름을 남기고 거절).
+- imageblock·타일 함수는 계속 범위 밖입니다(§5.4).
 
 ## 6. 시험 계획
 

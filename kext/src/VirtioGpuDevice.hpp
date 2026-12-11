@@ -276,6 +276,14 @@ private:
     void publishScanout(const char *state);
     // 첫 scanout 전에 프레임버퍼를 검게 지운다 (WI-26.002, REQ-035 v4.9). scanout 연결 직전에 부른다.
     void clearFirstScanout();
+    // 부팅 화면 동안 첫 SET_SCANOUT을 미루고 우리 화면을 VGA(GOP) 메모리에 비춘다(WI-27.006, REQ-035 v4.12, 기본 켜짐,
+    // boot-arg `vvideo_boot_hold=<ms>`로 제한 시간을 바꾸고 0이면 끔). 첫 SET_SCANOUT 직후 호스트가 약 0.7초 다르게 보여 주는 결함(MA-100)을, 화면이 어차피
+    // 검게 바뀌는 첫 모드 전환(로그인 창 전) 때로 옮겨 보이지 않게 하려는 시도다. 시작했으면 true.
+    bool beginBootHold();
+    // 비춤을 끝낸다. 우리 화면은 검게 지우고(전환 순간은 검게 보이도록) VGA 메모리 매핑을 푼다.
+    void endBootHold(const char *reason);
+    // 전송 루프 한 주기의 비춤. 계속 미루는 중이면 true, 제한 시간이 지나 끝냈으면 false.
+    bool continueBootHold(uint32_t elapsedMs);
     // 우리 장치가 화면을 맡을 수 없게 되면(시작 실패) GPU PCI 장치의 AAPL,iokit-ignore-ndrv를 지우고 매칭을 다시 돌려
     // IONDRV가 화면을 맡게 한다 (WI-2.008, REQ-004, REQ-005, AC-06). 실행 중 종료가 아니라 "붙이기"라 안전하다.
     void restoreNdrv(const char *reason);
@@ -432,6 +440,12 @@ private:
     uint32_t mDisplayEvents = 0;
     volatile bool mDisplayChangePending = false;  // config 이벤트(워크루프)가 세우고 확인 thread_call이 처리한다
     bool mFirstScanoutCleared = false;  // 첫 scanout 전에 한 번만 검게 지운다
+    IOMemoryMap *mBootHoldMap = nullptr;  // 첫 SET_SCANOUT을 미루는 동안 비추는 VGA(GOP) 메모리 (WI-27.006)
+    uint32_t mBootHoldRowBytes = 0;       // VGA 메모리의 줄 간격
+    uint32_t mBootHoldRemainingMs = 0;    // 남은 제한 시간
+    uint32_t mBootHoldHeldMs = 0;         // 미룬 시간(진단)
+    uint32_t mBootHoldSinceMirrorMs = 0;  // 마지막 비춤 뒤 지난 시간
+    uint32_t mBootHoldMirrors = 0;        // 비춘 횟수(진단)
     uint32_t mFlushes = 0;
     uint32_t mFlushErrors = 0;
     uint32_t mScanoutSetups = 0;

@@ -16,7 +16,7 @@ kext는 커널에서 돕니다. 설치·갱신할 때마다 §1의 준비를 먼
 | `VirtioVGA.kext` (본 드라이버) | `/Library/Extensions` | 보조 kernel collection (`kmutil load -z -p` 후 재부팅) | virtio-gpu 장치 초기화, `IOFramebuffer`, 화면 전송, 커서, EDID |
 | `VirtioVGANdrvBlocker.kext` (보조) | `EFI/OC/Kexts` | OpenCore 주입 (Boot KC) | 부팅 초기에 GPU PCI 장치에 `AAPL,iokit-ignore-ndrv`를 붙여 IONDRV가 붙지 않게 합니다 |
 | `vvresize` (로그인 항목 이름 "VirtioVGA Dynamic Resize", 0.11.0부터 앱 번들 `VirtioVGA Dynamic Resize.app`) | pkg: `/Library/Application Support/VirtioVGA` + `/Library/LaunchAgents`, 개발용: `~/Library/Application Support/VirtioVGA` (`scripts/vvresize-agent.sh install`) | 로그인 때 시작 | 호스트 창 크기 자동 전환을 마무리합니다 (§5.4). 둘 중 하나만 둡니다 |
-| 도구 (pkg) | `/Library/Application Support/VirtioVGA` | — | `opencore-setup.sh`(OpenCore 설정), `uninstall.sh`(제거), `vvstat`(상태 조회), `metal-ws.sh`(WindowServer 합성 켬 조건 전환, 0.11.0) |
+| 도구 (pkg) | `/Library/Application Support/VirtioVGA` | — | `opencore-setup.sh`(OpenCore 설정), `uninstall.sh`(제거), `vvstat`(상태 조회), `metal-ws.sh`(WindowServer 합성 켬 조건 전환, 0.11.0), `metal-apps.sh`(Finder로 연 앱의 Metal 허용 목록, 0.13.0) |
 | 설정 패널 (pkg, 0.11.0) | `/Library/PreferencePanes/VirtioVGA.prefPane` | 시스템 설정 맨 아래 **VirtioVGA** | WindowServer Metal 합성(시험 기능)을 켜고 끄고, 상태·설명·되돌리는 방법을 보여 줍니다([METAL.md](METAL.md) §8). 개발용 설치: `prefpane/build.sh && sudo scripts/prefpane.sh install` |
 
 - 본 드라이버를 OpenCore로 주입하지 않는 이유: IOGraphicsFamily 심볼을 쓰는 kext는 OpenCore 주입으로 로드되지 않습니다(T-04).
@@ -254,7 +254,7 @@ sudo shutdown -r now
 | 디스플레이 잠자기 | 지원. 잠자기 동안 호스트 창에 "Display output is not active."가 보이고 키 입력으로 돌아옵니다 (WI-4.002) |
 | Metal·투명 효과 | 없습니다. 2D 프레임버퍼 드라이버라 Metal 장치가 생기지 않습니다. Sequoia 같은 Metal 배경은 단색으로 대체되고 메뉴 막대·Dock은 불투명합니다 (Q-12, WI-5.007). 개발 중인 Metal 드라이버는 시험용 VM에서 허용한 프로세스에만 장치를 보입니다(§10, [METAL.md](METAL.md)) |
 | 녹화 | 게스트 `screencapture -V`가 실패합니다. 화면 녹화는 호스트에서 합니다 |
-| 부팅 중 깜박임 | 진행 막대가 10~15%쯤 찼을 때 드라이버가 화면을 넘겨받으며 약 0.7초 동안 Apple 로고와 진행 막대가 사라졌다 다시 나타납니다. 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 부트 화면을 복사하면 로고 뒤에 빨간 사각형이 보였기 때문에 첫 화면을 검게 엽니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.9, WI-26.001·002, METAL-ANALYSIS MA-99·100) |
+| 부팅 중 깜박임 | 로그인 화면이 나오기 직전에 화면이 약 0.5초 검게 바뀝니다. 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 0.13.0부터 드라이버는 부팅 화면 동안 첫 SET_SCANOUT을 미루고 그 화면을 VGA 메모리에 비춰 Apple 로고와 진행 막대를 이어 보입니다. 로그인 창 전 첫 해상도 전환(또는 30초)에서 검은 화면으로 넘겨받습니다. boot-arg `vvideo_boot_hold=0`을 주면 0.12.0처럼 진행 막대가 10~15%쯤 찼을 때 약 0.7초 로고와 진행 막대가 사라졌다 다시 나타납니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.12, WI-26.001·002, WI-27.006, METAL-ANALYSIS MA-99·100·108) |
 | 창 최소화 애니메이션 | 2560×1600 HiDPI에서 최소화(Genie)가 3~10초 걸리고 끊겨 보입니다. Metal이 없어 WindowServer가 CPU로 그리기 때문입니다. 1280×800 1:1에서는 IONDRV와 비슷한 1~3초. 우회: 1:1 모드 또는 Dock 최소화 효과 "크기 조절" |
 
 ## 9. config.plist 백업 목록
@@ -313,7 +313,7 @@ scripts/build-bundle.sh release
 sudo scripts/metal-bundle.sh install
 ```
 
-- 시험용 VM(`VVDeviceFeatures` 값)과 SIP 파일 시스템 보호 해제를 확인한 뒤에만 설치합니다. 원본 VM에서는 멈춥니다. 배포 묶음(§11) 안의 `metal-bundle.sh`는 옆의 번들을 설치하고, 개발용 feature 값 대신 macOS `24H241`, 이 드라이버가 붙어 있음, SIP 파일 시스템 보호 해제를 확인합니다.
+- 시험용 VM(`VVDeviceFeatures` 값, 드라이버를 끈 부팅이면 virtio-gpu PCI BAR4의 공유 메모리 크기)과 SIP 파일 시스템 보호 해제를 확인한 뒤에만 설치합니다. 원본 VM에서는 멈춥니다. 배포 묶음(§11) 안의 `metal-bundle.sh`는 옆의 번들을 설치하고, 개발용 feature 값 대신 macOS `24H241`, 이 드라이버가 붙어 있음, SIP 파일 시스템 보호 해제를 확인합니다.
 - 이미 설치된 번들이 있으면 `/Library/Application Support/VirtioMetal/previous`에 이전 판으로 보관합니다.
 - 실행 중인 프로세스는 옛 번들을 계속 쓰고 새로 시작하는 프로세스부터 적용됩니다. WindowServer를 포함한 모든 프로세스에 적용하려면 재부팅합니다.
 - 번들은 Metal을 쓰는 거의 모든 GUI 프로세스에 로드됩니다(MA-16). 허용되지 않은 프로세스에서는 진입 클래스가 `+allocWithZone:`에서 바로 `nil`을 돌려주므로 장치가 생기지 않습니다(MA-18, REQ-094). 이 조건을 바꾼 번들은 재부팅 전에 `VVMETAL_ENABLE` 없이 실행한 시험 프로세스에서 장치 0개인지 먼저 확인합니다.

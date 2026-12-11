@@ -91,3 +91,23 @@
 | 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
 | 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/sample.metal` (overlay, 2026-12-06) |
 | 파일 이름 | 명령이 쓴 `sample_<이름>.source.bc`를 `sample.<이름>.bc`로 바꿈 |
+
+## 원자 연산 fixture (WI-27.002)
+
+`atomic.<함수>.bc`는 `atomic.metal`의 커널 6개(`atomic_add_sub`, `atomic_min_max`, `atomic_exchange_cas`, `atomic_counter`, `atomic_threadgroup`, `atomic_float_add`)를 위와 같은 장치로 `newLibraryWithSource:` 컴파일한 함수의 비트코드입니다. `AtomicTests.cpp`가 변환해 `atomic_<함수>.spv`로 남기고, 리눅스 `converter/run-kernels.sh`(`tools/kernel-run.cpp`)와 VM의 `tests/metal/mtlcompute.m`이 실행해 `atomic_reference.h`의 기준값과 비교합니다. `unsupported.uses_atomic.bc`는 이때부터 변환되어야 합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | VM의 `MTLCompilerService`(AIR 2.7, 대상 macOS 15.8) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/atomic.metal` (overlay, 2026-12-10) |
+| 파일 이름 | 명령이 쓴 `atomic_<함수>.source.bc`를 `atomic.<함수>.bc`로 바꿈 |
+
+## 8·16비트 쓰기와 깊이·기울기 표본 fixture (WI-27.008)
+
+`narrow.<함수>.bc`는 `narrow.metal`의 커널 5개(`narrow_bytes`, `narrow_shorts`, `narrow_vectors`, `narrow_local`, `narrow_threadgroup`)이고, `NarrowDepthTests.cpp`가 변환해 `narrow_<함수>.spv`로 남기면 리눅스 `converter/run-kernels.sh`와 VM의 `tests/metal/mtlcompute.m`이 `narrow_reference.h`의 기준값과 비교합니다. `depth.<함수>.bc`는 `depth.metal`의 커널 3개(`depth_compare`, `depth_sampler_argument`, `sample_gradient`)이고 리눅스에서는 변환과 spirv-val만, VM의 `tests/metal/mtlsample.m`이 실행해 CPU 값과 비교합니다. `unsupported.uses_offset.bc`는 `unsupported.metal`에 더한 상수가 아닌 표본 오프셋 커널이고(받지 않는 기능으로 남은 것), `uses_half`·`uses_char`는 이때부터 변환되어야 합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | VM의 `MTLCompilerService`(AIR 2.7, 대상 macOS 15.8) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/<narrow|depth|unsupported>.metal` (overlay, 2026-12-10) |
+| 파일 이름 | `narrow_<함수>.source.bc` → `narrow.<함수>.bc`, `<함수>.source.bc` → `depth.<함수>.bc`, `uses_offset.source.bc` → `unsupported.uses_offset.bc` |

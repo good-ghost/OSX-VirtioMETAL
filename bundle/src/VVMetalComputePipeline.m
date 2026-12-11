@@ -389,11 +389,19 @@ static NSData *functionBitcode(id<MTLFunction> function)
         .dataSize = count * sizeof(uint32_t),
         .pData = data,
     };
+    // SIMD 폭 고정(WI-27.003): 모든 compute 파이프라인에 같은 subgroup 크기를 줘 threadExecutionWidth와 맞춘다.
+    // computeFullSubgroups는 주지 않는다(Metal도 threadgroup이 SIMD 폭의 배수가 아니면 마지막 SIMD 그룹이 덜 찬다).
+    const uint32_t requiredSubgroupSize = _vulkan.features.computeSubgroupSize;
+    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSize = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = requiredSubgroupSize,
+    };
     const VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage =
             {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .pNext = requiredSubgroupSize != 0 ? &subgroupSize : NULL,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                 .module = _shader,
                 .pName = "main",

@@ -2,7 +2,11 @@
 #include <unistd.h>
 #import "VVMetalPolicy.h"
 
+#import "VVMetalAllowList.h"
 #import "VVMetalLimits.h"
+
+#include <fcntl.h>
+#include <libgen.h>
 
 #include <IOKit/IOKitLib.h>
 #include <limits.h>
@@ -114,6 +118,76 @@ static BOOL kernelAllowsWindowServer(void)
     return allowed;
 }
 
+// 시스템 실행 파일의 위치. 여기 있는 프로세스는 허용 목록으로 허용하지 않는다(R-22).
+static const char *const kSystemExecutablePrefix = "/System/";
+
+static BOOL pathIsTrusted(const char *path, BOOL wantDirectory)
+{
+    struct stat info;
+    if (lstat(path, &info) != 0) {
+        return NO;
+    }
+    const BOOL kindMatches = wantDirectory ? S_ISDIR(info.st_mode) : S_ISREG(info.st_mode);
+    return kindMatches && VVMetalAllowListOwnerIsTrusted(info.st_uid, info.st_mode);
+}
+
+// 이 프로세스가 허용 목록(VV_METAL_ALLOW_LIST_PATH, Q-28)에 있는지(WI-27.004, REQ-125). 목록 파일이 없으면(보통) lstat 하나로
+// 끝난다(번들은 거의 모든 GUI 프로세스에 로드되므로 가벼워야 한다, MA-16·18). 결과는 프로세스마다 한 번만 계산한다.
+static BOOL allowedByList(void)
+{
+    static BOOL allowed;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        struct stat info;
+        if (lstat(VV_METAL_ALLOW_LIST_PATH, &info) != 0) {
+            return;  // 목록 없음
+        }
+        char folder[PATH_MAX];
+        strlcpy(folder, VV_METAL_ALLOW_LIST_PATH, sizeof folder);
+        if (!pathIsTrusted(VV_METAL_ALLOW_LIST_PATH, NO) || !pathIsTrusted(dirname(folder), YES)) {
+            os_log_error(VVMetalLog(), "allow list ignored: %{public}s is not a root-owned file in a root-owned folder",
+                         VV_METAL_ALLOW_LIST_PATH);
+            return;
+        }
+        char path[PATH_MAX];
+        uint32_t size = sizeof path;
+        char resolved[PATH_MAX];
+        if (_NSGetExecutablePath(path, &size) != 0 || realpath(path, resolved) == NULL ||
+            strncmp(resolved, kSystemExecutablePrefix, strlen(kSystemExecutablePrefix)) == 0) {
+            return;  // 시스템 실행 파일(WindowServer 포함)은 목록으로 허용하지 않는다
+        }
+        CFBundleRef bundle = CFBundleGetMainBundle();
+        CFStringRef identifier = bundle != NULL ? CFBundleGetIdentifier(bundle) : NULL;
+        char bundleId[kVVMetalBundleIdMaxLength + 1];
+        if (identifier == NULL || !CFStringGetCString(identifier, bundleId, sizeof bundleId, kCFStringEncodingUTF8) ||
+            VVMetalBundleIdIsSystem(bundleId)) {
+            return;
+        }
+        const int fd = open(VV_METAL_ALLOW_LIST_PATH, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) {
+            return;
+        }
+        char text[kVVMetalAllowListMaxBytes];
+        ssize_t length = -1;
+        // 연 파일을 다시 확인한다(확인과 열기 사이에 바뀌었을 수 있음)
+        if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && VVMetalAllowListOwnerIsTrusted(info.st_uid, info.st_mode) &&
+            info.st_size <= (off_t)sizeof text) {
+            length = read(fd, text, sizeof text);
+        }
+        close(fd);
+        if (length < 0) {
+            os_log_error(VVMetalLog(), "allow list ignored: %{public}s unreadable or larger than %d bytes", VV_METAL_ALLOW_LIST_PATH,
+                         kVVMetalAllowListMaxBytes);
+            return;
+        }
+        allowed = VVMetalAllowListContains(text, (size_t)length, bundleId);
+        if (allowed) {
+            os_log(VVMetalLog(), "allow list: %{public}s is listed", bundleId);
+        }
+    });
+    return allowed;
+}
+
 // WindowServer로 허용했으면 관찰 기록도 켠다(WindowServer에는 환경 변수를 줄 수 없다).
 static BOOL gAllowedAsWindowServer;
 
@@ -129,7 +203,9 @@ BOOL VVMetalObservationRequested(void)
 
 BOOL VVMetalProcessIsAllowed(void)
 {
-    if (!environmentFlagIsOne(kEnableEnvironmentName)) {
+    if (!environmentFlagIsOne(kEnableEnvironmentName) && !processIsWindowServer() && allowedByList()) {
+        // Finder로 연 앱(WI-27.004, REQ-125): 허용 목록에 있으면 환경 변수와 같이 다룬다. 아래의 OS 빌드 등 조건은 같다.
+    } else if (!environmentFlagIsOne(kEnableEnvironmentName)) {
         // WindowServer는 환경 변수를 줄 수 없으므로 커널 속성으로 허용한다(REQ-116). 경로 비교가 먼저라
         // WindowServer가 아닌 프로세스는 IOKit을 부르지 않는다.
         if (!processIsWindowServer() || !kernelAllowsWindowServer()) {

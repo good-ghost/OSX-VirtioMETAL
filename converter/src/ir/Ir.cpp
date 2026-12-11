@@ -55,6 +55,7 @@ const char *opcodeName(Opcode opcode)
     case Opcode::FPExt: return "fpext";
     case Opcode::FPTrunc: return "fptrunc";
     case Opcode::BitCast: return "bitcast";
+    case Opcode::Freeze: return "freeze";
     case Opcode::Load: return "load";
     case Opcode::Store: return "store";
     case Opcode::GetElementPtr: return "getelementptr";
@@ -85,6 +86,13 @@ const char *roleName(ArgumentRole role)
     case ArgumentRole::ThreadgroupPositionInGrid: return "threadgroup_position_in_grid";
     case ArgumentRole::ThreadIndexInThreadgroup: return "thread_index_in_threadgroup";
     case ArgumentRole::ThreadgroupsPerGrid: return "threadgroups_per_grid";
+    case ArgumentRole::ThreadIndexInSimdgroup: return "thread_index_in_simdgroup";
+    case ArgumentRole::SimdgroupIndexInThreadgroup: return "simdgroup_index_in_threadgroup";
+    case ArgumentRole::ThreadsPerSimdgroup: return "threads_per_simdgroup";
+    case ArgumentRole::SimdgroupsPerThreadgroup: return "simdgroups_per_threadgroup";
+    case ArgumentRole::ThreadIndexInQuadgroup: return "thread_index_in_quadgroup";
+    case ArgumentRole::QuadgroupIndexInThreadgroup: return "quadgroup_index_in_threadgroup";
+    case ArgumentRole::QuadgroupsPerThreadgroup: return "quadgroups_per_threadgroup";
     case ArgumentRole::VertexId: return "vertex_id";
     case ArgumentRole::InstanceId: return "instance_id";
     case ArgumentRole::BaseVertex: return "base_vertex";

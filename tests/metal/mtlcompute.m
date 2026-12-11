@@ -26,6 +26,9 @@
 #include "../../converter/tests/fixtures/gap_reference.h"
 #include "../../converter/tests/fixtures/call_reference.h"
 #include "../../converter/tests/fixtures/local_reference.h"
+#include "../../converter/tests/fixtures/atomic_reference.h"
+#include "../../converter/tests/fixtures/simd_reference.h"
+#include "../../converter/tests/fixtures/narrow_reference.h"
 
 static const char *const kDeviceName = "Virtio GPU";
 static const char *const kBundleExecutable = "/Library/GPUBundles/VirtioMetal.bundle/Contents/MacOS/VirtioMetal";
@@ -33,8 +36,10 @@ static NSString *const kKernelNames[] = {@"add_arrays", @"matmul", @"prefix_sum"
 enum { kKernelCount = 4 };
 // uses_math(sin)는 WI-15.005 변환기부터 지원하므로 testMathKernel에서 결과를 본다. uses_texture(texture read)는 WI-20.007부터
 // compute가 텍스처를 묶으므로 빠졌다(mtlmps의 read_texels가 결과를 본다).
-static NSString *const kUnsupportedKernels[] = {@"uses_atomic", @"uses_half", @"uses_char", @"uses_simd"};
-enum { kUnsupportedCount = 4 };
+// uses_atomic(WI-27.002), uses_simd(WI-27.003), uses_half·uses_char(WI-27.008)는 지원하게 되어 빠졌다(testCallKernels의
+// atomic.metal·simd.metal·narrow.metal이 결과를 본다). 남은 것은 상수가 아닌 표본 오프셋(MA-71).
+static NSString *const kUnsupportedKernels[] = {@"uses_offset"};
+enum { kUnsupportedCount = sizeof kUnsupportedKernels / sizeof kUnsupportedKernels[0] };
 static const long kMaxIterations = 1000;
 // 실수 비교 허용 오차(상대). 커널은 fast-math로 컴파일되고 합의 순서가 CPU와 다를 수 있다.
 static const float kTolerance = 1e-4f;
@@ -891,6 +896,39 @@ static void testCallKernels(id<MTLDevice> device, NSString *root)
     testCallKernelsFrom(device, root, @"call.metal", @[ @"call_value", @"call_pointer" ], callReferences);
     void (*const localReferences[])(const int32_t *, int32_t *) = {localReference, localArray, localStruct};
     testCallKernelsFrom(device, root, @"local.metal", @[ @"local_reference", @"local_array", @"local_struct" ], localReferences);
+    // 원자 연산(WI-27.002): 출력은 0으로 시작하고 결과는 실행 순서와 관계없다
+    void (*const atomicReferences[])(const int32_t *, int32_t *) = {atomicAddSub,  atomicMinMax,      atomicExchangeCas,
+                                                                     atomicCounter, atomicThreadgroup, atomicFloatAdd};
+    testCallKernelsFrom(device, root, @"atomic.metal",
+                        @[ @"atomic_add_sub", @"atomic_min_max", @"atomic_exchange_cas", @"atomic_counter", @"atomic_threadgroup",
+                           @"atomic_float_add" ],
+                        atomicReferences);
+    // SIMD 그룹·quad(WI-27.003): 기준값은 SIMD 폭 32 전제. 장치가 다른 폭이면 건너뛰지 않고 실패로 드러낸다
+    void (*const simdReferences[])(const int32_t *, int32_t *) = {simdBuiltin, simdReduce,        simdBits, simdScan, simdMove,
+                                                                   simdBroadcastFill, simdVote, simdQuad, simdBarrier};
+    @autoreleasepool {
+        // 파이프라인의 threadExecutionWidth가 기준값이 전제한 SIMD 폭(32)과 같아야 한다(번들이 subgroup 크기를 고정, WI-27.003)
+        NSString *file = [root stringByAppendingPathComponent:@"converter/tests/fixtures/simd.metal"];
+        NSString *source = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:NULL];
+        NSError *error = nil;
+        id<MTLLibrary> library = source != nil ? [device newLibraryWithSource:source options:nil error:&error] : nil;
+        id<MTLComputePipelineState> pipeline =
+            library != nil ? [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"simd_builtin"] error:&error]
+                           : nil;
+        check(pipeline != nil && pipeline.threadExecutionWidth == kSimdWidth,
+              [NSString stringWithFormat:@"simd_builtin threadExecutionWidth %lu (want %d)", (unsigned long)pipeline.threadExecutionWidth,
+                                         kSimdWidth]);
+    }
+    // 8·16비트 쓰기(WI-27.008)
+    void (*const narrowReferences[])(const int32_t *, int32_t *) = {narrowBytes, narrowShorts, narrowVectors, narrowLocal,
+                                                                     narrowThreadgroup};
+    testCallKernelsFrom(device, root, @"narrow.metal",
+                        @[ @"narrow_bytes", @"narrow_shorts", @"narrow_vectors", @"narrow_local", @"narrow_threadgroup" ],
+                        narrowReferences);
+    testCallKernelsFrom(device, root, @"simd.metal",
+                        @[ @"simd_builtin", @"simd_reduce", @"simd_bits", @"simd_scan", @"simd_move", @"simd_broadcast_fill",
+                           @"simd_vote", @"simd_quad", @"simd_barrier" ],
+                        simdReferences);
 }
 
 static void testUnsupported(id<MTLDevice> device, NSString *root)

@@ -27,6 +27,8 @@ static const uint32_t kMinimumICDInterfaceVersion = 5;
 static const uint32_t kMetalMaxTotalThreads = 1024;
 static const uint32_t kMetalMaxComputeBuffers = 31;
 static const uint32_t kMetalMinConstantBufferAlignment = 256;
+// Metal 코드가 흔히 가정하는 SIMD 폭(WI-27.003, METAL-DESIGN §5.9). 장치가 compute subgroup 크기를 고정할 수 있으면 이 값으로 둔다.
+static const uint32_t kMetalSimdWidth = 32;
 
 typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
 
@@ -175,7 +177,9 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         _instance, "vkGetPhysicalDeviceQueueFamilyProperties");
     PFN_vkGetPhysicalDeviceFeatures2 getFeatures2 =
         (PFN_vkGetPhysicalDeviceFeatures2)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceFeatures2");
-    if (enumerate == NULL || getProperties == NULL || getQueues == NULL || getFeatures2 == NULL) {
+    PFN_vkGetPhysicalDeviceProperties2 getProperties2 =
+        (PFN_vkGetPhysicalDeviceProperties2)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceProperties2");
+    if (enumerate == NULL || getProperties == NULL || getQueues == NULL || getFeatures2 == NULL || getProperties2 == NULL) {
         *reason = @"physical device functions missing";
         return NO;
     }
@@ -225,6 +229,18 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
             }
         }
         if (chosen != UINT32_MAX) {
+            // SIMD 폭 32 고정이 되는지(WI-27.003): 1.3 subgroupSizeControl, 32가 [min, max]에 들고 compute 단계에서 지정 가능
+            uint32_t computeSubgroupSize = 0;
+            if (api13 && features13.subgroupSizeControl) {
+                VkPhysicalDeviceVulkan13Properties properties13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+                VkPhysicalDeviceProperties2 properties2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                           .pNext = &properties13};
+                getProperties2(devices[i], &properties2);
+                if (properties13.minSubgroupSize <= kMetalSimdWidth && properties13.maxSubgroupSize >= kMetalSimdWidth &&
+                    (properties13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
+                    computeSubgroupSize = kMetalSimdWidth;
+                }
+            }
             _physicalDevice = devices[i];
             _queueFamilyIndex = chosen;
             _supportsGraphics = (families[chosen].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
@@ -245,6 +261,8 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
                 .shaderResourceMinLod = features.features.shaderResourceMinLod,
                 .independentBlend = features.features.independentBlend,
                 .sampleRateShading = features.features.sampleRateShading,
+                .computeSubgroupSize = computeSubgroupSize,
+                .subgroupExtendedTypes = features12.shaderSubgroupExtendedTypes,
             };
             return YES;
         }
@@ -273,6 +291,7 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .dynamicRendering = _features.rendering,
         .shaderDemoteToHelperInvocation = _features.demoteToHelperInvocation,
+        .subgroupSizeControl = _features.computeSubgroupSize != 0,  // SIMD 폭 32 고정(WI-27.003)
     };
     const VkPhysicalDeviceVulkan12Features features12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -281,6 +300,7 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         .samplerMirrorClampToEdge = _supportsSamplerMirrorClampToEdge,  // MTLSamplerAddressModeMirrorClampToEdge(WI-15.002)
         .shaderFloat16 = _features.shaderFloat16,
         .shaderInt8 = _features.shaderInt8,
+        .shaderSubgroupExtendedTypes = _features.subgroupExtendedTypes,  // half·short의 SIMD 함수(WI-27.003)
     };
     const VkPhysicalDeviceVulkan11Features features11 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -344,7 +364,10 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
     _limits.minConstantBufferAlignment = MAX((uint32_t)vk->minUniformBufferOffsetAlignment, kMetalMinConstantBufferAlignment);
     // MTLBuffer 하나는 VkBuffer 하나(storage buffer 범위)이자 할당 하나다(METAL-DESIGN §3.3).
     _limits.maxBufferLength = MIN((uint64_t)vk->maxStorageBufferRange, (uint64_t)maintenance3.maxMemoryAllocationSize);
-    _limits.threadExecutionWidth = subgroup.subgroupSize > 0 ? subgroup.subgroupSize : 1;
+    // compute 파이프라인의 subgroup 크기를 고정하면 그 값이 SIMD 폭이다(WI-27.003). 아니면 장치 기본값.
+    _limits.threadExecutionWidth = _features.computeSubgroupSize != 0 ? _features.computeSubgroupSize
+                                   : subgroup.subgroupSize > 0         ? subgroup.subgroupSize
+                                                                       : 1;
     _limits.minStorageBufferOffsetAlignment = (uint32_t)MAX(vk->minStorageBufferOffsetAlignment, (VkDeviceSize)1);
     for (int axis = 0; axis < 3; axis++) {
         _limits.maxThreadgroupsPerGrid[axis] = vk->maxComputeWorkGroupCount[axis];

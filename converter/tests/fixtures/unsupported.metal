@@ -46,3 +46,10 @@ kernel void uses_simd(device float *data [[buffer(0)]],
 {
     data[index] = simd_sum(data[index]);
 }
+
+// 상수가 아닌 표본 오프셋(WI-27.008에서 더함). Vulkan 규칙상 받지 않는다(MA-71): 이 파일에서 받지 않는 기능으로 남은 것
+kernel void uses_offset(texture2d<float> image [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]],
+                        uint index [[thread_position_in_grid]])
+{
+    out[index] = image.sample(s, float2(0.5f), level(0), int2(int(index & 1), 0)).x;
+}

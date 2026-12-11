@@ -38,6 +38,10 @@ typedef struct {
     BOOL shaderResourceMinLod;
     BOOL independentBlend;
     BOOL sampleRateShading;
+    // SIMD 그룹(WI-27.003): compute 파이프라인의 subgroup 크기를 이 값(32)으로 고정한다. 0이면 고정하지 않는다
+    // (subgroupSizeControl이 없거나 32가 compute 단계에서 안 됨). 8·16비트 값의 subgroup 연산은 extended types가 필요하다.
+    uint32_t computeSubgroupSize;
+    BOOL subgroupExtendedTypes;
 } VVMetalVulkanFeatures;
 
 @interface VVMetalVulkan : NSObject

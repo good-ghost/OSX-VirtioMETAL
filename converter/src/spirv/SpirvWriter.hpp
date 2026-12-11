@@ -24,6 +24,8 @@ enum class Section {
     Annotations,
     TypesConstantsGlobals,
     Functions,
+    // 진입 함수 뒤에 두는 보조 함수(실수 원자 연산의 비교 교환 반복, WI-27.002). 진입 함수를 만드는 중에도 따로 쌓는다.
+    HelperFunctions,
     Count,
 };
 

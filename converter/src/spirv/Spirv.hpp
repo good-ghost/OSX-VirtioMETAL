@@ -46,7 +46,9 @@ enum class Op : uint16_t {
     SpecConstant = 50,
     SpecConstantComposite = 51,
     Function = 54,
+    FunctionParameter = 55,
     FunctionEnd = 56,
+    FunctionCall = 57,
     Variable = 59,
     Load = 61,
     Store = 62,
@@ -63,6 +65,8 @@ enum class Op : uint16_t {
     SampledImage = 86,
     ImageSampleImplicitLod = 87,
     ImageSampleExplicitLod = 88,
+    ImageSampleDrefImplicitLod = 89,
+    ImageSampleDrefExplicitLod = 90,
     ImageFetch = 95,
     ImageRead = 98,
     ImageWrite = 99,
@@ -128,10 +132,24 @@ enum class Op : uint16_t {
     BitwiseOr = 197,
     BitwiseXor = 198,
     BitwiseAnd = 199,
+    Not = 200,
     DPdx = 207,
     DPdy = 208,
     Fwidth = 209,
     ControlBarrier = 224,
+    AtomicLoad = 227,
+    AtomicStore = 228,
+    AtomicExchange = 229,
+    AtomicCompareExchange = 230,
+    AtomicIAdd = 234,
+    AtomicISub = 235,
+    AtomicSMin = 236,
+    AtomicUMin = 237,
+    AtomicSMax = 238,
+    AtomicUMax = 239,
+    AtomicAnd = 240,
+    AtomicOr = 241,
+    AtomicXor = 242,
     Phi = 245,
     LoopMerge = 246,
     SelectionMerge = 247,
@@ -140,7 +158,27 @@ enum class Op : uint16_t {
     BranchConditional = 250,
     Switch = 251,
     Return = 253,
+    ReturnValue = 254,
     Unreachable = 255,
+    GroupNonUniformElect = 333,
+    GroupNonUniformAll = 334,
+    GroupNonUniformAny = 335,
+    GroupNonUniformBroadcastFirst = 338,
+    GroupNonUniformBallot = 339,
+    GroupNonUniformShuffle = 345,
+    GroupNonUniformIAdd = 349,
+    GroupNonUniformFAdd = 350,
+    GroupNonUniformIMul = 351,
+    GroupNonUniformFMul = 352,
+    GroupNonUniformSMin = 353,
+    GroupNonUniformUMin = 354,
+    GroupNonUniformFMin = 355,
+    GroupNonUniformSMax = 356,
+    GroupNonUniformUMax = 357,
+    GroupNonUniformFMax = 358,
+    GroupNonUniformBitwiseAnd = 359,
+    GroupNonUniformBitwiseOr = 360,
+    GroupNonUniformBitwiseXor = 361,
     DemoteToHelperInvocation = 5380,  // SPV_EXT_demote_to_helper_invocation(SPIR-V 1.6에서 핵심)
 };
 
@@ -207,6 +245,13 @@ enum class Capability : uint32_t {
     StorageImageReadWithoutFormat = 55,
     StorageImageWriteWithoutFormat = 56,
     DemoteToHelperInvocation = 5379,  // discard_fragment
+    // SIMD 그룹·quad(WI-27.003, SPIR-V 1.3부터 핵심)
+    GroupNonUniform = 61,
+    GroupNonUniformVote = 62,
+    GroupNonUniformArithmetic = 63,
+    GroupNonUniformBallot = 64,
+    GroupNonUniformShuffle = 65,
+    GroupNonUniformClustered = 67,
 };
 
 // §3.8 Dim, §3.11 Image Format, §3.14 Image Operands
@@ -214,6 +259,7 @@ enum class Dim : uint32_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, Cube = 3 };
 inline constexpr uint32_t kImageFormatUnknown = 0;
 inline constexpr uint32_t kImageOperandBias = 0x1;
 inline constexpr uint32_t kImageOperandLod = 0x2;
+inline constexpr uint32_t kImageOperandGrad = 0x4;
 inline constexpr uint32_t kImageOperandConstOffset = 0x8;
 inline constexpr uint32_t kImageOperandMinLod = 0x80;
 
@@ -281,6 +327,10 @@ enum class BuiltIn : uint32_t {
     LocalInvocationId = 27,
     GlobalInvocationId = 28,
     LocalInvocationIndex = 29,
+    SubgroupSize = 36,
+    NumSubgroups = 38,
+    SubgroupId = 40,
+    SubgroupLocalInvocationId = 41,
     VertexIndex = 42,
     InstanceIndex = 43,
     BaseVertex = 4424,
@@ -291,7 +341,12 @@ enum class BuiltIn : uint32_t {
 enum class Scope : uint32_t {
     Device = 1,
     Workgroup = 2,
+    Subgroup = 3,
 };
+// §3.28 Group Operation
+enum class GroupOperation : uint32_t { Reduce = 0, InclusiveScan = 1, ExclusiveScan = 2, ClusteredReduce = 3 };
+// Metal의 원자 연산은 relaxed만 있다(memory_order_relaxed). SPIR-V에서는 의미 0(None).
+inline constexpr uint32_t kSemanticsRelaxed = 0x0;
 inline constexpr uint32_t kSemanticsAcquireRelease = 0x8;
 inline constexpr uint32_t kSemanticsUniformMemory = 0x40;
 inline constexpr uint32_t kSemanticsWorkgroupMemory = 0x100;

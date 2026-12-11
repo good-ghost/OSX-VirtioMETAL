@@ -19,6 +19,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # overlay(Venus 켬)와 원본 VM을 구별하는 장치 feature 값 (VirtioVGA DEVELOP_PROCESS §3.2, tests/metal/p10-overlay.sh와 같음)
 readonly OVERLAY_FEATURES="1104611901467"
+# 드라이버를 끈 부팅(-vvideooff)에는 VVDeviceFeatures가 없어, PCI BAR4 크기로 대신 판단한다(WI-27.005, REQ-126, tests/metal/p10-overlay.sh와 같음).
+# 시험용 VM은 hostmem=256M이라 BAR4가 256 MiB 공유 메모리이고, 원본 VM(hostmem 없음)의 BAR4는 4 KiB MSI-X다
+# (QEMU 10.0.13 `info pci`로 두 장치 구성을 비교해 확인, METAL-ANALYSIS MA-107).
+readonly OVERLAY_HOSTMEM_MIN_BYTES=$((64 * 1024 * 1024))
 readonly NAME="VirtioMetal"
 # 배포 묶음이면 스크립트 옆의 번들, 아니면 개발 저장소의 빌드 결과
 if [ -d "$SCRIPT_DIR/$NAME.bundle" ]; then
@@ -43,6 +47,42 @@ die() { echo "중단: $*" >&2; exit 1; }
 
 require_root() { [ "$(id -u)" -eq 0 ] || die "sudo로 실행해야 합니다"; }
 
+# virtio-gpu PCI 장치(1af4:1050)의 BAR4 크기(바이트). 장치나 BAR4가 없으면 0.
+# IORegistry의 "reg"는 BAR마다 20바이트(phys.hi, phys.mid, phys.lo, size.hi, size.lo, 각각 리틀 엔디언 4바이트)이고,
+# phys.hi의 첫 바이트가 구성 공간 오프셋(BAR4 = 0x20)이다.
+hostmem_bar_bytes() {
+    local reg entry i hi lo
+    reg="$(ioreg -rw0 -d1 -c IOPCIDevice -l | awk '
+        /^\+-o /{ if (gpu && reg != "") print reg; gpu = 0; reg = "" }
+        /"compatible" = .*pci1af4,1050/{ gpu = 1 }
+        /"reg" = </{ match($0, /<[0-9a-f]+>/); reg = substr($0, RSTART + 1, RLENGTH - 2) }
+        END{ if (gpu && reg != "") print reg }' | head -1)"
+    for ((i = 0; i + 40 <= ${#reg}; i += 40)); do
+        entry="${reg:i:40}"
+        [ "${entry:0:2}" = "20" ] || continue
+        hi="${entry:30:2}${entry:28:2}${entry:26:2}${entry:24:2}"
+        lo="${entry:38:2}${entry:36:2}${entry:34:2}${entry:32:2}"
+        echo $(((16#$hi << 32) | 16#$lo))
+        return
+    done
+    echo 0
+}
+
+# 시험용 VM(overlay)이 아니면 이유를 출력하고 1을 돌려준다. 드라이버가 붙어 있으면 장치 feature 값으로, 아니면 BAR4 크기로 판단한다.
+check_overlay() {
+    local features hostmem
+    features="$(ioreg -rw0 -c VirtioGpuDevice -l | sed -nE 's/.*"VVDeviceFeatures" = ([0-9]+).*/\1/p' | head -1)"
+    if [ -n "$features" ]; then
+        [ "$features" = "$OVERLAY_FEATURES" ] && return 0
+        echo "VVDeviceFeatures=$features"
+        return 1
+    fi
+    hostmem="$(hostmem_bar_bytes)"
+    [ "$hostmem" -ge "$OVERLAY_HOSTMEM_MIN_BYTES" ] && return 0
+    echo "드라이버 없음, BAR4=$hostmem 바이트"
+    return 1
+}
+
 require_test_vm() {
     if [ "$DIST_MODE" = 1 ]; then
         local build
@@ -51,9 +91,8 @@ require_test_vm() {
         ioreg -rw0 -c VirtioGpuDevice -l | grep -q '"VVDeviceFeatures"' \
             || die "VirtioVGA 드라이버가 붙어 있지 않습니다. VirtioVGA 패키지를 먼저 설치하고 재부팅합니다"
     else
-        local features
-        features="$(ioreg -rw0 -c VirtioGpuDevice -l | sed -nE 's/.*"VVDeviceFeatures" = ([0-9]+).*/\1/p' | head -1)"
-        [ "$features" = "$OVERLAY_FEATURES" ] || die "시험용 VM(overlay)이 아닙니다(VVDeviceFeatures=$features). 원본 VM에는 설치하지 않습니다"
+        local reason
+        reason="$(check_overlay)" || die "시험용 VM(overlay)이 아닙니다($reason). 원본 VM에는 설치하지 않습니다"
     fi
     csrutil status | grep -q "Filesystem Protections: disabled" \
         || die "SIP 파일 시스템 보호가 켜져 있습니다. 시험용 VM의 csr-active-config가 0x203인지 확인합니다(Q-18)"
