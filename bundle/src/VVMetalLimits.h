@@ -3,7 +3,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// _MTLDevice의 _limits ivar 인코딩이 이 번들이 아는 배치(필드 65개, 264바이트, 지원 타입 I·f·Q)와 같으면 YES.
+// _MTLDevice의 _limits ivar 인코딩이 이 번들이 아는 배치(필드 65개, 264바이트. macOS 13은 마지막 필드가 없는 64개, 264바이트.
+// 지원 타입 I·f·Q)와 같으면 YES.
 // 다르면 reason에 이유를 담고 NO. 다른 macOS 빌드에서 구조가 바뀌었을 때 잘못된 메모리를 쓰지 않기 위해서다(NFR-022).
 BOOL VVMetalLimitsLayoutIsKnown(NSString *_Nullable *_Nullable reason);
 

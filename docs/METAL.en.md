@@ -5,8 +5,8 @@ English | [한국어](METAL.md)
 | Item | Details |
 | ---- | ------- |
 | Status | Testing stage. Runs compute kernels in allowed processes. WindowServer compositing is an experimental feature, off by default (§8). Installed only on test VMs (SIP 0x203) |
-| Version | kext and bundle 0.13.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5). 0.13.0 adds atomics and SIMD-group functions, an allow list for apps opened from Finder, and depth textures, gradient sampling and 8/16-bit writes) |
-| Verified environment | macOS 15.8.3 `24H241` x86_64 guest, QEMU 10.0.13, virglrenderer 1.1.0, host AMD Radeon (RADV GFX1151) |
+| Version | kext and bundle 0.14.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5). 0.13.0 adds atomics and SIMD-group functions, an allow list for apps opened from Finder, and depth textures, gradient sampling and 8/16-bit writes. 0.14.0 adds support for macOS 13, 14 and 26) |
+| Verified environment | macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` and 26.7.3 `25G342` x86_64 guests (0.14.0), QEMU 10.0.13, virglrenderer 1.1.0, host AMD Radeon (RADV GFX1151) |
 | Design and evidence | [METAL-DESIGN.en.md](METAL-DESIGN.en.md), METAL-ANALYSIS.en.md |
 
 This lets programs in the macOS guest run compute kernels on the host GPU through the Metal API. The bundle `VirtioMetal.bundle` creates a Metal device, converts Metal shaders (AIR) to SPIR-V and runs them on [guest Vulkan (Venus)](VULKAN.en.md). What is offered to allowed apps is compute. 0.11.0 also contains render pipelines, textures and IOSurfaces for WindowServer compositing, but they serve the experimental feature that is off by default (§8). When it is off, the desktop is drawn by the 2D framebuffer as in 0.9.3.
@@ -62,7 +62,7 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 
   A defect in an allowed app affects only that app. Remove apps from the list, or `clear` it, when not in use.
 - Check test: build the tools with `tests/metal/build-tools.sh`, then run `VVMETAL_ENABLE=1 build/metal-tools/mtlcompute "$PWD"` (compares the reference kernels with CPU values, ending with `failures=0`).
-- Creating the device also requires OS build `24H241`, Metal private interfaces in the verified shape, and a published kernel service. If any is missing there are 0 devices (design §4).
+- Creating the device also requires a supported OS build (`22H730`, `23J631`, `24H241` or `25G342`; through 0.13.0 only `24H241`), Metal private interfaces in the verified shape, and a published kernel service. If any is missing there are 0 devices (design §4).
 - Host GPU work goes through Venus, so waiting for one dispatch takes about 10 ms (QEMU checks completion every 10 ms). Putting several dispatches in one command buffer brings this down to 0.04 to 0.4 ms each (reference kernel measurements, MA-49).
 
 ## 4. Known limitations
@@ -81,7 +81,8 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 | Long GPU jobs | A job over the host GPU time limit (about 2 seconds, [VULKAN.en.md](VULKAN.en.md) §1.1, T-15) ends as a success with wrong results, and the next command buffer ends with `MTLCommandBufferErrorDeviceRemoved`. Each time one zombie context stays in the kernel and is reclaimed at device reset (MA-43) |
 | Corrupted shaders | A corrupted metallib whose hash was recomputed can end the process inside macOS LLVM's bitcode reader (64 of 1000, MA-47). If LLVM hangs and grows its memory, the bundle's conversion guard ends the process after 5 seconds or 2 GB of growth and writes a fault log. Other processes and the system are not affected |
 | Device reset | When the device is reset (for example with `scripts/vvctl.sh reset`), a Metal process working at that moment may end (MA-46). New processes work normally |
-| Fixed OS build | No device is created on macOS other than `24H241`. After a macOS update the private interfaces must be checked again (NFR-022) |
+| Fixed OS builds | No device is created on macOS other than the supported builds (`22H730`, `23J631`, `24H241`, `25G342`). After a macOS update the private interfaces must be checked again (NFR-022) |
+| Default device on 13 and 14 | In command-line programs that do not link AppKit/CoreGraphics, `MTLCreateSystemDefaultDevice` returns `nil`. Pick the device from `MTLCopyAllDevices` (regular GUI apps are not affected, MA-125) |
 | Memory release cost | As with Vulkan, releasing mapped memory can stall the device for about 100 ms (T-12). The bundle avoids most of it by reusing the memory of Shared and Managed buffers (32 MiB or smaller) instead of releasing it (idle memory cap 64 MiB, WI-26.004), but larger buffers or memory over the cap still stall |
 
 ## 5. Diagnostics

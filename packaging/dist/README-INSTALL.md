@@ -6,7 +6,7 @@ QEMU `virtio-vga-gl`(Venus) 위의 macOS 게스트를 위한 실험용 드라이
 
 | 항목 | 조건 |
 | ---- | ---- |
-| macOS | 15.8.3 `24H241`, x86_64. 다른 빌드에서는 Metal 장치가 생기지 않습니다 |
+| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`. 다른 빌드에서는 Metal 장치가 생기지 않습니다. WindowServer 합성(시험 기능)은 `24H241`에서만 켤 수 있고, 13·14는 드라이버가 폴링으로 동작합니다 |
 | 호스트 | QEMU `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on`(또는 같은 GL 표시) |
 | 부트로더 | OpenCore |
 | 서명 | 없음. Apple 서명·공증을 받지 않았습니다 |
@@ -35,10 +35,12 @@ shasum -a 256 -c SHA256SUMS
    ```bash
    sudo installer -pkg VirtioVGA-@VERSION@.pkg -target /
    ```
+   SIP가 아직 켜진 새 VM에서는 kext 등록을 OpenCore 설정 뒤로 미룬다는 안내가 나옵니다(설치는 성공).
 2. 처음 한 번 OpenCore 설정을 합니다. EFI를 찾아 `config.plist`를 백업한 뒤 보조 kext와 설정을 넣습니다(INSTALL §2).
    ```bash
    sudo "/Library/Application Support/VirtioVGA/opencore-setup.sh"
    ```
+   1번에서 등록을 미뤘다면 "완료했습니다(1/2)"가 나옵니다. 재부팅한 뒤 같은 명령을 한 번 더 실행합니다. 이번에는 kext를 등록하고 보조 kext를 켭니다.
 3. 재부팅한 뒤 확인합니다.
    ```bash
    "/Library/Application Support/VirtioVGA/vvstat"

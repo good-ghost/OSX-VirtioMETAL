@@ -52,6 +52,10 @@ rm -rf "$DIST" "$OUT_DIR/$NAME.zip" "$OUT_DIR/$NAME.zip.sha256"
 mkdir -p "$DIST"
 ditto --norsrc --noextattr "$PKG" "$DIST/${PKG:t}"
 ditto --norsrc --noextattr "$BUNDLE" "$DIST/$BUNDLE_NAME"
+# metal-bundle.sh는 묶음에 혼자 들어가 빌드 목록을 직접 둔다. 공용 값과 같은지 확인한다(WI-28.007).
+. "$ROOT/scripts/macos-target.sh"
+grep -q "^readonly TARGET_BUILDS=\"$VV_METAL_BUILDS\"$" "$ROOT/scripts/metal-bundle.sh" \
+    || die "scripts/metal-bundle.sh의 TARGET_BUILDS가 scripts/macos-target.sh의 VV_METAL_BUILDS($VV_METAL_BUILDS)와 다릅니다"
 ditto --norsrc --noextattr "$ROOT/scripts/metal-bundle.sh" "$DIST/metal-bundle.sh"
 chmod 755 "$DIST/metal-bundle.sh"
 ditto --norsrc --noextattr "$ROOT/LICENSE" "$DIST/LICENSE"

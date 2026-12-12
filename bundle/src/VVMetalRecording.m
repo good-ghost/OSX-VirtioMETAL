@@ -143,11 +143,19 @@ long VVMetalLiveRecordingCount(void)
         _writtenSurfaces = [NSMutableArray array];
     }
     if ([_surfaces objectForKey:surface] == nil) {
-        id state = [surface vvRecordUploadInto:self];
-        if (state == nil) {
+        // 올리기 상태(임시 버퍼)는 이 기록이 쥔다. 빌릴 때 생긴 자동 해제 참조를 여기서 비워, 인코딩한 스레드의 풀이 빌 때까지
+        // 임시 버퍼가 남지 않게 한다. 남으면 GPU가 끝나도 풀에 돌아오지 않아 다음 명령 버퍼가 버퍼를 못 만든다(WI-28.003, MA-119).
+        BOOL recorded = NO;
+        @autoreleasepool {
+            id state = [surface vvRecordUploadInto:self];
+            if (state != nil) {
+                [_surfaces setObject:state forKey:surface];
+                recorded = YES;
+            }
+        }
+        if (!recorded) {
             return NO;
         }
-        [_surfaces setObject:state forKey:surface];
     }
     if (write && [_writtenSurfaces indexOfObjectIdenticalTo:surface] == NSNotFound) {
         [_writtenSurfaces addObject:surface];

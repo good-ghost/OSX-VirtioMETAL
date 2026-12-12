@@ -10,6 +10,8 @@
 set -eu
 
 readonly ROOT=${0:A:h:h}
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
 readonly WORK=${VV_MESA_WORK:-${ROOT:h}/mesa-venus}
 readonly TAG=vulkan-sdk-1.4.363.0
 readonly PREFIX="$WORK/vk"
@@ -33,7 +35,7 @@ done
 build() {  # build <저장소> <cmake 옵션...>
     local repo=$1; shift
     cmake -S "$SRC/$repo-$TAG" -B "$BUILD/$repo" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_PREFIX_PATH="$PREFIX" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 "$@" >/dev/null
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_PREFIX_PATH="$PREFIX" -DCMAKE_OSX_DEPLOYMENT_TARGET=$VV_MACOS_MIN "$@" >/dev/null
     cmake --build "$BUILD/$repo" >/dev/null
     cmake --install "$BUILD/$repo" >/dev/null
     print "built $repo"

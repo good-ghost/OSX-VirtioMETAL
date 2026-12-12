@@ -10,13 +10,15 @@ set -eu
 readonly ROOT=${0:A:h:h}
 readonly DEST=${1:?usage: build-vvresize-app.sh <output-dir>}
 readonly APP="$DEST/VirtioVGA Dynamic Resize.app"
-readonly MIN_MACOS=15.0
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+readonly MIN_MACOS=$VV_MACOS_MIN
 readonly EXECUTABLE="VirtioVGA Dynamic Resize"  # 로그인 항목에 보이는 이름(vvresize-Info.plist의 CFBundleExecutable)
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/kext/Info.plist")
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O -target x86_64-apple-macos$MIN_MACOS -o "$APP/Contents/MacOS/$EXECUTABLE" "$ROOT/tools/vvresize.swift"
-sed "s/@VERSION@/$version/g" "$ROOT/packaging/resources/vvresize-Info.plist" > "$APP/Contents/Info.plist"
+sed -e "s/@VERSION@/$version/g" -e "s/@MIN_MACOS@/$MIN_MACOS/g" "$ROOT/packaging/resources/vvresize-Info.plist" > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 print "built $APP ($version)"

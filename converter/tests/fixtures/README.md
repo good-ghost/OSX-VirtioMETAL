@@ -111,3 +111,23 @@
 | 컴파일러 | VM의 `MTLCompilerService`(AIR 2.7, 대상 macOS 15.8) |
 | 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/<narrow|depth|unsupported>.metal` (overlay, 2026-12-10) |
 | 파일 이름 | `narrow_<함수>.source.bc` → `narrow.<함수>.bc`, `<함수>.source.bc` → `depth.<함수>.bc`, `uses_offset.source.bc` → `unsupported.uses_offset.bc` |
+
+## AIR v28 읽기 형식 fixture (WI-28.008)
+
+`v28.<이름>.bc`는 macOS 26.7.3(`25G342`)의 런타임 컴파일러가 `texture.metal`·`gap.metal`·`depth.metal`을 컴파일한 함수 5개(`read_fragment`, `texture_kernel`, `gap_uint_texture_fragment`, `gap_int_texture`, `depth_compare`)의 비트코드입니다. 대상은 `air64_v28-apple-macosx26.7.0`이고, 텍스처 읽기 호출에 `@air.get_read_sampler()`의 샘플러 포인터와 오프셋 인자가 더 붙습니다. `V28Tests.cpp`가 같은 함수의 v27 fixture와 같은 옵션으로 바꿔 SPIR-V가 낱말까지 같은지 보고, `v28_<이름>.spv`로 남겨 spirv-val을 거칩니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | Tahoe 시험 VM의 `MTLCompilerService`(AIR v28, 대상 macOS 26.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/<texture|gap|depth>.metal` (Tahoe 시험 VM, 2026-12-11) |
+| 파일 이름 | `<함수>.source.bc`(gap은 `gap_<함수>.source.bc`) → `v28.<이름>.bc`(gap의 이름은 `gap_`를 뺀 것) |
+
+## macOS 13·14 컴파일러 fixture (WI-28.009)
+
+`a14.<이름>.bc`는 macOS 14.8.9(`23J631`), `a13.<이름>.bc`는 macOS 13.7.8(`22H730`)의 런타임 컴파일러(`air64-apple-macosx14.8.0`·`13.7.0`)가 만든 함수입니다. 두 빌드 모두 `constexpr sampler`를 `[2 x i64]`가 아닌 `i64` 하나로 두고, 13은 `switch (a & 15)`를 `trunc i32 → i4`와 `switch i4`로 만듭니다. `AirVersionTests.cpp`가 상수 샘플러 함수는 macOS 15 fixture와 SPIR-V·binding을 비교하고, `a13.switch`·`a13.switch_fallthrough`는 `a13_control_<이름>.spv`로 남겨 리눅스 `converter/run-kernels.sh`가 `control_reference.h`의 기준값과 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | Sonoma·Ventura 시험 VM의 `MTLCompilerService`(AIR `air64`, 대상 macOS 14.8·13.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/<texture|depth|control>.metal` (시험 VM, 2026-12-12) |
+| 파일 이름 | `a14.constant_sampler_fragment`·`a14.half_fragment`·`a14.depth_compare`·`a13.constant_sampler_fragment`는 함수 이름, `control_<이름>.source.bc` → `a13.<이름>.bc` |

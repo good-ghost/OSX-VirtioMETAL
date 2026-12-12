@@ -79,13 +79,44 @@ func parseState(_ text: String) -> ResizeState? {
     return ResizeState(enabled: text.hasPrefix("on "), sequence: sequence, width: size[0], height: size[1])
 }
 
+// 되돌리기 감지(WI-28.006). macOS 14(23J631)에서는 바꾼 1:1 모드를 WindowServer가 약 1초 뒤 저장된 모드로 되돌리고,
+// 그 모드 전환이 QEMU 창 크기를 바꿔 같은 창 크기 알림이 다시 온다. 그대로 다시 바꾸면 6초마다 바꾸고 되돌리기를 반복해
+// 에이전트와 WindowServer가 각각 약 30% CPU를 썼다. 그래서 바꾼 크기가 이 시간 안에 되돌려진 채로 같은 크기 알림이 다시
+// 오면 되돌려진 것으로 보고, 다른 크기 알림이 올 때까지 그 크기로는 다시 바꾸지 않는다.
+let revertWindowSeconds = 30.0
+
+struct SwitchRecord {
+    let width: Int
+    let height: Int
+    let time: Date
+}
+
+var lastSwitch: SwitchRecord?
+var refusedSize: (width: Int, height: Int)?
+
+func wasReverted(width: Int, height: Int, now: Date) -> Bool {
+    guard let last = lastSwitch, last.width == width, last.height == height else { return false }
+    return now.timeIntervalSince(last.time) < revertWindowSeconds
+}
+
 func applyMode(width: Int, height: Int) {
     let display = CGMainDisplayID()
     if let current = CGDisplayCopyDisplayMode(display),
        current.pixelWidth == width, current.pixelHeight == height, current.width == width {
         log("already \(width)x\(height)")
+        refusedSize = nil
         return
     }
+    if let refused = refusedSize, refused.width == width, refused.height == height {
+        return  // 되돌려진 크기다. 한 번 알렸으니 조용히 넘긴다
+    }
+    let now = Date()
+    if wasReverted(width: width, height: height, now: now) {
+        refusedSize = (width, height)
+        log("\(width)x\(height) was reverted by WindowServer, not retrying until another size is announced")
+        return
+    }
+    refusedSize = nil
     let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
     let modes = (CGDisplayCopyAllDisplayModes(display, options) as? [CGDisplayMode]) ?? []
     guard let mode = modes.first(where: {
@@ -102,6 +133,9 @@ func applyMode(width: Int, height: Int) {
         return
     }
     let result = CGCompleteDisplayConfiguration(config, .permanently)
+    if result == .success {
+        lastSwitch = SwitchRecord(width: width, height: height, time: now)
+    }
     log("switch to \(width)x\(height) (mode id \(mode.ioDisplayModeID)) -> \(result.rawValue)")
 }
 

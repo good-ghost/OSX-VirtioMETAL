@@ -11,7 +11,9 @@ set -euo pipefail
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly CONFIG="${1:-debug}"
 readonly ARCH="x86_64"
-readonly DEPLOYMENT_TARGET="15.0"   # REQUIREMENT NFR-008: macOS 15.x
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+readonly DEPLOYMENT_TARGET="$VV_MACOS_MIN"   # REQUIREMENT NFR-008, REQ-128
 
 readonly MAIN_SRC_DIR="$ROOT/kext/src"
 readonly INC_DIR="$ROOT/kext/include"
@@ -119,6 +121,16 @@ build_kext() {
     echo "$name: Info.plist OSBundleLibraries에 선언되지 않은 라이브러리:$missing" >&2
     exit 1
   fi
+  # com.apple.kpi.* 버전은 지원하는 가장 낮은 커널(scripts/macos-target.sh)과 같아야 한다. 높으면 낮은 macOS에서
+  # 의존성을 풀지 못해 로드되지 않는다(WI-28.004에서 24.0 kext가 13·14에서 거절됨, METAL-ANALYSIS MA-116).
+  local kpi_version expected_kpi="${VV_KERNEL_MIN%.*}"
+  for library in $(plutil -extract OSBundleLibraries xml1 -o - "$info_plist" | awk -F'[<>]' '/<key>com\.apple\.kpi\./ { print $3 }'); do
+    kpi_version="$(/usr/libexec/PlistBuddy -c "Print :OSBundleLibraries:$library" "$info_plist")"
+    if [ "$kpi_version" != "$expected_kpi" ]; then
+      echo "$name: $library $kpi_version 이 scripts/macos-target.sh의 커널($expected_kpi)과 다르다" >&2
+      exit 1
+    fi
+  done
 
   echo "built $bundle ($bundle_id $version, $CONFIG, UUID $uuid)"
 }

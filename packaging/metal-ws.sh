@@ -21,6 +21,9 @@ readonly NVRAM_GUID=7C436110-AB2A-4BBB-A880-FE41995C9F82
 readonly BUNDLE_PATH=/Library/GPUBundles/VirtioMetal.bundle
 # 켬 조건 인자(REQ-116, METAL-ANALYSIS MA-53)
 readonly WS_ARGS=(vvideo_metal_ws=1 amfi_get_out_of_my_way=1)
+# 켬 조건을 허용하는 macOS 빌드(Q-30 결정 C: 빌드별 켬 조건 시험을 통과한 빌드만, WI-28.007). 번들도 같은 목록으로
+# 다른 빌드의 WindowServer를 거절한다(bundle/src/VVMetalBuilds.h). scripts/macos-target.sh의 VV_METAL_WS_BUILDS와 같아야 한다.
+readonly WS_BUILDS=(24H241)
 # 켬 조건이 동작하려면 있어야 하는 인자(M7: Venus와 Metal 장치)
 readonly REQUIRED_ARGS=(vvideo_3d=1 vvideo_metal=1)
 # 번들 설치에 필요한 SIP 값 0x203(파일 시스템 보호 해제, R-17). NVRAM의 csr-active-config 앞 두 바이트
@@ -71,6 +74,14 @@ current_boot_args() {
     nvram boot-args 2>/dev/null | sed -E 's/^boot-args[[:space:]]*//' || true
 }
 
+os_build() {
+    sw_vers -buildVersion 2>/dev/null || true
+}
+
+build_allows_ws() {  # build_allows_ws <빌드> → 켬 조건을 허용하는 빌드면 참
+    (( ${WS_BUILDS[(Ie)$1]} ))
+}
+
 sip_is_0x203() {
     [[ "$(nvram csr-active-config 2>/dev/null | awk '{print $2}')" == ${SIP_0X203_NVRAM}* ]]
 }
@@ -118,7 +129,7 @@ next_state() {
 }
 
 do_status() {
-    local now_args now next bundle sip required arg
+    local now_args now next bundle sip required arg build build_ok
     now_args=$(current_boot_args)
     if ws_on_in "$now_args"; then now=on; else now=off; fi
     next=$(next_state)
@@ -129,12 +140,16 @@ do_status() {
     for arg in $REQUIRED_ARGS; do
         has_arg "$now_args" "$arg" || required=no
     done
+    build=$(os_build)
+    build_allows_ws "$build" && build_ok=yes || build_ok=no
     if (( keys )); then
         print "current=$now"
         print "next=$next"
         print "bundle=$bundle"
         print "sip=$sip"
         print "required_args=$required"
+        print "build=$build"
+        print "build_allowed=$build_ok"
         print "boot_args=$now_args"
     else
         print "WindowServer Metal 합성(시험 기능)"
@@ -143,6 +158,7 @@ do_status() {
         print "  번들 설치:  $bundle ($BUNDLE_PATH)"
         print "  SIP 0x203:  $sip"
         print "  필요 인자:  $required (${REQUIRED_ARGS[*]})"
+        print "  macOS 빌드: $build_ok ($build, 허용 ${WS_BUILDS[*]})"
         print "  boot-args:  $now_args"
     fi
 }
@@ -177,6 +193,7 @@ do_switch() {  # do_switch on|off
     if [[ $want == on ]]; then
             [[ -d $BUNDLE_PATH ]] || missing+=("Metal 번들이 설치돼 있지 않습니다($BUNDLE_PATH, scripts/metal-bundle.sh install)")
         sip_is_0x203 || missing+=("SIP가 0x203이 아닙니다(번들에 필요, R-17)")
+        build_allows_ws "$(os_build)" || missing+=("이 macOS 빌드($(os_build))는 켬 조건을 허용하지 않습니다(허용 ${WS_BUILDS[*]}, Q-30)")
         for arg in $REQUIRED_ARGS; do
             has_arg "$old" "$arg" || missing+=("boot-args에 $arg 가 없습니다(M7 상태가 아님)")
         done

@@ -22,7 +22,20 @@ readonly PKG_DIR="$ROOT/build/pkg"
 readonly STAGE="$PKG_DIR/root"
 readonly SUPPORT="$STAGE/Library/Application Support/VirtioVGA"
 readonly IDENTIFIER=local.virtiovga.pkg
-readonly MIN_MACOS=15.0
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+readonly MIN_MACOS=$VV_MACOS_MIN
+# opencore-setup.sh는 저장소에서도 그대로 실행되어 최소 커널을 직접 둔다. 공용 값과 같은지 확인한다.
+grep -q "^readonly MIN_KERNEL=$VV_KERNEL_MIN " "$ROOT/packaging/opencore-setup.sh" || {
+    print -u2 "packaging/opencore-setup.sh의 MIN_KERNEL이 scripts/macos-target.sh의 VV_KERNEL_MIN($VV_KERNEL_MIN)과 다릅니다"
+    exit 1
+}
+
+# metal-ws.sh도 pkg가 그대로 설치하므로 켬 조건 허용 빌드를 직접 둔다(WI-28.007, Q-30).
+grep -q "^readonly WS_BUILDS=(${VV_METAL_WS_BUILDS})$" "$ROOT/packaging/metal-ws.sh" || {
+    print -u2 "packaging/metal-ws.sh의 WS_BUILDS가 scripts/macos-target.sh의 VV_METAL_WS_BUILDS($VV_METAL_WS_BUILDS)와 다릅니다"
+    exit 1
+}
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/kext/Info.plist")
 readonly VERSION=$version

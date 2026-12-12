@@ -31,6 +31,7 @@
 #include <kern/thread_call.h>
 
 #include "vv/BlobTable.hpp"
+#include "vv/BootHold.hpp"
 #include "vv/Capset.hpp"
 #include "vv/CommandSlots.hpp"
 #include "vv/Cursor.hpp"
@@ -132,6 +133,8 @@ private:
     // 3 = 복구가 일어날 때까지 controlq를 장치에 알리지 않아 명령 시간 초과를 일으킴 (T-13).
     IOReturn runResetTest(uint32_t kind);
     bool prepareInterrupts();
+    // MSI-X를 만들지 못했을 때: configureInterrupts로 벡터를 요청해 다시 해 보고, 안 되면 폴링으로 바꾼다(WI-28.006).
+    void recoverFromMsixFailure();
     bool prepareMsix();
     bool prepareIntx();
     void findInterruptSources();
@@ -280,8 +283,11 @@ private:
     // boot-arg `vvideo_boot_hold=<ms>`로 제한 시간을 바꾸고 0이면 끔). 첫 SET_SCANOUT 직후 호스트가 약 0.7초 다르게 보여 주는 결함(MA-100)을, 화면이 어차피
     // 검게 바뀌는 첫 모드 전환(로그인 창 전) 때로 옮겨 보이지 않게 하려는 시도다. 시작했으면 true.
     bool beginBootHold();
-    // 비춤을 끝낸다. 우리 화면은 검게 지우고(전환 순간은 검게 보이도록) VGA 메모리 매핑을 푼다.
-    void endBootHold(const char *reason);
+    // 비춤을 끝내고 VGA 메모리 매핑을 푼다. 우리 화면을 지울지는 이유에 따른다(vv/BootHold.hpp: 모드 설정·멈춤은
+    // 전환 순간이 검게 보이도록 지우고, 시간 초과는 WindowServer가 그린 화면을 지키려고 지우지 않음, MA-116).
+    void endBootHold(vv::BootHoldEnd end);
+    // 같은 해상도의 모드 설정에서 유지를 끝낸다: 전송 루프를 멈추고 끝낸 뒤 다시 돌린다(WI-28.001).
+    void endBootHoldForModeSet();
     // 전송 루프 한 주기의 비춤. 계속 미루는 중이면 true, 제한 시간이 지나 끝냈으면 false.
     bool continueBootHold(uint32_t elapsedMs);
     // 우리 장치가 화면을 맡을 수 없게 되면(시작 실패) GPU PCI 장치의 AAPL,iokit-ignore-ndrv를 지우고 매칭을 다시 돌려

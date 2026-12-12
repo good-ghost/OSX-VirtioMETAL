@@ -6,7 +6,7 @@ An experimental driver for macOS guests on QEMU `virtio-vga-gl` (Venus). **It is
 
 | Item | Requirement |
 | ---- | ----------- |
-| macOS | 15.8.3 `24H241`, x86_64. No Metal device is created on other builds |
+| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` or 26.7.3 `25G342`. No Metal device is created on other builds. WindowServer compositing (experimental) can be turned on only on `24H241`, and on 13 and 14 the driver runs with polling |
 | Host | QEMU `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on` (or an equivalent GL display) |
 | Boot loader | OpenCore |
 | Signing | None. Not signed or notarized by Apple |
@@ -35,10 +35,12 @@ shasum -a 256 -c SHA256SUMS
    ```bash
    sudo installer -pkg VirtioVGA-@VERSION@.pkg -target /
    ```
+   On a new VM where SIP is still on, the installer says that kext registration waits until after the OpenCore setup (the install succeeds).
 2. Set up OpenCore once. The script finds the EFI, backs up `config.plist` and adds the helper kext and settings (INSTALL §2).
    ```bash
    sudo "/Library/Application Support/VirtioVGA/opencore-setup.sh"
    ```
+   If step 1 postponed the registration, it ends with "완료했습니다(1/2)" (done, 1 of 2). Restart and run the same command once more; this time it registers the kext and turns the helper kext on.
 3. Restart and check.
    ```bash
    "/Library/Application Support/VirtioVGA/vvstat"

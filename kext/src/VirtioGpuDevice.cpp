@@ -427,7 +427,7 @@ bool VirtioGpuDevice::prepareInterrupts()
     VV_LOG_INFO("gpu: irq requested=%s effective=%s (msix sources=%u, legacy index=%d)", v::irqModeName(requested),
                 v::irqModeName(mIrqMode), mMsixSourceCount, mLegacyIndex);
     if (mIrqMode == v::IrqMode::MsiX && !prepareMsix()) {
-        return false;
+        recoverFromMsixFailure();
     }
     if (mIrqMode == v::IrqMode::Intx && !prepareIntx()) {
         return false;
@@ -456,6 +456,30 @@ bool VirtioGpuDevice::prepareMsix()
     VV_LOG_INFO("gpu: MSI-X %s, %u event source(s)", sources == 1 ? "shared vector 0" : "separate vectors",
                 sources);
     return true;
+}
+
+// MSI-X 이벤트 소스를 만들지 못했을 때(macOS 13·14, METAL-ANALYSIS MA-120). 15·26은 PCI 계층이 MSI-X 벡터를 미리 구성해
+// configureInterrupts가 kIOReturnUnsupported를 돌려주고(WI-1.005) 필요하지 않다. 13·14는 미리 구성하지 않는 것으로 보여
+// 공개 API(IOPCIDevice::configureInterrupts)로 벡터를 요청한 뒤 한 번 더 해 본다. 그래도 안 되면 화면을 IONDRV에 돌려주는
+// 대신 폴링으로 동작한다(Q-31 결정. 14에서 폴링으로 2D·Metal 동작 확인).
+void VirtioGpuDevice::recoverFromMsixFailure()
+{
+    releaseInterrupts();  // 일부만 만든 소스를 정리한다
+    const IOReturn configured =
+        mPci->configureInterrupts(kIOInterruptTypePCIMessagedX, 1, v::kSeparateMsixVectors);
+    VV_LOG_INFO("gpu: configureInterrupts(MSI-X, 1..%u) -> 0x%x", v::kSeparateMsixVectors, configured);
+    if (configured == kIOReturnSuccess) {
+        findInterruptSources();
+        publishInterruptSources();
+        if (mMsixSourceCount > 0 && prepareMsix()) {
+            setProperty("VVIrqFallback", "msix-configured");
+            return;
+        }
+        releaseInterrupts();
+    }
+    VV_LOG_ERR("gpu: MSI-X unavailable, falling back to polling");
+    mIrqMode = v::IrqMode::Poll;
+    setProperty("VVIrqFallback", "poll");
 }
 
 bool VirtioGpuDevice::prepareIntx()

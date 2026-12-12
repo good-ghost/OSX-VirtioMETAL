@@ -37,6 +37,8 @@ constexpr uint32_t kSamplerBindingBase = kTextureBindingBase + kMaxTextures;
 constexpr uint32_t kMaxSamplers = 16;
 constexpr uint32_t kConstantSamplerBindingBase = kSamplerBindingBase + kMaxSamplers;
 constexpr uint32_t kMaxConstantSamplers = 16;
+// macOS 13·14 컴파일러의 constexpr sampler(i64 하나)에서 켜져 있는 맨 위 비트. 15·26의 [2 x i64]에는 없다(WI-28.009, MA-124).
+constexpr uint64_t kLegacySamplerStateFlag = uint64_t{1} << 63;
 
 struct GenerateResult {
     GenerateStatus status = GenerateStatus::Unsupported;

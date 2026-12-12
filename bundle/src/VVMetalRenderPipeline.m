@@ -543,8 +543,11 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
             continue;
         }
         MTLVertexBufferLayoutDescriptor *layout = vertexDescriptor.layouts[b];
-        if (layout.stepFunction == MTLVertexStepFunctionConstant || layout.stepRate != 1 ||
-            layout.stride == MTLBufferLayoutStrideDynamic) {
+        BOOL dynamicStride = NO;
+        if (@available(macOS 14.0, *)) {
+            dynamicStride = layout.stride == MTLBufferLayoutStrideDynamic;
+        }
+        if (layout.stepFunction == MTLVertexStepFunctionConstant || layout.stepRate != 1 || dynamicStride) {
             return pipelineError(MTLLibraryErrorUnsupported,
                                  [NSString stringWithFormat:@"vertex buffer layout %u (step function %lu, rate %lu) is not supported", b,
                                                             (unsigned long)layout.stepFunction, (unsigned long)layout.stepRate]);
@@ -944,7 +947,7 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     return (MTLResourceID){._impl = (uint64_t)(uintptr_t)self};
 }
 
-- (MTLShaderValidation)shaderValidation
+- (MTLShaderValidation)shaderValidation API_AVAILABLE(macos(15.0))
 {
     return MTLShaderValidationDefault;
 }

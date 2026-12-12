@@ -8,7 +8,7 @@ VirtioVGA 0.9.0부터는 설치 패키지(`VirtioVGA-<버전>.pkg`)로 설치합
 
 | 항목 | 조건 |
 | ---- | ---- |
-| 게스트 | macOS 15.x, Intel(x86_64). 확인한 버전: 15.8.3 `24H241` |
+| 게스트 | Intel(x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`(0.14.0부터, 빌드별 차이는 [INSTALL.md](INSTALL.md#지원-macos-빌드-0140)) |
 | 호스트 | QEMU/KVM(OSX-KVM). 디스플레이 장치가 `-device virtio-vga`(또는 `virtio-vga-gl`)여야 합니다 |
 | 부트로더 | OpenCore. 확인한 버전: 1.0.6. `Misc > Security > SecureBootModel`은 `Disabled`를 권합니다 |
 | 권한 | 게스트의 관리자 계정(sudo) |

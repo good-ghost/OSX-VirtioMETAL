@@ -5,9 +5,9 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SRC_DIR/../.." && pwd)"
 OUT_DIR="$ROOT/build/metal-tools"
-DEPLOYMENT_TARGET="15.0"
-# 다른 macOS 빌드에서 돌리는 조사 도구(mtlifacedump, WI-27.009)는 macOS 13부터 실행되게 빌드한다
-SURVEY_DEPLOYMENT_TARGET="13.0"
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+DEPLOYMENT_TARGET="$VV_MACOS_MIN"
 
 mkdir -p "$OUT_DIR"
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
@@ -56,7 +56,7 @@ echo "built $OUT_DIR/vkcaps"
 # WI-11.004: MTLBuffer 저장 방식·거절·생성·해제 반복 뒤 자원 (설치한 번들로 시험)
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \
-    -framework Foundation -framework Metal -framework IOKit \
+    -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
     "$SRC_DIR/mtlbuffer.m" -o "$OUT_DIR/mtlbuffer"
 echo "built $OUT_DIR/mtlbuffer"
 
@@ -188,7 +188,7 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \
     -framework AppKit -framework Metal -framework QuartzCore -framework IOSurface \
     "$SRC_DIR/mtlcalayer.m" -o "$CALAYER_APP/Contents/MacOS/mtlcalayer"
-cat > "$CALAYER_APP/Contents/Info.plist" <<'PLIST'
+cat > "$CALAYER_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -198,7 +198,7 @@ cat > "$CALAYER_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>MtlCALayer</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSMinimumSystemVersion</key><string>$DEPLOYMENT_TARGET</string>
 </dict>
 </plist>
 PLIST
@@ -206,14 +206,16 @@ codesign --force --sign - "$CALAYER_APP" >/dev/null
 echo "built $CALAYER_APP"
 
 # WI-27.004: Finder(LaunchServices)로 연 앱의 허용 목록 시험. `open build/metal-tools/MetalProbe.app`으로 실행한다.
+# 일반 GUI 앱처럼 AppKit을 링크한다. macOS 13·14에서는 AppKit·CoreGraphics를 링크하지 않은 프로세스의
+# MTLCreateSystemDefaultDevice가 nil이었다(MTLCopyAllDevices에는 장치가 있음, WI-28.010, METAL-ANALYSIS MA-125).
 PROBE_APP="$OUT_DIR/MetalProbe.app"
 rm -rf "$PROBE_APP"
 mkdir -p "$PROBE_APP/Contents/MacOS"
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \
-    -framework Foundation -framework Metal \
+    -framework Foundation -framework Metal -framework AppKit \
     "$SRC_DIR/mtlappprobe.m" -o "$PROBE_APP/Contents/MacOS/mtlappprobe"
-cat > "$PROBE_APP/Contents/Info.plist" <<'PLIST'
+cat > "$PROBE_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -223,7 +225,7 @@ cat > "$PROBE_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>MetalProbe</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSUIElement</key><true/>
-    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSMinimumSystemVersion</key><string>$DEPLOYMENT_TARGET</string>
 </dict>
 </plist>
 PLIST
@@ -238,7 +240,7 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
 echo "built $OUT_DIR/mtlsample"
 
 # WI-27.009: Metal 비공개·공개 인터페이스의 런타임 메타데이터(빌드끼리 비교, tests/metal/iface-compare.py)
-xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$SURVEY_DEPLOYMENT_TARGET" \
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \
     -framework Foundation -framework Metal \
     "$SRC_DIR/mtlifacedump.m" -o "$OUT_DIR/mtlifacedump"

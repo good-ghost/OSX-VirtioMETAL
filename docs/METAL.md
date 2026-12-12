@@ -5,8 +5,8 @@
 | 항목 | 내용 |
 | ---- | ---- |
 | 상태 | 시험 단계. 허용한 프로세스에서 compute 커널을 실행합니다. WindowServer 합성은 기본 꺼짐인 시험 기능입니다(§8). 시험용 VM(SIP 0x203)에만 설치합니다 |
-| 버전 | kext·번들 0.13.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5). 0.13.0은 원자 연산·SIMD 그룹 함수, Finder로 연 앱의 허용 목록, 깊이 텍스처·기울기 표본·8/16비트 쓰기) |
-| 확인한 환경 | macOS 15.8.3 `24H241` x86_64 게스트, QEMU 10.0.13, virglrenderer 1.1.0, 호스트 AMD Radeon(RADV GFX1151) |
+| 버전 | kext·번들 0.14.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5). 0.13.0은 원자 연산·SIMD 그룹 함수, Finder로 연 앱의 허용 목록, 깊이 텍스처·기울기 표본·8/16비트 쓰기. 0.14.0은 macOS 13·14·26 지원) |
+| 확인한 환경 | macOS 13.7.8 `22H730`·14.8.9 `23J631`·15.8.3 `24H241`·26.7.3 `25G342` x86_64 게스트(0.14.0), QEMU 10.0.13, virglrenderer 1.1.0, 호스트 AMD Radeon(RADV GFX1151) |
 | 설계와 근거 | [METAL-DESIGN.md](METAL-DESIGN.md), METAL-ANALYSIS.md |
 
 macOS 게스트의 프로그램이 Metal API로 호스트 GPU에서 compute 커널을 실행하게 합니다. 번들 `VirtioMetal.bundle`이 Metal 장치를 만들고, Metal 셰이더(AIR)를 SPIR-V로 바꿔 [게스트 Vulkan(Venus)](VULKAN.md) 위에서 실행합니다. 허용한 앱에 공개하는 범위는 compute입니다. 0.11.0에는 WindowServer 합성용으로 렌더 파이프라인·텍스처·IOSurface도 들어 있지만, 이는 기본 꺼짐인 시험 기능(§8)을 위한 것입니다. 꺼져 있으면 데스크톱은 0.9.3과 같이 2D 프레임버퍼로 그립니다.
@@ -62,7 +62,7 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 
   허용한 앱의 결함은 그 앱에만 미칩니다. 쓰지 않을 때는 목록에서 빼거나 `clear`로 지웁니다.
 - 확인용 시험: `tests/metal/build-tools.sh`로 도구를 만든 뒤 `VVMETAL_ENABLE=1 build/metal-tools/mtlcompute "$PWD"`(기준 커널을 CPU 값과 비교, 끝에 `failures=0`).
-- 장치를 만들려면 이 밖에도 OS 빌드가 `24H241`이고, Metal 비공개 인터페이스가 확인한 모양과 같고, 커널 서비스가 공개돼 있어야 합니다. 하나라도 아니면 장치 0개입니다(설계 §4).
+- 장치를 만들려면 이 밖에도 OS 빌드가 지원 빌드(`22H730`·`23J631`·`24H241`·`25G342`, 0.13.0까지는 `24H241`만)이고, Metal 비공개 인터페이스가 확인한 모양과 같고, 커널 서비스가 공개돼 있어야 합니다. 하나라도 아니면 장치 0개입니다(설계 §4).
 - 호스트 GPU 작업은 Venus를 거치므로 dispatch 하나를 기다리는 데 약 10 ms가 걸립니다(QEMU가 10 ms마다 완료를 확인). 여러 dispatch를 한 명령 버퍼에 담으면 하나당 0.04~0.4 ms로 줄어듭니다(기준 커널 측정, MA-49).
 
 ## 4. 알려진 한계
@@ -81,7 +81,8 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 | 긴 GPU 작업 | 호스트 GPU 시간 제한(약 2초, [VULKAN.md](VULKAN.md) §1.1, T-15)을 넘은 작업은 결과가 틀린 채 성공으로 끝나고, 다음 명령 버퍼가 `MTLCommandBufferErrorDeviceRemoved`로 끝납니다. 그때마다 커널에 zombie 컨텍스트가 1개 남고 장치 reset 때 회수됩니다(MA-43) |
 | 망가진 셰이더 | 해시까지 맞춘 망가진 metallib은 macOS LLVM의 비트코드 읽기에서 프로세스가 끝날 수 있습니다(1000개 중 64개, MA-47). LLVM이 멈추고 메모리를 늘리면 번들의 변환 감시가 5초 또는 2 GB 증가에서 프로세스를 끝내고 fault 로그를 남깁니다. 다른 프로세스와 시스템에는 영향이 없습니다 |
 | 장치 reset | `scripts/vvctl.sh reset` 등으로 장치가 reset되면 그 순간 일하던 Metal 프로세스는 끝날 수 있습니다(MA-46). 새 프로세스는 정상으로 동작합니다 |
-| OS 빌드 고정 | `24H241` 밖의 macOS에서는 장치를 만들지 않습니다. macOS 업데이트 뒤에는 비공개 인터페이스를 다시 확인해야 합니다(NFR-022) |
+| OS 빌드 고정 | 지원 빌드(`22H730`·`23J631`·`24H241`·`25G342`) 밖의 macOS에서는 장치를 만들지 않습니다. macOS 업데이트 뒤에는 비공개 인터페이스를 다시 확인해야 합니다(NFR-022) |
+| 13·14의 기본 장치 | AppKit·CoreGraphics를 링크하지 않은 명령줄 프로그램에서는 `MTLCreateSystemDefaultDevice`가 `nil`입니다. `MTLCopyAllDevices`로 고릅니다(일반 GUI 앱은 영향 없음, MA-125) |
 | 메모리 해제 비용 | Vulkan과 같이 매핑한 메모리를 놓을 때 장치가 약 100 ms 멈출 수 있습니다(T-12). 번들은 Shared·Managed 버퍼(32 MiB 이하)의 메모리를 놓지 않고 다시 써서(쉬는 메모리 상한 64 MiB, WI-26.004) 대부분 피하지만, 그보다 큰 버퍼나 상한을 넘을 때는 그대로 멈춥니다 |
 
 ## 5. 진단

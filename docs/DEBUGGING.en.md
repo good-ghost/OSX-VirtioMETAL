@@ -199,3 +199,16 @@ lldb --batch -o "target create /Library/Developer/KDKs/KDK_15.8.3_24H241.kdk/Sys
 ```
 
 Check: the first command returns `PE_parse_boot_argn at bootargs.c:196`.
+
+## 4. Preparing test VMs for several macOS builds (WI-28.011)
+
+Each supported build (13, 14, 15, 26, [INSTALL.en.md](INSTALL.en.md#supported-macos-builds-0140)) gets its own test VM, and the same distribution bundle is installed and tested on each. The default OSX-KVM setup boots OpenCore from a separate disk (`OpenCore.qcow2`, `snapshot=on`), so changes to config.plist do not survive the next boot. Test VMs move OpenCore into the EFI partition of the macOS disk and boot from that disk alone (the same setup as the development VM).
+
+1. Make a copy of the VM disk on the host (the way back).
+2. Boot with the OpenCore disk attached and find the two EFI partitions in the guest (`diskutil list`; usually `disk0s1` on the OpenCore disk and `disk1s1` on the macOS disk).
+3. Copy the EFI folder with `sudo scripts/efi-migrate.sh <OpenCore EFI> <macOS disk EFI>`. An existing EFI folder on the target is saved to `/Users/Shared/efi-backup-<time>.tar`, and the copy is compared with the source.
+4. Shut the VM down, remove the OpenCore disk line from the QEMU script and boot. The OVMF boot entry picks OpenCore on the macOS disk.
+5. Then do the OpenCore setup (`opencore-setup.sh`, boot-args, SIP). Setup done before the copy is overwritten by it.
+6. Install the pkg from the distribution bundle. On a new VM with SIP on, the pkg defers kext registration and `opencore-setup.sh` completes it ([NEW-VM-INSTALL.en.md](NEW-VM-INSTALL.en.md) §4, §5). Install the Metal bundle with `metal-bundle.sh install` at SIP 0x203.
+
+Per-build regressions copy the development VM's `build/metal-tools` and `build/metal-kernels` plus the test shader sources (`converter/tests/fixtures/*.metal`, `tests/metal/kernels/*.metal`) to the VM and run the same commands (METAL-ANALYSIS MA-125). The test VMs have no compiler, and calling developer tools such as `otool` or `python3` brings up the command line tools install dialog.

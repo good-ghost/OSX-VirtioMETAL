@@ -197,6 +197,10 @@ private:
     const TextureVariable &textureOf(const ir::ValueRef &ref, const char *call);
     uint32_t loadSampler(const ir::ValueRef &ref, const char *call);
     bool isZeroConstant(const ir::ValueRef &ref) const;
+    bool isOddWidthInt(ir::TypeId typeId) const;
+    // AIR v28 읽기 형식(@air.get_read_sampler 샘플러와 오프셋 인자)을 v27 인자 배치로 맞춘다(WI-28.008).
+    std::vector<ir::ValueRef> readOperands(const ir::Instruction &in, size_t legacyCount, size_t samplerAt, size_t offsetAt) const;
+    bool isReadSampler(const ir::ValueRef &ref) const;
     bool constantBool(const ir::ValueRef &ref, const std::string &call) const;
     uint32_t toUint32(const ir::ValueRef &ref);
     void emitSample(const ir::Instruction &in, uint32_t index, Dim dim, bool arrayed);
@@ -737,8 +741,28 @@ void Generator::emitCompare(const ir::Instruction &in, uint32_t result)
     op(opcode, {resultType, result, a, b});
 }
 
+// SPIR-V에 없는 너비의 정수(i3·i4 등)인지. macOS 13 컴파일러가 switch (a & 15)를 trunc i32 → i4, switch i4로 만든다
+// (WI-28.009, METAL-ANALYSIS MA-124).
+bool Generator::isOddWidthInt(ir::TypeId typeId) const
+{
+    const ir::Type &t = irType(typeId);
+    return t.kind == ir::TypeKind::Int && t.bits > 1 && t.bits < 32 && t.bits != 8 && t.bits != 16;
+}
+
 void Generator::emitConversion(const ir::Instruction &in, uint32_t result)
 {
+    if (in.opcode == ir::Opcode::Trunc && isOddWidthInt(in.type)) {
+        // 같은 너비의 정수 형식 대신 원래 형식(32비트 이하)에 낮은 비트만 남긴다. 이 값은 switch 선택 값으로만 쓸 수 있다
+        // (다른 명령은 형식을 만들다 i<n>을 받지 않는 기능으로 끝남). switch는 경우 값도 같은 너비로 잘라 비교한다.
+        const ir::TypeId sourceTypeId = operandType(in.operands.at(0));
+        const ir::Type &source = irType(sourceTypeId);
+        if (source.kind != ir::TypeKind::Int || source.bits > 32) {
+            unsupported("trunc to i" + std::to_string(irType(in.type).bits) + " from a value wider than 32 bits");
+        }
+        const uint64_t mask = (uint64_t{1} << irType(in.type).bits) - 1;
+        op(Op::BitwiseAnd, {type(sourceTypeId), result, value(in.operands[0]), splatConstant(sourceTypeId, mask, 0)});
+        return;
+    }
     const uint32_t resultType = type(in.type);
     const ir::TypeId sourceTypeId = operandType(in.operands.at(0));
     const uint32_t source = value(in.operands.at(0));
@@ -977,6 +1001,12 @@ void Generator::emitSwitch(const ir::Instruction &in)
         unsupported("switch on a non-integer value");
     }
     const uint32_t bits = selectorType.bits;
+    // 홀수 너비 선택 값은 emitConversion이 원래 정수 형식(32비트 이하)에 낮은 비트만 남긴 값이다. 경우 값 리터럴도 그 너비로
+    // 잘라(부호 있는 i4 -4 → 12) 32비트 한 단어로 쓴다.
+    if (isOddWidthInt(operandType(in.operands[0])) &&
+        (in.operands[0].kind != ir::ValueKind::Instruction || mFunction.instructions.at(in.operands[0].index).opcode != ir::Opcode::Trunc)) {
+        unsupported("switch on an i" + std::to_string(bits) + " value that is not a trunc result");
+    }
     std::vector<uint32_t> operands = {value(in.operands[0]), mLabels.at(in.blocks.at(0))};
     for (size_t i = 1; i < in.operands.size(); ++i) {
         const ir::ValueRef &caseValue = in.operands[i];
@@ -2269,6 +2299,12 @@ uint32_t Generator::constantSampler(uint32_t constantIndex)
         for (int w = 0; w < 2; ++w) {
             record.samplerState[w] = mModule.constants.at(initializer->elements[w]).intBits;
         }
+    } else if (initializer != nullptr && initializer->kind == ir::ConstantKind::Int && irType(initializer->type).bits == 64) {
+        // macOS 13·14 컴파일러(air64, WI-28.009, METAL-ANALYSIS MA-124)는 i64 하나를 쓴다. 같은 샘플러의 15 값과 비교하면
+        // 아래 63비트는 같고 맨 위 비트만 켜져 있으며, 두 번째 낱말에 해당하는 값은 없다(15에서도 0이었다).
+        // 맨 위 비트를 지운 값을 첫 낱말로 써서 15 형식과 같게 푼다.
+        record.samplerState[0] = initializer->intBits & ~kLegacySamplerStateFlag;
+        record.samplerState[1] = 0;
     } else if (initializer == nullptr || initializer->kind != ir::ConstantKind::ZeroAggregate) {
         unsupported("constexpr sampler '" + global.text + "' without a [2 x i64] value");
     }
@@ -2651,13 +2687,47 @@ void Generator::emitDepthSample(const ir::Instruction &in, uint32_t index, bool 
     mPairValues[index] = depthValue;
 }
 
-// @air.read_depth_2d.f32(텍스처, i32, 좌표 uint2, LOD, i32 접근) → {float, i8}: OpImageFetch의 x (WI-27.008)
-void Generator::emitDepthRead(const ir::Instruction &in, uint32_t index)
+// AIR v28(macOS 26 컴파일러, WI-28.008, METAL-ANALYSIS MA-114)의 읽기 형식: 텍스처 뒤에 @air.get_read_sampler()의 결과
+// (ptr addrspace(2))가, 좌표 뒤에 오프셋(정수 벡터)이 더 붙는다. Metal 소스의 read()에는 오프셋 인자가 없어 늘 0이다.
+// 이 두 인자를 확인하고 빼서 v27 형식(인자 수 legacyCount)으로 맞춘다. 샘플러 포인터는 읽기 동작에 영향이 없다
+// (읽기는 정수 좌표로 텍셀을 그대로 가져온다).
+std::vector<ir::ValueRef> Generator::readOperands(const ir::Instruction &in, size_t legacyCount, size_t samplerAt, size_t offsetAt) const
 {
-    const std::string call = in.callee;
-    if (in.operands.size() != 5) {
-        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    if (in.operands.size() == legacyCount) {
+        return in.operands;
     }
+    if (in.operands.size() != legacyCount + 2) {
+        unsupported(in.callee + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    if (!isReadSampler(in.operands[samplerAt])) {
+        unsupported(in.callee + " with a sampler operand that is not air.get_read_sampler");
+    }
+    // samplerAt·offsetAt은 v28 인자 번호다(오프셋은 좌표 바로 뒤).
+    if (!isZeroConstant(in.operands[offsetAt])) {
+        unsupported(in.callee + " with a texel offset other than 0");
+    }
+    std::vector<ir::ValueRef> operands;
+    for (size_t i = 0; i < in.operands.size(); ++i) {
+        if (i != samplerAt && i != offsetAt) {
+            operands.push_back(in.operands[i]);
+        }
+    }
+    return operands;
+}
+
+bool Generator::isReadSampler(const ir::ValueRef &ref) const
+{
+    return ref.kind == ir::ValueKind::Instruction && ref.index < mFunction.instructions.size() &&
+           mFunction.instructions[ref.index].callee == "air.get_read_sampler";
+}
+
+// @air.read_depth_2d.f32(텍스처, i32, 좌표 uint2, LOD, i32 접근) → {float, i8}: OpImageFetch의 x (WI-27.008)
+// v28: (텍스처, 읽기 샘플러, i32, 좌표, 오프셋, LOD, 접근) (WI-28.008)
+void Generator::emitDepthRead(const ir::Instruction &original, uint32_t index)
+{
+    ir::Instruction in = original;
+    in.operands = readOperands(original, 5, 1, 4);
+    const std::string call = in.callee;
     const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
     if (!texture.depth || texture.arrayed) {
         unsupported(call + " on a texture that is not depth2d");
@@ -2672,13 +2742,12 @@ void Generator::emitDepthRead(const ir::Instruction &in, uint32_t index)
 }
 
 // @air.read_texture_2d[.i16].<T>(텍스처, 좌표, LOD, i32 접근) → {T, i8}. 표본·읽기 텍스처는 OpImageFetch,
-// 읽기·쓰기 텍스처는 OpImageRead(LOD 0만).
-void Generator::emitTextureRead(const ir::Instruction &in, uint32_t index)
+// 읽기·쓰기 텍스처는 OpImageRead(LOD 0만). v28: (텍스처, 읽기 샘플러, 좌표, 오프셋, LOD, 접근) (WI-28.008)
+void Generator::emitTextureRead(const ir::Instruction &original, uint32_t index)
 {
+    ir::Instruction in = original;
+    in.operands = readOperands(original, 4, 1, 3);
     const std::string call = in.callee;
-    if (in.operands.size() != 4) {
-        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
-    }
     const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
     if (texture.dim != Dim::Dim2D || texture.arrayed) {
         unsupported(call + " on a texture of another kind");
@@ -3571,6 +3640,13 @@ void Generator::emitCall(const ir::Instruction &in, uint32_t index)
             emitTextureQuery(in, result, query);
             return;
         }
+    }
+    if (in.callee == "air.get_read_sampler") {
+        // v28 읽기 형식의 샘플러 포인터(WI-28.008). 값을 만들지 않고, 읽기 호출이 인자로 받을 때 확인하고 뺀다.
+        if (!in.operands.empty()) {
+            unsupported("air.get_read_sampler with operands");
+        }
+        return;
     }
     if (in.callee == "air.discard_fragment") {
         if (mFunction.stage != ir::Stage::Fragment) {

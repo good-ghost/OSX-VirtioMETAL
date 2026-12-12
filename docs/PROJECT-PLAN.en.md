@@ -49,7 +49,8 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P25   | Wrap-up: settings pane, recovery script, release | 7 | 6.5 | 291.0 | **v0.11.0**: add the settings pane, recovery script and agent display name, then `main` merge and `v0.11.0` — done (2026-12-08, `v0.11.0`, with license notices, source made public, GitHub release) |
 | P26   | Deferred items: boot logo, performance, shaders, binary release | 13 | 17.0 | 308.0 | **v0.12.0**: boot logo fix, performance measurement and improvements, shader features in use, distribution bundle (attaching is the user's decision), then `main` merge and `v0.12.0`. WI-26.007 and 008 cancelled (4 man-days, user decision 2026-12-09) — done (2026-12-10, `v0.12.0`, mode switch GPU average 26.6 → 1.6 ms, no binary release, source published, GitHub release) |
 | P27   | Compute usability, tool polish, shader resumption, new macOS build survey | 12 | 17.0 | 325.0 | **v0.13.0**: atomics and SIMD-group functions, allowing apps opened from Finder, tools on a boot with the driver off, remaining shader features, a new macOS build survey (widening support is the user's decision), then `main` merge and `v0.13.0` WI-27.007 cancelled (2 man-days, user decision 2026-12-10) — done (2026-12-11, `v0.13.0`, no binary release. Support for 13, 14, 15 and 26 in P28) |
-| Total |                      | 192   | 325.0   |       |                                            |
+| P28   | Supported build expansion and install and screen defect fixes | 13 | 18.5 | 343.5 | **v0.14.0**: support for four builds (13, 14, 15, 26; Q-31 if blocked), fixes for the boot screen hold and the pkg install on a new VM, fewer unsubmitted command buffers with the switch on, per-build regressions, then `main` merge and `v0.14.0` — done (2026-12-12, `v0.14.0`, no binary release) |
+| Total |                      | 205   | 343.5   |       |                                            |
 
 ## 3. Working rules
 
@@ -983,6 +984,54 @@ This phase handles the four lines left after P26 (compute usability, tool and bo
   - [X] 0 failures in all regressions, no panic, WindowServer crash or red boot logo frame in the switch-on test, performance not worse than v0.12.0, and the end state is the same as M7 (AC-19, 21, 22, NFR-025, 026) — 2026-12-11: after installing the release build (`e140d12`), converter (70 unit, 54 kernels, 28 render), 168 unit and M7 regressions with 0 failures. Switch on: 0 red boot logo frames (recording), login, `perf-ws.sh all` (idle CPU 1.5%, mode switch GPU average 1.50 ms with 0.26% over one frame, 0 stale uploads), 20 mode switches, 3 sleeps, an allowed app opened from Finder works, no panic or WindowServer crash. One of 17 mapping failures was not recovered and one command buffer was not submitted (one frame) — user decision "record as a known limit" (알려진 한계로 기록) (the same window share limit as MA-92, a P28 candidate). End state M7, 0 regression failures (METAL-ANALYSIS MA-115)
 - WI-27.012
   - [X] Regressions pass with the 0.13.0 build, `main` and `v0.13.0` are in the development and public repositories, and the public release has notes only (REQ-124) — 2026-12-11: kext and helper kext `Info.plist` 0.13.0 (the bundle, settings pane, package and distribution bundle follow). 168 kernel unit tests and the Linux converter (70 unit, 54 kernels, 28 render) pass. `VirtioVGA-0.13.0.pkg` and the bundle installed and rebooted, kext 0.13.0 loaded, 0 failures in all regressions. Distribution bundle 0.13.0 checks pass (not attached). After user confirmation ("proceed with all" (전부 진행)), `main` fast-forward merge and annotated tag `v0.13.0` pushed to the development repository, public copy, tag and notes-only release on the public repository
+  - Publication record (2026-12-11): public copy commit `caa2d0a` on the public repository `main` (78 files, privacy check and 0 broken links, no binaries) and annotated tag `v0.13.0`. GitHub release `OSX-VirtioMETAL 0.13.0` published with notes only (Korean and English, no binaries, Latest). The `v0.11.0` and `v0.12.0` tags and releases are unchanged
+
+### P28. Supported build expansion and install and screen defect fixes
+
+This phase handles the P27 supported build decision (WI-27.010: the four builds 13, 14, 15 and 26, Q-05 v4.15) and the defects found after v0.13.0 (MA-115, 116) in one phase (user choice 2026-12-11: fix the two defects, improve the unsubmitted buffer, REQUIREMENT v4.16). The three defects come first; the 13/14 pre-check (Q-31) decides whether to continue, followed by one build with deployment target 13.0, per-build handling in the kext and bundle, converter AIR forms and per-build regressions, ending with `v0.14.0` (**v0.14.0**). The user decides the builds allowing the switch with Q-30. Details are in phases/PHASE-PLAN-28.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [X]    | WI-28.001 | Defect: boot screen hold end condition | 1 |
+| [X]    | WI-28.002 | Defect: pkg install on a new VM with SIP on | 0.5 |
+| [X]    | WI-28.003 | Unsubmitted command buffers in switch-on mode switches | 1.5 |
+| [X]    | WI-28.004 | 13/14 pre-check (Q-31) | 1.5 |
+| [X]    | WI-28.005 | One build with deployment target 13.0 | 2 |
+| [X]    | WI-28.006 | kext: loading and 2D on four builds (13/14 MSI-X investigation, polling fallback, Q-31) | 2.5 |
+| [X]    | WI-28.007 | Bundle: build list check and per-build differences (Q-30) | 2 |
+| [X]    | WI-28.008 | Converter: AIR v28 read form | 1 |
+| [X]    | WI-28.009 | Converter: AIR from the 13/14 compilers | 1.5 |
+| [X]    | WI-28.010 | Per-build regressions | 2 |
+| [X]    | WI-28.011 | Docs: supported build table and install order | 1 |
+| [X]    | WI-28.012 | Integrated retest | 1.5 |
+| [X]    | WI-28.013 | Release: 0.14.0, `main` merge, `v0.14.0`, public repository | 0.5 |
+
+- WI-28.001
+  - [X] Under the same-resolution condition `VVBootScreen` ends by the mode setting, not by timeout, recordings show no color shift, black areas or red frames, behaviour under a different resolution is the same as v0.13.0, and unit tests and regressions have 0 failures (REQ-035) — 2026-12-11: `changeMode` ends the hold even for the same mode (`endBootHoldForModeSet`) and ending by timeout does not clear the screen (`vv/BootHold.hpp`, 174 unit tests). Boot at 1280×800 gives `held 16ms end=mode-set`, recordings show 0 color shift, black areas and red frames. At 1600×900 WindowServer first sets the same mode, so the roughly 0.8-second blink during boot (v0.12.0 behaviour) returns — by user decision "A, end at the same-mode setting" (A 같은 모드 설정에서 바로 끝냄) this behaviour replaces "a different resolution behaves as v0.13.0" (REQUIREMENT v4.17). M7 regressions 0 failures. Checking on Tahoe is in WI-28.010 (METAL-ANALYSIS MA-117)
+- WI-28.002
+  - [X] On a new VM with SIP on, following the guide finishes the install in one go, the install on a VM with SIP relaxed is unchanged, and regressions have 0 failures (REQ-124) — 2026-12-11: when SIP blocks registration, the postinstall leaves a "registration pending" marker and ends successfully. While registration is pending and SIP is on, `opencore-setup.sh` only lowers SIP and leaves the helper kext off (1 of 2); run again after a restart, it registers after confirmation and turns the helper kext on. README-INSTALL and INSTALL ko/en order updated. On a clean Sequoia (SIP on) the install finished without failure messages or a stuck screen, answering N changes nothing, and reinstalling on a VM with SIP relaxed is unchanged, and development VM M7 regressions after installing the final pkg have 0 failures (METAL-ANALYSIS MA-118)
+- WI-28.003
+  - [X] The reproduction test and 40 switch-on mode switches have 0 unsubmitted command buffers, performance is not worse than v0.13.0, and regressions have 0 failures (REQ-129, NFR-026) — 2026-12-11: the cause was the recording objects and staging buffers staying in the encoding thread's autorelease pool, so they did not come back after the GPU finished. `NS_RETURNS_RETAINED`, encoders release the recording in `endEncoding`, autorelease pools inside IOSurface upload and CPU copy, and up to 0.5 s waiting for returns. New reproduction test (`mtlbuffer` in-flight staging) fails 3 of 3 before and passes 3 of 3 after. 40 switch-on mode switches with 0 unsubmitted buffers, GPU average 1.55 ms with 0.04% over (v0.13.0 1.50 ms, 0.26%). Allowed-app A/B shows speed-ups such as `mtlrender` 6.7 → 2.5 s. M7 regressions 0 failures (METAL-ANALYSIS MA-119)
+- WI-28.004
+  - [X] The 13/14 build and load results per component and the remaining work are in METAL-ANALYSIS, and whether to continue (the Q-31 user decision if it was needed) is recorded with a date (REQ-128) — 2026-12-11: the deployment target 13.0 trial build passes after 4 bundle code changes (availability marks for 15.0 and 14.0 APIs). On Ventura and Sonoma the pkg install (new VM path) and the kext (KPI 22.0) load work. On both 13 and 14 MSI-X interrupt registration fails (Ventura INTx gets 0 interrupts). Sonoma with polling: 2D normal, device created, 10 of 12 regressions pass (the 2 failures are the 14 constant sampler form). Ventura is refused by the 64-field `_limits`. User decision Q-31 "continue: MSI-X investigation + polling fallback" (계속: MSI-X 조사 + 폴링 대체) (METAL-ANALYSIS MA-120)
+- WI-28.005
+  - [X] Every product has minimum OS 13.0 and builds without warnings, and development VM regressions have 0 failures (REQ-128, NFR-008) — 2026-12-11: the deployment target lives in one place, `scripts/macos-target.sh` (`VV_MACOS_MIN=13.0`, `VV_KERNEL_MIN=22.0.0`), read by 12 build scripts. The 3 `Info.plist` templates use `@MIN_MACOS@`; the kext and helper kext KPI 22.0 and the `opencore-setup.sh` minimum kernel 22.0.0 are checked against the shared values at build time. The bundle marks 9 15.0 APIs and one 14.0 constant with availability (MA-120). LLVM, the Vulkan loader, Mesa, kext, bundle, tools, pkg and distribution bundle rebuilt from scratch on the development VM: minimum OS 13.0 for every product (bundle, ICD, loader, tools, kext, settings pane, agent and `vvstat` in the pkg, LLVM), pkg install condition 13.0, no new warnings compared with the 15.0 build. 174 unit tests, the Linux converter (70 unit, 54 kernels, 28 render) and M7 regressions after installing the 13.0 build have 0 failures
+- WI-28.006
+  - [X] The kext loads on four builds and the 2D tests (10 mode switches, cursor, 1 sleep, automatic resize) pass, and unit tests and regressions have 0 failures (REQ-128, NFR-008) — 2026-12-11: on 13 and 14 MSI-X cannot be configured through public API (`configureInterrupts` → Unsupported), so the kext falls back to polling when MSI-X fails (`VVIrqFallback`); 15 and 26 stay on MSI-X. Polling costs about as much CPU as MSI-X (`kernel_task` 3.3%). 10 mode switches, one sleep, cursor and auto resize pass on all four builds (0 device errors; the 3 mode failures are outside the driver). The agent now stops the auto-resize loop caused by WindowServer reverting the mode on 14 (the detection path itself did not recur and was not seen). The S3 wake failure on the 26 VM is a known limitation by user decision. 174 unit tests, 0 M7 regression failures on the development VM (MA-121)
+- WI-28.007
+  - [X] Allowed processes get the device on four builds, builds outside the list are refused, the switch allowance matches the Q-30 decision, and regressions have 0 failures (REQ-128, NFR-022) — 2026-12-11: the bundle check uses a build list (`VVMetalBuilds.h`, 13, 14, 15, 26) and accepts 13's 64-field `_limits`. On all four builds allowed processes get the device without debug bypass (`device allowed` on 13, 14, 26) and test values `24H999` and `24G90` are refused. The WindowServer executable path is the same on all four builds. By Q-30 decision C the switch is allowed only on `24H241` (bundle, `metal-ws.sh`, settings pane; `on` refused on 13, 14, 26). The settings pane gained a build row and no longer cuts off the notice or the top (rendered on 13 and 15). 177 unit tests, 0 M7 regression failures on the development VM (MA-122)
+- WI-28.008
+  - [X] The v28 test files pass conversion and `spirv-val` and Linux RADV results match CPU values, the sampling, render, MPS and Core Animation tests on Tahoe have 0 failures, and the Linux converter tests and regressions have 0 failures (REQ-128, NFR-019) — 2026-12-12: the converter accepts `air.get_read_sampler` and the longer `air.read_texture_2d` (6 operands) and `air.read_depth_2d` (7) when the sampler is that call's result and the offset is 0. The 5 test files made on Tahoe convert to the same SPIR-V as v27 (`V28Tests.cpp`, spirv-val passes; RADV results are the same because the SPIR-V is). Linux converter 72, spirv-val 144, kernels 54, render 28 with 0 failures. On Tahoe `mtlsample` 15, `mtlrender` 58, `mtlmps` 19 and `mtlcarender` 19 scenes with 0 failures. Development VM 177 unit tests, 0 M7 regression failures. The macOS ASan converter random test was stopped after more than 52 minutes (passes on Linux) (MA-123)
+- WI-28.009
+  - [X] The 13/14 AIR forms and differences are in METAL-ANALYSIS, test shaders convert and run on both builds, and the Linux converter tests and regressions have 0 failures (REQ-128, NFR-019) — 2026-12-12: the 13/14 compilers differ in two ways. A `constexpr sampler` is one `i64` instead of `[2 x i64]` (same low 63 bits as 15, only the top bit set), and 13 turns `switch (a & 15)` into `trunc → i4` and `switch i4` (also `i3`). The converter accepts both, so the 73 test functions extracted from each of 13 and 14 all convert and pass spirv-val. 6 test files (`a13.*`, `a14.*`). Linux converter 74, spirv-val 150, kernels 56, render 28 with 0 failures. Regressions on the 13 and 14 test VMs (`mtlcompute` 604, random 221, sample, render, texture, state, blit, buffer, MPS, CA and others) with 0 failures. Development VM 177 unit tests, 0 M7 regression failures (MA-124)
+- WI-28.010
+  - [X] Every build chosen for support has 0 regression failures, a per-build result table is in METAL-ANALYSIS, and the end state of each VM is the same as M7 (REQ-128, NFR-025) — 2026-12-12: the `423a655` distribution bundle installed on all four VMs. On 13, 14, 15 and 26 the regression kit (compute 604, random 221, sample 15, render 58, texture 209, state 286, blit 31, buffer 49, MPS 19, CA 19 scenes, surface, queue 16, library, allowed app) has 0 failures and no crashes during the tests. On 13 and 14 `MTLCreateSystemDefaultDevice` is nil in processes not linking AppKit, so the allowed-app tool now links AppKit (no bundle change). Switch-on test (15 only, Q-30): login, 10 mode switches and one sleep work, no new WindowServer crashes. The end state is M7 on each VM (test VMs: switch off, no allow list) (MA-125)
+- WI-28.011
+  - [X] The supported builds and limitations in the docs match the WI-28.010 results, and the public copy has 0 broken links (REQ-124, REQ-128) — 2026-12-12: INSTALL (ko/en) has the supported build table (13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`: 2D, interrupts, Metal in allowed apps, WindowServer compositing) and per-build notes; README, SECURITY, NEW-VM-INSTALL, METAL and README-INSTALL (ko/en) say the same and point to it. Known limitations gained the default device for command-line programs on 13/14 (MA-125) and the auto-resize revert on 14 (MA-121); system sleep on the 26 VM was added in WI-28.006. The test VM preparation (moving OpenCore into the VM disk EFI, install order, per-build regressions) is in DEBUGGING §4 (ko/en) with `scripts/efi-migrate.sh`. Public export: 451 files, 0 broken links
+- WI-28.012
+  - [X] 0 failures in all regressions, no panic, WindowServer crash, boot logo defect or unsubmitted command buffer with the switch on, performance not worse than v0.13.0, and the end state is the same as M7 (AC-19, 21, 22, REQ-129, NFR-025, 026) — 2026-12-12: distribution bundle of HEAD `5452044`. Linux converter 74, spirv-val 150, kernels 56, render 28, 177 unit tests with 0 failures. Development VM M7 regressions (before and after the switch) with 0 failures. Switch on: 0 red/cyan boot logo frames (the 0.8 s blink is WI-28.001 decision A), WindowServer CPU 1.1% (v0.13.0 1.5%), 10 mode switches averaging 1.43 ms with 0 over a frame (v0.13.0 1.50 ms, 2), 20 mode switches and 3 sleeps with 0 failures, 0 panics and WindowServer crashes, all 3 `vkMapMemory -5` recovered with 0 unsubmitted command buffers. M7 after switching off. Ventura, Sonoma and Tahoe: checksum, install, regressions and allowed app with 0 failures (MA-126)
+- WI-28.013
+  - [X] Regressions pass with the 0.14.0 build, `main` and `v0.14.0` are in the development and public repositories, and the public release has notes only (REQ-124) — 2026-12-12: kext and helper kext `Info.plist` 0.14.0 (the bundle, settings pane, package and distribution bundle follow). README, SECURITY and METAL (ko/en) version and the P28 phase. 177 kernel unit tests and the Linux converter (74 unit, spirv-val 150, 56 kernels, 28 render) pass. After installing `VirtioVGA-0.14.0.pkg` and bundle 0.14.0 on the development VM (the bundle matches the build), full regressions (including the allowed app and `vk_check`) have 0 failures. `main` merge and the `v0.14.0` tag, public repository export, tag and notes-only GitHub release (user: "전부 진행")
 
 ## 5. Requirements traceability
 
@@ -1019,7 +1068,7 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-032  | M    | WI-2.007                        |
 | REQ-033  | S    | WI-4.004                        |
 | REQ-034  | M    | WI-3.002                        |
-| REQ-035  | S    | WI-2.009, WI-26.002, WI-27.006 |
+| REQ-035  | S    | WI-2.009, WI-26.002, WI-27.006, WI-28.001 |
 | REQ-036  | M    | WI-2.003, WI-3.001              |
 | REQ-040  | M    | WI-3.001                        |
 | REQ-041  | S    | WI-3.004                        |
@@ -1081,10 +1130,12 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-121  | S    | WI-25.001, WI-25.002, WI-25.005, WI-25.006 |
 | REQ-122  | S    | WI-25.003, WI-25.005, WI-25.006 |
 | REQ-123  | S    | WI-25.004, WI-25.005 |
-| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012, WI-27.012 |
+| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012, WI-27.012, WI-28.002, WI-28.011, WI-28.013 |
 | REQ-125  | S    | WI-27.004 |
 | REQ-126  | C    | WI-27.005 |
 | REQ-127  | S    | WI-27.009, WI-27.010 |
+| REQ-128  | S    | WI-28.004, WI-28.005, WI-28.006, WI-28.007, WI-28.008, WI-28.009, WI-28.010, WI-28.011 |
+| REQ-129  | S    | WI-28.003, WI-28.012 |
 | NFR-001  |      | WI-4.003, WI-5.001              |
 | NFR-002  |      | WI-5.002                        |
 | NFR-003  |      | WI-5.003                        |
@@ -1092,7 +1143,7 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | NFR-005  |      | WI-5.004                        |
 | NFR-006  |      | WI-1.002, WI-2.002, WI-3.003, WI-5.005 |
 | NFR-007  |      | WI-5.005                        |
-| NFR-008  |      | WI-5.006                        |
+| NFR-008  |      | WI-5.006, WI-28.005, WI-28.006 |
 | NFR-009  |      | WI-5.006                        |
 | NFR-010  |      | WI-0.006                        |
 | NFR-011  |      | WI-0.008                        |
@@ -1106,11 +1157,11 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001, WI-26.007, WI-26.008, WI-27.002, WI-27.003, WI-27.007, WI-27.008 |
 | NFR-020  |      | WI-9.001, WI-14.005b, WI-23.002, WI-23.003 |
 | NFR-021  |      | WI-9.005, WI-12.001, WI-12.001b |
-| NFR-022  |      | WI-11.002, WI-27.009, WI-27.010 |
+| NFR-022  |      | WI-11.002, WI-27.009, WI-27.010, WI-28.007 |
 | NFR-023  |      | WI-13.003 |
 | NFR-024  |      | WI-12.001 |
-| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011, WI-27.011 |
-| NFR-026  |      | WI-14.004, WI-14.007, WI-14.008, WI-26.003, WI-26.004, WI-26.005, WI-26.011, WI-26.013 |
+| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011, WI-27.011, WI-28.010, WI-28.012 |
+| NFR-026  |      | WI-14.004, WI-14.007, WI-14.008, WI-26.003, WI-26.004, WI-26.005, WI-26.011, WI-26.013, WI-28.003, WI-28.012 |
 
 ## 6. Technical points found during planning
 

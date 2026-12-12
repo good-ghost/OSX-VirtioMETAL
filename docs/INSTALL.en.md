@@ -2,12 +2,25 @@
 
 English | [한국어](INSTALL.md)
 
-Target environment: OSX-KVM guest macOS 15.x (verified: 15.8.3 `24H241`), OpenCore 1.0.6, EFI partition `disk0s1`, QEMU `-device virtio-vga`.
+Target environment: OSX-KVM guest macOS 13, 14, 15 and 26 (supported builds in the table below), OpenCore 1.0.6, EFI partition `disk0s1`, QEMU `-device virtio-vga`.
 Rewritten as of 2026-11-25 (WI-5.009). When the configuration changes, this document is updated as well.
 
 The kext runs in the kernel. Do the preparation in §1 first every time you install or update.
 
 **When installing on a new VM, follow [NEW-VM-INSTALL.en.md](NEW-VM-INSTALL.en.md) (pkg).** This document covers the development procedure of building from source and installing/replacing individual files by hand, along with details of settings and rollback. The names changed in 0.9.0 (`VirtioVideo` → `VirtioVGA`, bundle id `local.virtiovideo.*` → `local.virtiovga.*`).
+
+## Supported macOS builds (0.14.0)
+
+| macOS | Build | 2D driver | Interrupts | Metal in allowed apps | WindowServer compositing (experimental) |
+| ----- | ----- | --------- | ---------- | --------------------- | --------------------------------------- |
+| 13.7.8 Ventura | `22H730` | Yes | polling | Yes | Not allowed |
+| 14.8.9 Sonoma | `23J631` | Yes | polling | Yes | Not allowed |
+| 15.8.3 Sequoia | `24H241` | Yes | MSI-X | Yes | Allowed |
+| 26.7.3 Tahoe | `25G342` | Yes | MSI-X | Yes | Not allowed |
+
+- All are x86_64. On other builds the 2D driver loads but no Metal device is created (the private interfaces are checked per build). A different build of the same macOS version is not supported.
+- On 13 and 14 the PCI layer does not configure MSI-X, so the driver runs with polling (10 ms). Screen speed is the same and idle CPU use is about the same as with MSI-X.
+- WindowServer compositing can be turned on only on builds that passed the per-build switch-on test (currently 15.8.3 `24H241`). On other builds `metal-ws.sh on` and the settings pane do not turn it on.
 
 ## Components at a glance
 
@@ -60,7 +73,7 @@ Back up before making changes (record it in the §9 list).
 sudo cp -p /Volumes/EFI/EFI/OC/config.plist /Volumes/EFI/EFI/OC/config.plist.bak-<date>-<reason>
 ```
 
-`packaging/opencore-setup.sh` (in the pkg, `/Library/Application Support/VirtioVGA/opencore-setup.sh`) makes the settings below and copies the helper kext in one go after a backup. When doing it by hand, `config.plist` must contain the following.
+`packaging/opencore-setup.sh` (in the pkg, `/Library/Application Support/VirtioVGA/opencore-setup.sh`) makes the settings below and copies the helper kext in one go after a backup. When the pkg is installed on a new VM with SIP on, the pkg postpones registering the main kext ("registration pending"), and on its first run this script only lowers SIP, leaves the helper kext off and ends with "완료했습니다(1/2)" (done, 1 of 2). Run it once more after a restart to register the main kext and turn the helper kext on (WI-28.002; blocking IONDRV without the main kext leaves the boot screen stuck). When doing it by hand, `config.plist` must contain the following.
 
 | Location | Value |
 | ---- | -- |
@@ -250,11 +263,13 @@ Even if the screen freezes, the Claude desktop session keeps running inside the 
 | Item | Details |
 | ---- | ---- |
 | Unloading at runtime | Not supported. Running `kmutil unload` while the driver is in charge of the screen leaves the VM stopped in a panic state (WI-5.003) |
-| System sleep | A setting that disables it (`pmset -a sleep 0`) is recommended. A QEMU VM does not wake from S3 on key input. Going to sleep works without a panic, but waking could not be tested (WI-4.003) |
+| System sleep | A setting that disables it (`pmset -a sleep 0`) is recommended. A QEMU VM does not wake from S3 on key input. Going to sleep works without a panic. On a macOS 26 VM, waking with QEMU `system_wakeup` let the driver recover the device, but the screen and network did not come back and the VM had to be reset; it also went to sleep at the login window once even with `sleep 0` (WI-4.003, MA-121) |
+| Command-line programs on 13 and 14 | In processes that do not link AppKit/CoreGraphics, `MTLCreateSystemDefaultDevice` returns `nil`. Pick the device from `MTLCopyAllDevices`. Regular GUI apps link AppKit and are not affected (WI-28.010, MA-125) |
+| Window size auto resize on 14 | WindowServer sometimes puts the switched 1:1 mode back to the saved mode. The agent does not switch again to a size reverted within 30 s, and follows again when another size is announced (WI-28.006, MA-121) |
 | Display sleep | Supported. During sleep the host window shows "Display output is not active." and it returns on key input (WI-4.002) |
 | Metal and transparency effects | Not available. As a 2D framebuffer driver, no Metal device is created. Metal wallpapers such as Sequoia are replaced with a solid color, and the menu bar and Dock are opaque (Q-12, WI-5.007). The Metal driver under development shows a device only to allowed processes on test VMs (§10, [METAL.en.md](METAL.en.md)) |
 | Recording | Guest `screencapture -V` fails. Record the screen on the host |
-| Flicker during boot | The screen turns black for about 0.5 seconds right before the login screen appears. Right after the first SET_SCANOUT the host (QEMU `virtio-vga-gl`, GTK GL display) briefly shows the screen differently, so from 0.13.0 the driver postpones the first SET_SCANOUT during the boot screen and mirrors that screen into VGA memory, keeping the Apple logo and progress bar visible. It takes over with a black screen at the first resolution change before the login window (or after 30 seconds). With boot-arg `vvideo_boot_hold=0`, as in 0.12.0, the logo and progress bar disappear and reappear for about 0.7 seconds when the progress bar is about 10 to 15% full. It does not affect booting or operation (REQ-035 v4.12, WI-26.001, 002, WI-27.006, METAL-ANALYSIS MA-99, 100, 108) |
+| Flicker during boot | When the progress bar is partly filled, the logo and progress bar disappear for about 0.8 seconds and reappear. Right after the first SET_SCANOUT, when the driver takes over the screen, the host (QEMU `virtio-vga-gl`, GTK GL display) briefly shows the screen differently, so the driver makes that moment black. 0.13.0 moved this moment to the resolution change right before login, but when WindowServer uses the same resolution as at boot, parts of the screen stayed black and the login screen colors were shifted. From 0.14.0 the driver takes over at WindowServer's first mode setting (even with the same resolution). If that defect shows on 0.13.0, boot-arg `vvideo_boot_hold=0` avoids it. Booting and operation are not affected (REQ-035 v4.17, WI-26.002, WI-27.006, WI-28.001, METAL-ANALYSIS MA-99, 100, 108, 116, 117) |
 | Window minimize animation | At 2560×1600 HiDPI, minimize (Genie) takes 3–10 seconds and looks choppy. This is because there is no Metal, so WindowServer draws with the CPU. At 1280×800 1:1 it takes 1–3 seconds, similar to IONDRV. Workaround: a 1:1 mode or the Dock minimize effect "Scale" |
 
 ## 9. config.plist backup list

@@ -4,7 +4,7 @@
 
 OSX-KVM(QEMU/KVM)에서 실행되는 macOS 게스트에 **QEMU `virtio-vga-gl`(Venus)을 통해 Metal 장치를 제공**하려는 프로젝트입니다. [VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA) 0.9.3(virtio-gpu 2D 프레임버퍼 드라이버와 게스트 Vulkan)을 기반으로 합니다.
 
-> **상태: 시험 단계(2026-12-11, 0.13.0).** 시험용 VM(SIP 0x203)에서 허용한 프로세스가 Metal compute 커널을 실행합니다. WindowServer가 이 Metal 장치로 화면을 합성하는 기능은 **기본 꺼짐인 시험 기능**으로, 시스템 설정의 VirtioVGA 패널에서 켜고 끕니다(투명 효과는 나오지 않고, 켜면 AMFI가 꺼짐). `vvideo_metal`을 켜지 않으면 VirtioVGA 0.9.3과 같이 동작합니다. 켜는 법과 한계는 [docs/METAL.md](docs/METAL.md)를 봅니다.
+> **상태: 시험 단계(2026-12-12, 0.14.0).** macOS 13·14·15·26(빌드별 차이는 [docs/INSTALL.md](docs/INSTALL.md#지원-macos-빌드-0140))의 시험용 VM(SIP 0x203)에서 허용한 프로세스가 Metal compute 커널을 실행합니다. WindowServer가 이 Metal 장치로 화면을 합성하는 기능은 **기본 꺼짐인 시험 기능**으로, 시스템 설정의 VirtioVGA 패널에서 켜고 끕니다(투명 효과는 나오지 않고, 켜면 AMFI가 꺼짐). `vvideo_metal`을 켜지 않으면 VirtioVGA 0.9.3과 같이 동작합니다. 켜는 법과 한계는 [docs/METAL.md](docs/METAL.md)를 봅니다.
 
 ## 목표와 단계
 
@@ -17,6 +17,7 @@ OSX-KVM(QEMU/KVM)에서 실행되는 macOS 게스트에 **QEMU `virtio-vga-gl`(V
 | P25 → `v0.11.0` | 설정 패널, 호스트 복구 스크립트, 창 크기 에이전트 표시 이름, 라이선스 고지, 릴리즈 | 완료(2026-12-08, `v0.11.0`): 바이너리 릴리스 없음 |
 | P26 → `v0.12.0` | 부팅 중 빨간 사각형 제거(첫 화면을 검게 엶), 성능 측정과 개선(버퍼 메모리 재사용, 바뀌지 않은 IOSurface 올리기 건너뛰기), 셰이더 기능 조사, 배포 묶음 | 완료(2026-12-10, `v0.12.0`): 모드 전환 GPU 평균 26.6 → 1.6 ms, 바이너리 릴리스 없음 |
 | P27 → `v0.13.0` | 원자 연산·SIMD 그룹 함수(SIMD 폭 32), Finder로 연 앱의 Metal 허용 목록(`metal-apps.sh`), 깊이 텍스처·기울기 표본·8/16비트 쓰기, 드라이버를 끈 부팅의 도구, 부팅 중 깜박임을 로그인 직전으로 옮김, 새 macOS 빌드 조사 | 완료(2026-12-11, `v0.13.0`): 바이너리 릴리스 없음. macOS 13·14·26 지원은 다음 Phase(P28) |
+| P28 → `v0.14.0` | macOS 13.7.8·14.8.9·26.7.3 지원(13·14는 폴링 인터럽트, AIR v28·13·14 셰이더 형식), 지원 빌드 목록과 켬 조건 허용 빌드(15.8.3만), 부팅 화면 유지 결함 수정, SIP가 켜진 새 VM의 pkg 설치, 켬 조건 모드 전환의 명령 버퍼 미제출 개선 | 완료(2026-12-12, `v0.14.0`): 바이너리 릴리스 없음 |
 
 구조는 세 부분입니다. 커널(kext)이 Metal용 `IOAccelerator` 서비스를 공개하고, 사용자 공간 Metal 번들이 Metal API를 Venus Vulkan 위에 구현하며, 변환기가 Metal 셰이더(AIR/metallib)를 SPIR-V로 바꿉니다. Metal 기능은 boot-arg `vvideo_metal=1`일 때만 켜집니다(기본 꺼짐).
 
@@ -28,7 +29,7 @@ OSX-KVM(QEMU/KVM)에서 실행되는 macOS 게스트에 **QEMU `virtio-vga-gl`(V
 
 ## 대상 환경
 
-- macOS 15.8.3 `24H241` x86_64, OpenCore, SIP `csr-active-config` 0x201(Metal 번들을 설치하는 시험용 VM은 0x203)
+- macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`(x86_64, 0.14.0부터. 빌드별 차이는 [INSTALL](docs/INSTALL.md#지원-macos-빌드-0140)), OpenCore, SIP `csr-active-config` 0x201(Metal 번들을 설치하는 시험용 VM은 0x203)
 - QEMU 10.0.13, virglrenderer 1.1.0, `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, GTK 디스플레이(`gl=on`)
 - 호스트 VM 구성 예시: [docs/OSX-KVM/](docs/OSX-KVM/)
 
@@ -49,7 +50,7 @@ scripts/test.sh
 | 문서 | 내용 |
 | ---- | ---- |
 | [docs/METAL.md](docs/METAL.md) | Metal compute 사용 안내: 되는 것, 켜는 법, 한계, 진단, 롤백 |
-| [docs/REQUIREMENT.md](docs/REQUIREMENT.md) | 요구사항 v4.13 (Metal: §2.7, §5.10) |
+| [docs/REQUIREMENT.md](docs/REQUIREMENT.md) | 요구사항 v4.18 (Metal: §2.7, §5.10) |
 | [docs/METAL-DESIGN.md](docs/METAL-DESIGN.md) | Metal 드라이버 설계(K2 기본, M6 결정) |
 | [docs/PROJECT-PLAN.md](docs/PROJECT-PLAN.md) | 프로젝트 계획과 진행 상태 (P0~P8 VirtioVGA 기록, P9~P25 Metal) |
 | [docs/VENUS-DESIGN.md](docs/VENUS-DESIGN.md) | Venus 전송 설계 |

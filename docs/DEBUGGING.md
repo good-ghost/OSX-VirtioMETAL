@@ -200,3 +200,16 @@ lldb --batch -o "target create /Library/Developer/KDKs/KDK_15.8.3_24H241.kdk/Sys
 
 확인: 첫 명령이 `PE_parse_boot_argn at bootargs.c:196`을 돌려줍니다.
 
+
+## 4. 여러 macOS 빌드의 시험 VM 준비 (WI-28.011)
+
+지원 빌드(13·14·15·26, [INSTALL.md](INSTALL.md#지원-macos-빌드-0140))마다 시험 VM을 따로 두고 같은 배포 묶음을 설치해 시험합니다. OSX-KVM 기본 구성은 OpenCore를 별도 디스크(`OpenCore.qcow2`, `snapshot=on`)로 붙여 부팅하므로 config.plist를 고쳐도 다음 부팅에 남지 않습니다. 시험 VM은 OpenCore를 macOS 디스크의 EFI 파티션으로 옮겨 그 디스크만으로 부팅합니다(개발 VM과 같은 구성).
+
+1. 호스트에서 VM 디스크 사본을 만듭니다(되돌릴 방법).
+2. OpenCore 디스크를 붙인 채 부팅해, 게스트에서 두 EFI 파티션을 확인합니다(`diskutil list`. 보통 OpenCore 디스크 `disk0s1`, macOS 디스크 `disk1s1`).
+3. `sudo scripts/efi-migrate.sh <OpenCore EFI> <macOS 디스크 EFI>`로 EFI 폴더를 복사합니다. 대상에 EFI 폴더가 있으면 `/Users/Shared/efi-backup-<시각>.tar`로 보관하고, 복사 뒤 원본과 같은지 비교합니다.
+4. VM을 끄고 QEMU 스크립트에서 OpenCore 디스크 줄을 뺀 뒤 부팅합니다. OVMF 부팅 항목이 macOS 디스크의 OpenCore를 고릅니다.
+5. 그다음 OpenCore 설정(`opencore-setup.sh`, boot-args, SIP)을 합니다. 복사 전에 고친 설정은 복사가 덮어씁니다.
+6. 배포 묶음의 pkg를 설치합니다. SIP가 켜진 새 VM에서는 pkg가 kext 등록을 미루고 `opencore-setup.sh`가 이어서 등록합니다([NEW-VM-INSTALL.md](NEW-VM-INSTALL.md) §4·§5). Metal 번들은 SIP 0x203에서 `metal-bundle.sh install`로 넣습니다.
+
+빌드별 회귀는 개발 VM의 `build/metal-tools`·`build/metal-kernels`와 시험 셰이더 소스(`converter/tests/fixtures/*.metal`, `tests/metal/kernels/*.metal`)를 VM에 옮겨 같은 명령으로 돌립니다(METAL-ANALYSIS MA-125). 시험 VM에는 컴파일러가 없고, `otool`·`python3` 같은 개발 도구를 부르면 명령줄 도구 설치 창이 뜹니다.

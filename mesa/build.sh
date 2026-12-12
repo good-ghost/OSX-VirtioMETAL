@@ -10,6 +10,10 @@
 set -eu
 
 readonly ROOT=${0:A:h:h}
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+# meson이 부르는 컴파일러·링커가 읽는다(Mesa의 meson 구성에는 따로 넣지 않음).
+export MACOSX_DEPLOYMENT_TARGET=$VV_MACOS_MIN
 readonly CONFIG=${1:-release}
 readonly WORK=${VV_MESA_WORK:-${ROOT:h}/mesa-venus}
 readonly VERSION=26.2.8

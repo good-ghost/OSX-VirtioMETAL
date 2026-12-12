@@ -11,6 +11,8 @@ static NSString *const kSwitchScript = @"/Library/Application Support/VirtioVGA/
 // 패널 폭. 시스템 설정이 옛 방식 패널을 띄우는 영역의 폭에 맞춘다(System Preferences 시절 표준 668pt).
 static const CGFloat kPaneWidth = 668;
 static const CGFloat kMargin = 20;
+// 스위치 옆 제목과 알림 줄의 폭(스위치 자리 60을 뺌).
+static const CGFloat kNarrowTextWidth = kPaneWidth - 2 * kMargin - 60;
 static const CGFloat kHelpHeight = 300;
 // 라이선스 창의 글 상자 크기
 static const CGFloat kLicenseWidth = 620;
@@ -26,7 +28,9 @@ static const CGFloat kLicenseHeight = 420;
     NSTextField *_bundle;
     NSTextField *_sip;
     NSTextField *_args;
+    NSTextField *_build;
     NSTextField *_notice;
+    NSStackView *_stack;
     NSButton *_restart;
     NSDictionary<NSString *, NSString *> *_state;
 }
@@ -85,12 +89,14 @@ static NSTextField *cell(NSString *text, NSFont *font, NSColor *color)
     _bundle = cell(@"", body, NSColor.labelColor);
     _sip = cell(@"", body, NSColor.labelColor);
     _args = cell(@"", body, NSColor.labelColor);
+    _build = cell(@"", body, NSColor.labelColor);
     NSGridView *grid = [NSGridView gridViewWithViews:@[
         @[ cell(L(@"status.current"), body, NSColor.secondaryLabelColor), _current ],
         @[ cell(L(@"status.next"), body, NSColor.secondaryLabelColor), _next ],
         @[ cell(L(@"prereq.bundle"), body, NSColor.secondaryLabelColor), _bundle ],
         @[ cell(L(@"prereq.sip"), body, NSColor.secondaryLabelColor), _sip ],
         @[ cell(L(@"prereq.args"), body, NSColor.secondaryLabelColor), _args ],
+        @[ cell(L(@"prereq.build"), body, NSColor.secondaryLabelColor), _build ],
     ]];
     grid.rowSpacing = 4;
     grid.columnSpacing = 12;
@@ -135,13 +141,14 @@ static NSTextField *cell(NSString *text, NSFont *font, NSColor *color)
         [stack.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
         [root.widthAnchor constraintEqualToConstant:kPaneWidth],
     ]];
-    for (NSView *view in @[ switchTitle, _notice ]) {
-        [view.widthAnchor constraintLessThanOrEqualToConstant:kPaneWidth - 2 * kMargin - 60].active = YES;
+    for (NSTextField *field in @[ switchTitle, _notice ]) {
+        [field.widthAnchor constraintLessThanOrEqualToConstant:kNarrowTextWidth].active = YES;
+        // 줄바꿈 폭도 같은 값으로 둔다. 더 넓게 두면 한 줄로 배치된 뒤 폭 제한에 잘렸다(알림 끝이 보이지 않음, WI-28.007).
+        field.preferredMaxLayoutWidth = kNarrowTextWidth;
     }
-    [root layoutSubtreeIfNeeded];
-    [root setFrameSize:stack.fittingSize];
+    _stack = stack;
     self.mainView = root;
-    [self mainViewDidLoad];  // 기본 loadMainView(nib)를 쓰지 않으므로 직접 알린다
+    [self mainViewDidLoad];  // 기본 loadMainView(nib)를 쓰지 않으므로 직접 알린다. 크기는 refresh가 내용에 맞춘다
     return root;
 }
 
@@ -209,7 +216,7 @@ static NSString *checkText(BOOL ok)
 - (BOOL)prerequisitesMet
 {
     return [_state[@"bundle"] isEqualToString:@"yes"] && [_state[@"sip"] isEqualToString:@"0x203"] &&
-           [_state[@"required_args"] isEqualToString:@"yes"];
+           [_state[@"required_args"] isEqualToString:@"yes"] && [_state[@"build_allowed"] isEqualToString:@"yes"];
 }
 
 - (void)refresh:(id)sender
@@ -220,11 +227,12 @@ static NSString *checkText(BOOL ok)
     if (_state == nil) {
         _switch.enabled = NO;
         _restart.enabled = NO;
-        for (NSTextField *field in @[ _current, _next, _bundle, _sip, _args ]) {
+        for (NSTextField *field in @[ _current, _next, _bundle, _sip, _args, _build ]) {
             field.stringValue = @"—";
         }
         _notice.stringValue = error ?: @"";
         _notice.hidden = _notice.stringValue.length == 0;
+        [self fitToContent];
         return;
     }
     NSString *current = _state[@"current"];
@@ -235,6 +243,9 @@ static NSString *checkText(BOOL ok)
     _bundle.stringValue = checkText([_state[@"bundle"] isEqualToString:@"yes"]);
     _sip.stringValue = checkText([_state[@"sip"] isEqualToString:@"0x203"]);
     _args.stringValue = checkText([_state[@"required_args"] isEqualToString:@"yes"]);
+    // 켬 조건을 허용하는 빌드인지(Q-30, WI-28.007). 옛 metal-ws.sh에는 이 키가 없어 맞지 않음으로 보인다.
+    _build.stringValue = [NSString stringWithFormat:@"%@ (%@)", checkText([_state[@"build_allowed"] isEqualToString:@"yes"]),
+                                                    _state[@"build"] ?: @"?"];
     _switch.state = [next isEqualToString:@"on"] ? NSControlStateValueOn : NSControlStateValueOff;
     // 켜져 있으면 언제든 끌 수 있고, 꺼져 있으면 사전 조건이 맞을 때만 켤 수 있다.
     _switch.enabled = [next isEqualToString:@"on"] || [self prerequisitesMet];
@@ -248,6 +259,21 @@ static NSString *checkText(BOOL ok)
         _notice.stringValue = @"";
     }
     _notice.hidden = _notice.stringValue.length == 0;  // 빈 알림 줄이 자리를 차지하지 않게
+    [self fitToContent];
+}
+
+// 알림 줄이 나타나거나 두 줄이 되면 내용 높이가 바뀐다. 처음 크기에 고정하면 넘친 만큼 위쪽(제목)이 잘렸다(WI-28.007).
+- (void)fitToContent
+{
+    NSView *root = self.mainView;
+    if (root == nil || _stack == nil) {
+        return;
+    }
+    [root layoutSubtreeIfNeeded];
+    const NSSize size = _stack.fittingSize;
+    if (!NSEqualSizes(root.frame.size, size)) {
+        [root setFrameSize:size];
+    }
 }
 
 - (BOOL)confirm:(NSString *)title text:(NSString *)text style:(NSAlertStyle)style

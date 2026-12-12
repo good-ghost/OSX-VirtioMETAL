@@ -19,7 +19,7 @@
 	<key>CFBundleVersion</key>
 	<string>@VERSION@</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>15.0</string>
+	<string>@MIN_MACOS@</string>
 	<key>NSPrincipalClass</key>
 	<string>VVMetalDevice</string>
 </dict>

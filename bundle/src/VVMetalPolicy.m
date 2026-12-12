@@ -3,6 +3,7 @@
 #import "VVMetalPolicy.h"
 
 #import "VVMetalAllowList.h"
+#import "VVMetalBuilds.h"
 #import "VVMetalLimits.h"
 
 #include <fcntl.h>
@@ -20,13 +21,11 @@ static const char *const kLogSubsystem = "local.virtiovga.VirtioMetal";
 static const char *const kLogCategory = "device";
 // Q-19, REQ-094: 이 값이 1인 프로세스만 장치를 만든다.
 static const char *const kEnableEnvironmentName = "VVMETAL_ENABLE";
-// NFR-022: 비공개 인터페이스를 확인한 빌드(macOS 15.8.3 x86_64).
-static const char *const kSupportedOSBuild = "24H241";
 // 관찰 기록을 켜는 환경 변수(WI-14.002, REQ-115). 허용된 프로세스에서만 뜻이 있다.
 static const char *const kObserveEnvironmentName = "VVMETAL_OBSERVE";
 // WindowServer를 허용하는 커널 서비스 속성(kext/include/vv/MetalPolicy.hpp kWindowServerAllowedKey, REQ-116, Q-22).
 static CFStringRef const kWindowServerAllowedKey = CFSTR("VVMetalWindowServer");
-// WindowServer 실행 파일(macOS 15.8.3 24H241, `ps`로 확인). 비교는 실제 경로(realpath)끼리 한다.
+// WindowServer 실행 파일(네 빌드 모두 같은 경로, `ps`로 확인, WI-28.007). 비교는 실제 경로(realpath)끼리 한다.
 static const char *const kWindowServerExecutable = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
 // 커널 서비스 클래스(kext/src/VVMetalAccelerator.hpp). Metal이 번들을 찾았다면 있어야 한다(REQ-090).
 static const char *const kKernelServiceClass = "VVMetalAccelerator";
@@ -229,9 +228,18 @@ BOOL VVMetalProcessIsAllowed(void)
         os_log_error(VVMetalLog(), "device refused: kern.osversion unreadable");
         return NO;
     }
-    if (strcmp(build, kSupportedOSBuild) != 0) {
+    // NFR-022, REQ-128: 비공개 인터페이스를 확인한 빌드 목록(VVMetalBuilds.h).
+    if (!VVMetalBuildInList(VV_METAL_SUPPORTED_BUILDS, build)) {
         os_log_error(VVMetalLog(), "device refused: macOS build %{public}s is not supported (supported %{public}s)", build,
-                     kSupportedOSBuild);
+                     VV_METAL_SUPPORTED_BUILDS);
+        return NO;
+    }
+    // Q-30 결정 C: WindowServer 합성은 켬 조건 시험을 통과한 빌드에서만 허용한다. 커널 쪽 켬 조건이 있어도 다른 빌드의
+    // WindowServer는 장치를 받지 않고 M7처럼 그린다.
+    if (gAllowedAsWindowServer && !VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, build)) {
+        gAllowedAsWindowServer = NO;
+        os_log_error(VVMetalLog(), "device refused: WindowServer compositing is not allowed on build %{public}s (allowed %{public}s)",
+                     build, VV_METAL_WINDOWSERVER_BUILDS);
         return NO;
     }
     if (objc_getProtocol(kDeviceSPIProtocol) == NULL) {

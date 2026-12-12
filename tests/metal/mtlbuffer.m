@@ -4,11 +4,13 @@
 //   2b) NoCopy 흉내(WI-20.003): contents가 사용자 포인터, GPU(blit·compute)가 사용자 메모리 내용을 읽음, 명령 버퍼 사이 CPU 쓰기가
 //       다음 명령 버퍼에 보임, didModifyRange, 해제 때 deallocator 한 번
 //   3) 생성·해제 반복 뒤 자원: 커널 VVRenderStats(blob·매핑·창 사용량)와 번들의 살아 있는 버퍼 수가 시작 값으로 돌아오는지
+//   4) 창 몫이 거의 찼을 때 앞 명령 버퍼가 쥔 임시 버퍼를 기다려 다음 명령 버퍼를 제출하는지(WI-28.003)
 // 사용: VVMETAL_ENABLE=1 mtlbuffer [반복 횟수]   (기본 1000)
 // 종료 코드: 0 = 모든 검사 통과, 1 = 실패 있음, 2 = 장치 없음·사용법 오류.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <IOKit/IOKitLib.h>
+#include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -406,6 +408,102 @@ static void testWindowPressure(id<MTLDevice> device)
     [pieces removeAllObjects];
 }
 
+// 앞 명령 버퍼가 쥔 임시 버퍼(WI-28.003, METAL-ANALYSIS MA-115). 창 몫이 거의 찬 상태에서 IOSurface 텍스처를 쓰는 명령
+// 버퍼 둘을 잇달아 커밋한다. 첫째의 완료 처리기를 붙잡아 그 임시 버퍼(16 MiB)가 둘째를 인코딩할 때 아직 돌아오지 않게 한다.
+// 남은 자리는 임시 버퍼 하나 몫이라 둘째는 첫째가 끝나 버퍼가 돌아와야 만들 수 있다. 번들이 기다리지 않으면 둘째는
+// 제출되지 않고(오류) 끝난다.
+static id<MTLTexture> surfaceTexture(id<MTLDevice> device, NSUInteger side, uint32_t fill)
+{
+    NSDictionary *properties = @{
+        (id)kIOSurfaceWidth : @(side),
+        (id)kIOSurfaceHeight : @(side),
+        (id)kIOSurfaceBytesPerElement : @4,
+        (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    if (surface == NULL) {
+        return nil;
+    }
+    IOSurfaceLock(surface, 0, NULL);
+    uint32_t *pixels = IOSurfaceGetBaseAddress(surface);
+    const size_t rowWords = IOSurfaceGetBytesPerRow(surface) / 4;
+    for (size_t i = 0; i < rowWords * side; i++) {
+        pixels[i] = fill;
+    }
+    IOSurfaceUnlock(surface, 0, NULL);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:side
+                                                                                height:side
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:d iosurface:surface plane:0];
+    CFRelease(surface);
+    return texture;
+}
+
+static void testInFlightStaging(id<MTLDevice> device)
+{
+    enum { kSide = 2048, kPieceMiB = 8, kMaxPieces = 40, kRoomPieces = 3 };
+    const useconds_t kHoldMicroseconds = 300000;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLTexture> first = surfaceTexture(device, kSide, 0xff102030u);
+    id<MTLTexture> second = surfaceTexture(device, kSide, 0xff405060u);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:kSide
+                                                                                height:kSide
+                                                                             mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [device newTextureWithDescriptor:d];
+    check(queue != nil && first != nil && second != nil && target != nil, "in-flight staging: objects created");
+    if (queue == nil || first == nil || second == nil || target == nil) {
+        return;
+    }
+    // 창 몫을 채운 뒤 임시 버퍼 하나(16 MiB)만 들어갈 자리(24 MiB)를 남긴다.
+    NSMutableArray<id<MTLBuffer>> *pieces = [NSMutableArray array];
+    @autoreleasepool {
+        for (int i = 0; i < kMaxPieces; i++) {
+            id<MTLBuffer> piece = [device newBufferWithLength:(NSUInteger)kPieceMiB << 20 options:MTLResourceStorageModeShared];
+            if (piece == nil) {
+                break;
+            }
+            [pieces addObject:piece];
+        }
+    }
+    for (int i = 0; i < kRoomPieces && pieces.count > 0; i++) {
+        [pieces removeLastObject];
+    }
+    printf("in-flight staging: %lu Shared buffers of %d MiB kept, %s idle staging=%ld\n", (unsigned long)pieces.count,
+           kPieceMiB, renderResourceStats().UTF8String, idleStagingCount());
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    const MTLSize size = MTLSizeMake(kSide, kSide, 1);
+    id<MTLCommandBuffer> held = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [held blitCommandEncoder];
+    [blit copyFromTexture:first sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size toTexture:target
+         destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [blit endEncoding];
+    [held addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        (void)buffer;
+        usleep(kHoldMicroseconds);  // 완료 처리를 붙잡아 임시 버퍼가 풀에 늦게 돌아오게 한다
+    }];
+    [held commit];
+    id<MTLCommandBuffer> next = [queue commandBuffer];
+    blit = [next blitCommandEncoder];
+    [blit copyFromTexture:second sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size toTexture:target
+         destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [blit endEncoding];
+    [next commit];
+    [next waitUntilCompleted];
+    [held waitUntilCompleted];
+    if (next.error != nil) {
+        printf("in-flight staging: second command buffer error: %s\n", next.error.localizedDescription.UTF8String);
+    }
+    check(held.status == MTLCommandBufferStatusCompleted, "in-flight staging: first command buffer completed");
+    check(next.status == MTLCommandBufferStatusCompleted && next.error == nil,
+          "in-flight staging: second command buffer waits for the first one's staging buffer");
+    [pieces removeAllObjects];
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -432,6 +530,7 @@ int main(int argc, char **argv)
         // 명령 버퍼를 쓰므로 장치의 임시 버퍼 풀이 생겨 커널 자원 기준이 바뀐다. 그래서 churn 비교 뒤에 한다.
         testNoCopy(device);
         testWindowPressure(device);
+        testInFlightStaging(device);
         printf("checks=%d failures=%d\n", gChecks, gFailures);
         return gFailures == 0 ? 0 : 1;
     }

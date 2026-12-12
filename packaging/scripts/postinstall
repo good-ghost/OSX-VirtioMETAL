@@ -4,6 +4,9 @@
 #   2. 본 kext를 보조 kernel collection에 등록합니다(kmutil load -z -p). 정상 결과는 Code 28 "requires a reboot"입니다.
 #   3. 로그인한 사용자 세션에 창 크기 자동 전환 에이전트를 올립니다.
 # OpenCore(EFI) 설정은 바꾸지 않습니다. 사용자가 opencore-setup.sh를 직접 실행합니다.
+# SIP의 Kext Signing이 아직 켜진 새 VM에서는 kmutil이 서명 없는 kext를 거절합니다(코드 29, METAL-ANALYSIS MA-116).
+# 그때는 실패로 끝내지 않고 "등록 대기" 표시 파일을 남깁니다. opencore-setup.sh가 SIP를 낮추고, 재부팅 뒤 다시 실행되면
+# 등록을 마칩니다(WI-28.002).
 set -u
 
 readonly TARGET=${3:-/}
@@ -15,6 +18,16 @@ readonly AGENT_PLIST=/Library/LaunchAgents/$AGENT_LABEL.plist
 # 0.10.0까지 에이전트는 실행 파일 하나였다. 0.11.0부터 앱 번들 안에 있으므로 예전 파일을 지운다(WI-25.004).
 readonly OLD_AGENT_BIN="/Library/Application Support/VirtioVGA/vvresize"
 readonly KMUTIL_REBOOT_REQUIRED=28
+readonly SUPPORT_DIR="/Library/Application Support/VirtioVGA"
+# opencore-setup.sh와 같은 이름을 씁니다.
+readonly PENDING_MARKER="$SUPPORT_DIR/kext-registration-pending"
+
+kext_signing_enforced() {  # SIP가 서명 없는 kext를 막는 상태면 참(csrutil 출력 기준)
+    local sip_status
+    sip_status=$(csrutil status 2>/dev/null)
+    [[ $sip_status == *"status: disabled"* || $sip_status == *"Kext Signing: disabled"* ]] && return 1
+    return 0
+}
 
 if [[ $TARGET != / ]]; then
     # 다른 볼륨에 설치하면 kmutil 등록과 에이전트 시작은 그 시스템에서 따로 해야 합니다.
@@ -31,9 +44,19 @@ chmod 644 "$AGENT_PLIST"
 
 kmutil load -z -p "$KEXT"
 result=$?
+registration_pending=0
 if (( result != 0 && result != KMUTIL_REBOOT_REQUIRED )); then
-    print "VirtioVGA: kmutil load failed ($result)"
-    exit $result
+    if kext_signing_enforced; then
+        registration_pending=1
+        print -r -- "$(date '+%Y-%m-%d %H:%M:%S') kmutil $result: SIP Kext Signing on" > "$PENDING_MARKER"
+        chmod 644 "$PENDING_MARKER"
+        print "VirtioVGA: SIP blocks unsigned kexts (kmutil $result); registration is pending until opencore-setup.sh runs again after a restart"
+    else
+        print "VirtioVGA: kmutil load failed ($result)"
+        exit $result
+    fi
+else
+    rm -f "$PENDING_MARKER"
 fi
 
 console_user=$(stat -f %Su /dev/console)
@@ -47,5 +70,9 @@ if [[ -n $console_user && $console_user != root ]]; then
     launchctl bootstrap "gui/$uid" "$AGENT_PLIST" 2>/dev/null
 fi
 
-print "VirtioVGA: installed. Run opencore-setup.sh once (new VM), then restart."
+if (( registration_pending )); then
+    print "VirtioVGA: installed. New VM: run opencore-setup.sh, restart, run opencore-setup.sh again, then restart."
+else
+    print "VirtioVGA: installed. Run opencore-setup.sh once (new VM), then restart."
+fi
 exit 0

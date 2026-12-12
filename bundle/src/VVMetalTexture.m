@@ -1170,8 +1170,18 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 }
 
 // 임시 버퍼(줄 사이 빈틈 없음)와 이미지 사이 복사를 제출하고 기다린다. toImage면 bytes → 이미지, 아니면 반대.
+// 빌린 임시 버퍼의 자동 해제 참조를 여기서 비워, 부른 쪽의 풀이 빌 때까지 버퍼가 남지 않게 한다(WI-28.003, MA-119).
 - (void)copyRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice bytes:(void *)bytes
        bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage toImage:(BOOL)toImage
+{
+    @autoreleasepool {
+        [self copyRegionNow:region level:level slice:slice bytes:bytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage
+                    toImage:toImage];
+    }
+}
+
+- (void)copyRegionNow:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice bytes:(void *)bytes
+          bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage toImage:(BOOL)toImage
 {
     if (region.size.width == 0 || region.size.height == 0 || region.size.depth == 0) {
         return;

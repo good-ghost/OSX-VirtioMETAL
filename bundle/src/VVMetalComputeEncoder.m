@@ -516,6 +516,9 @@ static const NSUInteger kMinUploadAlignment = 16;
         return;
     }
     _ended = YES;
+    // 기록은 명령 버퍼가 완료까지 쥔다. 인코더는 자동 해제 풀에 오래 남을 수 있으므로 여기서 놓아, GPU가 끝나면 기록이 쥔
+    // 임시 버퍼가 바로 풀에 돌아오게 한다(WI-28.003, METAL-ANALYSIS MA-119). 이 뒤의 기록 메서드는 canRecord에서 막힌다.
+    _recording = nil;
     [_owner encoderEnded];
 }
 

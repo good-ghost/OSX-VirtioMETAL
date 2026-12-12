@@ -2,12 +2,25 @@
 
 [English](INSTALL.en.md) | 한국어
 
-대상 환경: OSX-KVM 게스트 macOS 15.x (확인: 15.8.3 `24H241`), OpenCore 1.0.6, EFI 파티션 `disk0s1`, QEMU `-device virtio-vga`.
+대상 환경: OSX-KVM 게스트 macOS 13·14·15·26(지원 빌드는 아래 표), OpenCore 1.0.6, EFI 파티션 `disk0s1`, QEMU `-device virtio-vga`.
 2026-11-25 기준으로 다시 썼습니다(WI-5.009). 설정이 바뀌면 이 문서도 고칩니다.
 
 kext는 커널에서 돕니다. 설치·갱신할 때마다 §1의 준비를 먼저 해 주세요.
 
 **새 VM에 설치할 때는 [NEW-VM-INSTALL.md](NEW-VM-INSTALL.md)(pkg)를 따라 주세요.** 이 문서는 소스에서 빌드해 개별 파일을 손으로 설치·교체하는 개발용 절차와 설정·롤백의 상세를 다룹니다. 0.9.0에서 이름이 바뀌었습니다(`VirtioVideo` → `VirtioVGA`, bundle id `local.virtiovideo.*` → `local.virtiovga.*`).
+
+## 지원 macOS 빌드 (0.14.0)
+
+| macOS | 빌드 | 2D 드라이버 | 인터럽트 | 허용한 앱의 Metal | WindowServer 합성(시험 기능) |
+| ----- | ---- | ----------- | -------- | ----------------- | ---------------------------- |
+| 13.7.8 Ventura | `22H730` | 됨 | 폴링 | 됨 | 허용하지 않음 |
+| 14.8.9 Sonoma | `23J631` | 됨 | 폴링 | 됨 | 허용하지 않음 |
+| 15.8.3 Sequoia | `24H241` | 됨 | MSI-X | 됨 | 허용 |
+| 26.7.3 Tahoe | `25G342` | 됨 | MSI-X | 됨 | 허용하지 않음 |
+
+- 모두 x86_64입니다. 위 네 빌드 밖에서는 2D 드라이버가 로드돼도 Metal 장치를 만들지 않습니다(빌드마다 비공개 인터페이스를 확인함). 같은 macOS 버전이라도 빌드가 다르면 지원 밖입니다.
+- 13·14는 PCI 계층이 MSI-X를 구성하지 않아 드라이버가 폴링(10 ms)으로 동작합니다. 화면 속도는 같고 쉬는 동안 CPU 사용은 MSI-X와 비슷합니다.
+- WindowServer 합성은 빌드마다 켬 조건 시험을 통과한 빌드에서만 켤 수 있습니다(지금은 15.8.3 `24H241`). 다른 빌드에서는 `metal-ws.sh on`과 설정 패널이 켜지 않습니다.
 
 ## 구성 한눈에 보기
 
@@ -60,7 +73,7 @@ sudo diskutil mount disk0s1
 sudo cp -p /Volumes/EFI/EFI/OC/config.plist /Volumes/EFI/EFI/OC/config.plist.bak-<날짜>-<사유>
 ```
 
-`packaging/opencore-setup.sh`(pkg에서는 `/Library/Application Support/VirtioVGA/opencore-setup.sh`)가 아래 설정과 보조 kext 복사를 백업 후 한 번에 합니다. 손으로 할 때는 `config.plist`에 다음이 있어야 합니다.
+`packaging/opencore-setup.sh`(pkg에서는 `/Library/Application Support/VirtioVGA/opencore-setup.sh`)가 아래 설정과 보조 kext 복사를 백업 후 한 번에 합니다. SIP가 켜진 새 VM에 pkg로 설치하면 pkg가 본 kext 등록을 미루고("등록 대기"), 이 스크립트는 첫 실행에서 SIP만 낮추고 보조 kext를 꺼 둔 채 "완료했습니다(1/2)"로 끝납니다. 재부팅한 뒤 한 번 더 실행하면 본 kext를 등록하고 보조 kext를 켭니다(WI-28.002. 본 kext 없이 IONDRV를 막으면 부팅 화면이 멈춘 채 남기 때문입니다). 손으로 할 때는 `config.plist`에 다음이 있어야 합니다.
 
 | 위치 | 값 |
 | ---- | -- |
@@ -250,11 +263,13 @@ sudo shutdown -r now
 | 항목 | 내용 |
 | ---- | ---- |
 | 실행 중 언로드 | 지원하지 않습니다. 화면을 맡은 동안 `kmutil unload`를 하면 VM이 패닉 상태로 멈춥니다 (WI-5.003) |
-| 시스템 잠자기 | 사용하지 않는 설정(`pmset -a sleep 0`)을 권합니다. QEMU VM은 S3에서 키 입력으로 깨어나지 않습니다. 잠들기는 패닉 없이 되지만 깨어나기는 시험하지 못했습니다 (WI-4.003) |
+| 시스템 잠자기 | 사용하지 않는 설정(`pmset -a sleep 0`)을 권합니다. QEMU VM은 S3에서 키 입력으로 깨어나지 않습니다. 잠들기는 패닉 없이 됩니다. macOS 26 VM에서는 QEMU `system_wakeup`으로 깨우면 드라이버는 장치를 복구하지만 화면과 네트워크가 돌아오지 않아 VM 리셋이 필요했고, `sleep 0`이어도 로그인 화면에서 잠든 경우가 있었습니다 (WI-4.003, MA-121) |
+| 13·14의 명령줄 프로그램 | AppKit·CoreGraphics를 링크하지 않은 프로세스에서는 `MTLCreateSystemDefaultDevice`가 `nil`입니다. `MTLCopyAllDevices`로 장치를 고릅니다. 일반 GUI 앱은 AppKit을 링크하므로 영향이 없습니다 (WI-28.010, MA-125) |
+| 14의 창 크기 자동 전환 | WindowServer가 바꾼 1:1 모드를 저장된 모드로 되돌릴 때가 있습니다. 에이전트는 30초 안에 되돌려진 크기를 다시 바꾸지 않고, 다른 크기가 알려지면 다시 따라갑니다 (WI-28.006, MA-121) |
 | 디스플레이 잠자기 | 지원. 잠자기 동안 호스트 창에 "Display output is not active."가 보이고 키 입력으로 돌아옵니다 (WI-4.002) |
 | Metal·투명 효과 | 없습니다. 2D 프레임버퍼 드라이버라 Metal 장치가 생기지 않습니다. Sequoia 같은 Metal 배경은 단색으로 대체되고 메뉴 막대·Dock은 불투명합니다 (Q-12, WI-5.007). 개발 중인 Metal 드라이버는 시험용 VM에서 허용한 프로세스에만 장치를 보입니다(§10, [METAL.md](METAL.md)) |
 | 녹화 | 게스트 `screencapture -V`가 실패합니다. 화면 녹화는 호스트에서 합니다 |
-| 부팅 중 깜박임 | 로그인 화면이 나오기 직전에 화면이 약 0.5초 검게 바뀝니다. 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 0.13.0부터 드라이버는 부팅 화면 동안 첫 SET_SCANOUT을 미루고 그 화면을 VGA 메모리에 비춰 Apple 로고와 진행 막대를 이어 보입니다. 로그인 창 전 첫 해상도 전환(또는 30초)에서 검은 화면으로 넘겨받습니다. boot-arg `vvideo_boot_hold=0`을 주면 0.12.0처럼 진행 막대가 10~15%쯤 찼을 때 약 0.7초 로고와 진행 막대가 사라졌다 다시 나타납니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.12, WI-26.001·002, WI-27.006, METAL-ANALYSIS MA-99·100·108) |
+| 부팅 중 깜박임 | 진행 막대가 어느 정도 찼을 때 약 0.8초 동안 로고와 진행 막대가 사라졌다 다시 나타납니다. 드라이버가 화면을 넘겨받는 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 드라이버는 그 순간을 검게 보이게 합니다. 0.13.0은 이 순간을 로그인 직전 해상도 전환으로 옮겼지만, WindowServer가 부팅 때와 같은 해상도를 쓰면 화면 일부가 검게 남고 로그인 화면 색이 틀어지는 결함이 있었습니다. 0.14.0부터는 WindowServer의 첫 모드 설정(해상도가 같아도)에서 바로 넘겨받습니다. 0.13.0에서 그 결함이 보이면 boot-arg `vvideo_boot_hold=0`으로 피할 수 있습니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.17, WI-26.002, WI-27.006, WI-28.001, METAL-ANALYSIS MA-99·100·108·116·117) |
 | 창 최소화 애니메이션 | 2560×1600 HiDPI에서 최소화(Genie)가 3~10초 걸리고 끊겨 보입니다. Metal이 없어 WindowServer가 CPU로 그리기 때문입니다. 1280×800 1:1에서는 IONDRV와 비슷한 1~3초. 우회: 1:1 모드 또는 Dock 최소화 효과 "크기 조절" |
 
 ## 9. config.plist 백업 목록

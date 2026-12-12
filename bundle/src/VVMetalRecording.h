@@ -29,7 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface VVMetalRecording : NSObject
 
 // 풀과 명령 버퍼를 만들고 기록을 시작한다. 실패하면 nil이고 이유를 로그에 남긴다.
-+ (nullable instancetype)recordingWithVulkan:(VVMetalVulkan *)vulkan;
+// 자동 해제를 거치지 않고 +1로 돌려준다(NS_RETURNS_RETAINED). 기록은 임시 버퍼 등을 쥐므로, 만든 스레드의 자동 해제 풀에
+// 남으면 명령 버퍼가 놓아도 GPU 완료 뒤 버퍼가 돌아오지 않는다(WI-28.003, METAL-ANALYSIS MA-119).
++ (nullable instancetype)recordingWithVulkan:(VVMetalVulkan *)vulkan NS_RETURNS_RETAINED;
 
 - (instancetype)init NS_UNAVAILABLE;
 

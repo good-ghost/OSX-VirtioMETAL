@@ -8,7 +8,7 @@ Starting with VirtioVGA 0.9.0, installation is done with an installer package (`
 
 | Item | Condition |
 | ---- | ---- |
-| Guest | macOS 15.x, Intel (x86_64). Verified version: 15.8.3 `24H241` |
+| Guest | Intel (x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` or 26.7.3 `25G342` (from 0.14.0; per-build differences in [INSTALL.en.md](INSTALL.en.md#supported-macos-builds-0140)) |
 | Host | QEMU/KVM (OSX-KVM). The display device must be `-device virtio-vga` (or `virtio-vga-gl`) |
 | Boot loader | OpenCore. Verified version: 1.0.6. `Disabled` is recommended for `Misc > Security > SecureBootModel` |
 | Privileges | An administrator account (sudo) on the guest |

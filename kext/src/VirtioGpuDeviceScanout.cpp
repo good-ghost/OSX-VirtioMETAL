@@ -17,6 +17,7 @@
 #include <pexpert/pexpert.h>
 
 #include "VVDmaBuffer.hpp"
+#include "vv/BootHold.hpp"
 #include "VirtioPciTransport.hpp"
 #include "VVLog.hpp"
 
@@ -34,11 +35,8 @@ constexpr uint32_t kScanoutId = 0;
 // stopScanout에서 전송 루프가 끝나기를 기다리는 한도.
 constexpr uint32_t kFlushLoopDrainMs = 3000;
 constexpr uint32_t kDrainPollMs = 1;
-// 첫 SET_SCANOUT을 미루는 제한 시간(WI-27.006, REQ-035 v4.12). 기본은 켜짐. boot-arg `vvideo_boot_hold=<ms>`로
-// 바꾸고 0이면 미루지 않는다(검은 첫 scanout, v4.9 동작). 보통은 로그인 창 전 첫 모드 전환이 먼저 끝낸다(약 3초).
-constexpr const char *kBootHoldBootArg = "vvideo_boot_hold";
-constexpr uint32_t kBootHoldDefaultMs = 30000;
-constexpr uint32_t kBootHoldMaxMs = 60000;
+// 첫 SET_SCANOUT을 미루는 제한 시간과 끝내는 방법은 vv/BootHold.hpp(WI-27.006·28.001, REQ-035). 보통은 로그인 창 전
+// WindowServer의 첫 모드 설정이 먼저 끝낸다(약 3초).
 // VGA 메모리에 비추는 간격. 화면 전체(1280x800이면 4 MB)를 복사하므로 전송 주기마다 하지 않는다. 진행 막대가
 // 끊겨 보이지 않을 정도면 된다.
 constexpr uint32_t kBootHoldMirrorMs = 50;
@@ -58,13 +56,8 @@ uint32_t bootHoldPixel(uint32_t pixel)
 uint32_t bootHoldMsFromBootArgs()
 {
     int value = 0;
-    if (!PE_parse_boot_argn(kBootHoldBootArg, &value, sizeof(value))) {
-        return kBootHoldDefaultMs;
-    }
-    if (value <= 0) {
-        return 0;
-    }
-    return static_cast<uint32_t>(value) > kBootHoldMaxMs ? kBootHoldMaxMs : static_cast<uint32_t>(value);
+    const bool hasValue = PE_parse_boot_argn(vv::kBootHoldBootArg, &value, sizeof(value));
+    return vv::bootHoldMsFromBootArg(hasValue, value);
 }
 } // namespace
 
@@ -217,17 +210,20 @@ bool VirtioGpuDevice::beginBootHold()
     return mBootHoldMap != nullptr;
 }
 
-void VirtioGpuDevice::endBootHold(const char *reason)
+void VirtioGpuDevice::endBootHold(vv::BootHoldEnd end)
 {
     if (mBootHoldMap == nullptr) {
         return;
     }
     mBootHoldMap->release();
     mBootHoldMap = nullptr;
-    // 전환 순간(호스트 결함 0.7초)은 검게 보이게 한다. 지금 화면을 그대로 두면 MA-99의 빨간 사각형이 다시 나온다.
-    bzero(mFramebuffer->cpuAddress(), static_cast<size_t>(vv::display::framebufferBytes(mFramebufferMode)));
+    if (vv::bootHoldEndClearsFramebuffer(end)) {
+        // 전환 순간(호스트 결함 0.7초)은 검게 보이게 한다. 지금 화면을 그대로 두면 MA-99의 빨간 사각형이 다시 나온다.
+        bzero(mFramebuffer->cpuAddress(), static_cast<size_t>(vv::display::framebufferBytes(mFramebufferMode)));
+    }
     char summary[kSummaryBytes];
-    snprintf(summary, sizeof(summary), "held %ums mirrors=%u end=%s", mBootHoldHeldMs, mBootHoldMirrors, reason);
+    snprintf(summary, sizeof(summary), "held %ums mirrors=%u end=%s", mBootHoldHeldMs, mBootHoldMirrors,
+             vv::bootHoldEndName(end));
     setProperty("VVBootScreen", summary);
     VV_LOG_INFO("gpu: boot hold %s", summary);
 }
@@ -235,7 +231,7 @@ void VirtioGpuDevice::endBootHold(const char *reason)
 bool VirtioGpuDevice::continueBootHold(uint32_t elapsedMs)
 {
     if (mBootHoldRemainingMs <= elapsedMs) {
-        endBootHold("timeout");
+        endBootHold(vv::BootHoldEnd::Timeout);
         return false;
     }
     mBootHoldRemainingMs -= elapsedMs;
@@ -257,6 +253,27 @@ bool VirtioGpuDevice::continueBootHold(uint32_t elapsedMs)
         ++mBootHoldMirrors;
     }
     return true;
+}
+
+void VirtioGpuDevice::endBootHoldForModeSet()
+{
+    // 전송 루프가 비춤(continueBootHold)을 하는 중일 수 있으니 루프를 멈춘 뒤 끝낸다(다른 해상도의 changeMode와 같은 순서).
+    // 유지 중에는 scanout resource가 아직 없으므로, 루프를 다시 돌리면 바로 resource를 만들고 SET_SCANOUT한다.
+    const bool wasRunning = mScanoutRequested;
+    mScanoutRequested = false;
+    for (uint32_t waited = 0; mFlushLoopRunning && waited < kFlushLoopDrainMs; waited += kDrainPollMs) {
+        IOSleep(kDrainPollMs);
+    }
+    endBootHold(vv::BootHoldEnd::ModeSet);
+    if (!wasRunning) {
+        vv::publishLog(this);
+        return;
+    }
+    mScanoutRequested = true;
+    publishScanout("running");
+    vv::publishLog(this);
+    mFlushLoopRunning = true;
+    thread_call_enter(mFlushCall);
 }
 
 IOReturn VirtioGpuDevice::startScanout()
@@ -300,7 +317,7 @@ void VirtioGpuDevice::stopScanout()
     for (uint32_t waited = 0; mFlushLoopRunning && waited < kFlushLoopDrainMs; waited += kDrainPollMs) {
         IOSleep(kDrainPollMs);
     }
-    endBootHold("stop");
+    endBootHold(vv::BootHoldEnd::Stop);
     if (!mStopping && mTransport != nullptr && !mGivenUp) {
         tearDownScanoutResource(true);
     }
@@ -347,6 +364,11 @@ IOReturn VirtioGpuDevice::changeMode(const vv::display::Mode &mode)
         return kIOReturnBadArgument;
     }
     if (mode == mFramebufferMode) {
+        // WindowServer가 부팅 때와 같은 해상도로 모드를 설정해도 그때 유지를 끝낸다(MA-116 결함 1). 그냥 돌아가면 유지가
+        // 제한 시간까지 이어져, 그동안 로그인 화면이 VGA 메모리로 비쳐 색이 틀어져 보이고 시간 초과 때 화면이 지워졌다.
+        if (mBootHoldMap != nullptr) {
+            endBootHoldForModeSet();
+        }
         return kIOReturnSuccess;
     }
     const vv::display::Mode previous = mFramebufferMode;
@@ -359,8 +381,8 @@ IOReturn VirtioGpuDevice::changeMode(const vv::display::Mode &mode)
         }
         tearDownScanoutResource(false);
     }
-    // 로그인 창 전 첫 모드 전환이 미루기를 끝내는 기본 시점이다. 아래에서 검게 지운 새 resource로 SET_SCANOUT한다.
-    endBootHold("mode-change");
+    // 로그인 창 전 첫 모드 설정이 미루기를 끝내는 기본 시점이다. 아래에서 검게 지운 새 resource로 SET_SCANOUT한다.
+    endBootHold(vv::BootHoldEnd::ModeSet);
     mFramebufferMode = mode;
     // 새 크기만큼 검게 지운다 (이전 모드의 줄 간격으로 남은 내용이 어긋나 보이지 않게).
     bzero(mFramebuffer->cpuAddress(), static_cast<size_t>(vv::display::framebufferBytes(mode)));

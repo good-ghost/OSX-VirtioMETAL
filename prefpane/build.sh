@@ -5,7 +5,9 @@ set -eu
 readonly ROOT=${0:A:h:h}
 readonly SRC="$ROOT/prefpane"
 readonly OUT="$ROOT/build/VirtioVGA.prefPane"
-readonly MIN_MACOS=15.0
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+readonly MIN_MACOS=$VV_MACOS_MIN
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/kext/Info.plist")
 
 rm -rf "$OUT"
@@ -13,7 +15,7 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 clang -fobjc-arc -Wall -Wextra -Werror -O2 -bundle -mmacosx-version-min=$MIN_MACOS \
     -framework AppKit -framework PreferencePanes \
     -o "$OUT/Contents/MacOS/VirtioVGA" "$SRC/src/VVPrefPane.m"
-sed "s/@VERSION@/$version/g" "$SRC/Info.plist" > "$OUT/Contents/Info.plist"
+sed -e "s/@VERSION@/$version/g" -e "s/@MIN_MACOS@/$MIN_MACOS/g" "$SRC/Info.plist" > "$OUT/Contents/Info.plist"
 plutil -lint "$OUT/Contents/Info.plist" >/dev/null
 for lproj in "$SRC"/Resources/*.lproj; do
     mkdir -p "$OUT/Contents/Resources/${lproj:t}"

@@ -14,6 +14,8 @@
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
 readonly WORK="${VV_LLVM_WORK:-$(dirname "$ROOT")/llvm-air}"
 readonly VERSION="19.1.7"
 readonly SRC="$WORK/src"
@@ -69,7 +71,7 @@ rm -rf "$BUILD"
 "$CMAKE" -S "$SRC/llvm" -B "$BUILD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$VV_MACOS_MIN" \
     -DCMAKE_C_FLAGS="$PREFIX_MAP" -DCMAKE_CXX_FLAGS="$PREFIX_MAP" \
     -DLLVM_TARGETS_TO_BUILD="" \
     -DLLVM_ENABLE_PROJECTS="" \

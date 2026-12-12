@@ -20,7 +20,9 @@ set -euo pipefail
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly CONFIG="${1:-debug}"
 readonly ARCH="x86_64"
-readonly DEPLOYMENT_TARGET="15.0"   # NFR-008, NFR-022
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+readonly DEPLOYMENT_TARGET="$VV_MACOS_MIN"   # NFR-008, REQ-128
 readonly NAME="VirtioMetal"
 readonly PRINCIPAL_CLASS="VVMetalDevice"
 readonly SRC_DIR="$ROOT/bundle/src"
@@ -46,6 +48,11 @@ case "$CONFIG" in
   release) OPT_FLAGS=(-Os -g) ;;
   *) die "unknown config: $CONFIG (debug|release)" ;;
 esac
+
+# 빌드 목록이 scripts/macos-target.sh와 같은지 확인한다(WI-28.007).
+readonly BUILDS_HEADER="$SRC_DIR/VVMetalBuilds.h"
+grep -q "^#define VV_METAL_SUPPORTED_BUILDS \"$VV_METAL_BUILDS\"$" "$BUILDS_HEADER" || die "$BUILDS_HEADER 의 VV_METAL_SUPPORTED_BUILDS가 VV_METAL_BUILDS($VV_METAL_BUILDS)와 다릅니다"
+grep -q "^#define VV_METAL_WINDOWSERVER_BUILDS \"$VV_METAL_WS_BUILDS\"$" "$BUILDS_HEADER" || die "$BUILDS_HEADER 의 VV_METAL_WINDOWSERVER_BUILDS가 VV_METAL_WS_BUILDS($VV_METAL_WS_BUILDS)와 다릅니다"
 
 # 커널 서비스가 공개하는 이름과 번들 이름·진입 클래스가 같은지 확인한다(REQ-091).
 grep -q "kMetalPluginName = \"$NAME\"" "$POLICY_HEADER" || die "$POLICY_HEADER 의 kMetalPluginName이 $NAME 가 아닙니다"
@@ -91,7 +98,7 @@ done
 "$(xcrun --find dsymutil)" "$BUNDLE/Contents/MacOS/$NAME" -o "$DSYM"
 "$(xcrun --find strip)" -S "$BUNDLE/Contents/MacOS/$NAME"
 
-sed "s/@VERSION@/$VERSION/g" "$INFO_TEMPLATE" > "$BUNDLE/Contents/Info.plist"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@MIN_MACOS@/$DEPLOYMENT_TARGET/g" "$INFO_TEMPLATE" > "$BUNDLE/Contents/Info.plist"
 cp "$ICD_SRC" "$BUNDLE/Contents/Frameworks/libvulkan_virtio.dylib"
 cp "$MESA_LICENSE" "$BUNDLE/Contents/Resources/MESA-LICENSE.rst"
 cp "$LLVM_LICENSE" "$BUNDLE/Contents/Resources/LLVM-LICENSE.TXT"

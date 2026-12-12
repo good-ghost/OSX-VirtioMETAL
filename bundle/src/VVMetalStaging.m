@@ -11,6 +11,11 @@ static const NSUInteger kMinStagingLength = 64 * 1024;
 static const NSUInteger kMaxIdleBytes = 80 * 1024 * 1024;
 // 빌릴 때 요청보다 이만큼 넘게 큰 쉬는 버퍼는 고르지 않는다(작은 요청이 큰 버퍼를 오래 잡지 않게).
 static const NSUInteger kMaxOversize = 4;
+// 임시 버퍼를 만들지 못했을 때 빌려준 버퍼가 풀에 돌아오기를 기다리는 시간의 합 상한(WI-28.003, MA-115). 커널 창 몫이
+// 앞 명령 버퍼들의 임시 버퍼로 차 있으면 쉬는 버퍼를 비워도 자리가 없다. 그 버퍼는 GPU가 끝내고 명령 버퍼의 완료 처리가
+// 기록을 놓을 때 돌아온다. 기다리지 않으면 그 명령 버퍼를 버리게 되어(WindowServer 한 프레임) 잠깐 기다리는 편이 낫다.
+// 상한은 지금 인코딩 중인 명령 버퍼가 쥔 버퍼처럼 돌아오지 않는 경우에 인코딩 스레드를 오래 잡지 않기 위한 것이다.
+static const NSTimeInterval kMaxReturnWaitSeconds = 0.5;
 
 static _Atomic long gIdleStagingBuffers;
 // 이 프로세스의 풀(약한 참조). VVMetalStagingTrimAll이 돈다.
@@ -24,6 +29,7 @@ long VVMetalIdleStagingBufferCount(void)
 
 @interface VVMetalStagingPool ()
 - (void)returnBuffer:(VVMetalBuffer *)buffer;
+- (void)noteReturned;
 - (NSUInteger)trimIdle;
 @end
 
@@ -68,6 +74,8 @@ NSUInteger VVMetalStagingTrimAll(void)
 - (void)dealloc
 {
     [_pool returnBuffer:_buffer];
+    _buffer = nil;  // 풀이 쉬게 두지 않은 버퍼는 여기서 해제된다
+    [_pool noteReturned];  // 해제까지 끝난 뒤에 알려야 기다리던 쪽이 그 자리를 쓸 수 있다
 }
 
 @end
@@ -78,6 +86,9 @@ NSUInteger VVMetalStagingTrimAll(void)
     os_unfair_lock _lock;
     NSMutableArray<VVMetalBuffer *> *_idle;
     NSUInteger _idleBytes;
+    NSCondition *_returnCondition;  // _outstanding, _returnCount를 보호하고 버퍼가 돌아올 때 알린다
+    NSUInteger _outstanding;        // 빌려주고 아직 돌아오지 않은 버퍼 수
+    uint64_t _returnCount;          // 돌아온 버퍼 수(누적)
 }
 
 + (instancetype)poolWithDevice:(id<MTLDevice>)device vulkan:(VVMetalVulkan *)vulkan
@@ -95,6 +106,7 @@ NSUInteger VVMetalStagingTrimAll(void)
     _vulkan = vulkan;
     _lock = OS_UNFAIR_LOCK_INIT;
     _idle = [NSMutableArray array];
+    _returnCondition = [[NSCondition alloc] init];
     os_unfair_lock_lock(&gPoolsLock);
     if (gPools == nil) {
         gPools = [NSHashTable weakObjectsHashTable];
@@ -130,7 +142,8 @@ static NSUInteger roundedLength(NSUInteger length)
     return rounded;
 }
 
-- (VVMetalStagingLease *)leaseWithLength:(NSUInteger)length
+// 쉬는 버퍼 가운데 length에 맞는 가장 작은 것을 꺼낸다. 없으면 nil.
+- (nullable VVMetalBuffer *)takeIdleWithLength:(NSUInteger)length
 {
     VVMetalBuffer *chosen = nil;
     os_unfair_lock_lock(&_lock);
@@ -146,19 +159,76 @@ static NSUInteger roundedLength(NSUInteger length)
         gIdleStagingBuffers--;
     }
     os_unfair_lock_unlock(&_lock);
+    return chosen;
+}
+
+- (nullable VVMetalBuffer *)createWithLength:(NSUInteger)rounded
+{
+    return [VVMetalBuffer bufferWithDevice:_device
+                                    vulkan:_vulkan
+                                    length:rounded
+                                 maxLength:(NSUInteger)_vulkan.limits.maxBufferLength
+                                   options:MTLResourceStorageModeShared
+                                     bytes:NULL];
+}
+
+// 빌려준 버퍼가 하나라도 돌아오기를 최대 timeout초 기다린다. 돌아온 것이 있으면 YES, 빌려준 것이 없으면 바로 NO.
+- (BOOL)waitForReturnWithTimeout:(NSTimeInterval)timeout
+{
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    [_returnCondition lock];
+    const uint64_t start = _returnCount;
+    while (_returnCount == start && _outstanding > 0) {
+        if (![_returnCondition waitUntilDate:deadline]) {
+            break;
+        }
+    }
+    const BOOL returned = _returnCount != start;
+    [_returnCondition unlock];
+    return returned;
+}
+
+// 만들지 못했을 때: 빌려준 버퍼가 돌아오기를 기다리고, 그 버퍼를 다시 쓰거나 쉬는 버퍼를 비운 뒤 다시 만든다. 돌아오는 버퍼가
+// 없거나 상한이 지나면 nil(WI-28.003, MA-115).
+- (nullable VVMetalBuffer *)bufferAfterReturnWithLength:(NSUInteger)length rounded:(NSUInteger)rounded
+{
+    NSDate *started = [NSDate date];
+    NSTimeInterval remaining = kMaxReturnWaitSeconds;
+    while (remaining > 0 && [self waitForReturnWithTimeout:remaining]) {
+        VVMetalBuffer *buffer = [self takeIdleWithLength:length];
+        if (buffer == nil) {
+            VVMetalStagingTrimAll();
+            VVMetalBufferPoolTrim();
+            buffer = [self createWithLength:rounded];
+        }
+        const double waitedMs = -started.timeIntervalSinceNow * 1000.0;
+        if (buffer != nil) {
+            os_log(VVMetalLog(), "staging pool: got a %lu-byte buffer after waiting %.1f ms for returned buffers",
+                   (unsigned long)buffer.length, waitedMs);
+            return buffer;
+        }
+        remaining = kMaxReturnWaitSeconds - waitedMs / 1000.0;
+    }
+    return nil;
+}
+
+- (VVMetalStagingLease *)leaseWithLength:(NSUInteger)length
+{
+    VVMetalBuffer *chosen = [self takeIdleWithLength:length];
     if (chosen == nil) {
         const NSUInteger rounded = roundedLength(length);
-        chosen = [VVMetalBuffer bufferWithDevice:_device
-                                          vulkan:_vulkan
-                                          length:rounded
-                                       maxLength:(NSUInteger)_vulkan.limits.maxBufferLength
-                                         options:MTLResourceStorageModeShared
-                                           bytes:NULL];
+        chosen = [self createWithLength:rounded];
+        if (chosen == nil) {
+            chosen = [self bufferAfterReturnWithLength:length rounded:rounded];
+        }
         if (chosen == nil) {
             os_log_error(VVMetalLog(), "staging pool: cannot create a %lu-byte buffer", (unsigned long)rounded);
             return nil;
         }
     }
+    [_returnCondition lock];
+    _outstanding++;
+    [_returnCondition unlock];
     return [[VVMetalStagingLease alloc] initWithPool:self buffer:chosen];
 }
 
@@ -176,6 +246,16 @@ static NSUInteger roundedLength(NSUInteger length)
         os_log_debug(VVMetalLog(), "staging pool: releasing a %lu-byte buffer (idle %lu bytes)", (unsigned long)buffer.length,
                      (unsigned long)_idleBytes);
     }
+}
+
+// 빌려준 버퍼가 쉬게 되었거나 해제되었다. 기다리는 쪽은 둘 다 자리가 생긴 것으로 본다(WI-28.003).
+- (void)noteReturned
+{
+    [_returnCondition lock];
+    _outstanding--;
+    _returnCount++;
+    [_returnCondition broadcast];
+    [_returnCondition unlock];
 }
 
 @end

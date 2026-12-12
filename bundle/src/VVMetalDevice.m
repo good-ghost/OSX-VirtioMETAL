@@ -764,7 +764,7 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
                           maxCommandBufferCount:maxCommandBufferCount];
 }
 
-- (id)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
+- (id)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor API_AVAILABLE(macos(15.0))
 {
     return [VVMetalCommandQueue queueWithDevice:(id<MTLDevice>)self
                                       submitter:_submitter

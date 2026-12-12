@@ -14,6 +14,8 @@ set -euo pipefail
 
 readonly CONVERTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly ROOT="$(dirname "$CONVERTER_DIR")"
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
 readonly OUT_DIR="$ROOT/build/converter"
 readonly SPV_DIR="$OUT_DIR/spv"
 # Vulkan 1.2 장치에서 쓸 SPIR-V(1.5)로 검증한다(VVMetalVulkan이 Vulkan 1.2를 요구, MA-37).
@@ -46,7 +48,7 @@ case "$(uname -s)" in
     Darwin)
         CXX="${CXX:-$(xcrun --find clang++)}"
         # xcrun --find로 찾은 clang++는 SDK를 모르므로 직접 준다.
-        PLATFORM_FLAGS=(-isysroot "$(xcrun --sdk macosx --show-sdk-path)" -mmacosx-version-min=15.0)
+        PLATFORM_FLAGS=(-isysroot "$(xcrun --sdk macosx --show-sdk-path)" -mmacosx-version-min="$VV_MACOS_MIN")
         LLVM_OUT="${VV_LLVM_WORK:-$(dirname "$ROOT")/llvm-air}/out"
         [ -f "$LLVM_OUT/LINK.txt" ] || die "$LLVM_OUT/LINK.txt missing (run converter/llvm/build-llvm.sh, WI-12.001b)"
         LLVM_FLAGS=(-isystem "$LLVM_OUT/include" "${LLVM_DEFINES[@]}")

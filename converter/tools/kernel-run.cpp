@@ -409,8 +409,20 @@ void runControl(Vulkan &vk, const std::string &dir)
 {
     int32_t input[kControlInputCount];
     controlInput(input, 20261206u);
+    // macOS 13 컴파일러가 만든 switch 커널(a13_, i4·i3 선택 값, WI-28.009)도 같은 기준값과 비교한다.
+    struct Run {
+        int kernel;
+        std::string name;
+    };
+    std::vector<Run> runs;
     for (int k = 0; k < kControlKernelCount; ++k) {
-        const std::string name = kControlKernelNames[k];
+        runs.push_back({k, kControlKernelNames[k]});
+    }
+    runs.push_back({2, std::string("a13_") + kControlKernelNames[2]});
+    runs.push_back({3, std::string("a13_") + kControlKernelNames[3]});
+    for (const Run &run : runs) {
+        const int k = run.kernel;
+        const std::string &name = run.name;
         const std::vector<uint32_t> spirv = readSpirv(dir + "/" + name + ".spv");
         if (spirv.empty()) {
             check(false, name + ": missing " + name + ".spv");

@@ -23,6 +23,6 @@
 	<key>NSPrincipalClass</key>
 	<string>VVPrefPane</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>15.0</string>
+	<string>@MIN_MACOS@</string>
 </dict>
 </plist>

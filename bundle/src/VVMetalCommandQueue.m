@@ -718,11 +718,11 @@ static NSError *encodingError(NSString *reason)
 {
 }
 
-- (void)useResidencySet:(id<MTLResidencySet>)residencySet
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0))
 {
 }
 
-- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count
+- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count API_AVAILABLE(macos(15.0))
 {
 }
 
@@ -1015,19 +1015,19 @@ static NSError *encodingError(NSString *reason)
 {
 }
 
-- (void)addResidencySet:(id<MTLResidencySet>)residencySet
+- (void)addResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0))
 {
 }
 
-- (void)addResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count
+- (void)addResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count API_AVAILABLE(macos(15.0))
 {
 }
 
-- (void)removeResidencySet:(id<MTLResidencySet>)residencySet
+- (void)removeResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0))
 {
 }
 
-- (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count
+- (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count API_AVAILABLE(macos(15.0))
 {
 }
 

@@ -523,7 +523,7 @@ static NSData *functionBitcode(id<MTLFunction> function)
     return (MTLResourceID){0};
 }
 
-- (MTLShaderValidation)shaderValidation
+- (MTLShaderValidation)shaderValidation API_AVAILABLE(macos(15.0))
 {
     return MTLShaderValidationDefault;
 }

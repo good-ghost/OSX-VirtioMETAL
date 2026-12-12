@@ -9,9 +9,13 @@
 
 static const char *const kBaseClassName = "_MTLDevice";
 static const char *const kLimitsIvarName = "_limits";
-// 24H241에서 관찰한 배치(MA-31). 바뀌면 장치를 만들지 않는다.
-static const unsigned kKnownFieldCount = 65;
-static const size_t kKnownStructSize = 264;
+// 관찰한 배치(필드 수, 바이트). 이 밖이면 장치를 만들지 않는다. 필드는 이름으로 찾아 쓰므로 필드 수만 다른 배치도 같은 표로 채운다.
+// 14·15·26은 65개(MA-31·114), 13(22H730)은 마지막 maxAccelerationStructureLevels가 없는 64개이고 크기는 같다(MA-114).
+typedef struct {
+    unsigned fields;
+    size_t size;
+} KnownLayout;
+static const KnownLayout kKnownLayouts[] = {{65, 264}, {64, 264}};
 
 typedef struct {
     const char *name;
@@ -124,14 +128,15 @@ BOOL VVMetalLimitsLayoutIsKnown(NSString **reason)
     }
     unsigned fields = 0;
     const size_t size = walkLimitFields(ivar_getTypeEncoding(ivar), &fields, nil);
-    if (size != kKnownStructSize || fields != kKnownFieldCount) {
-        if (reason != NULL) {
-            *reason = [NSString stringWithFormat:@"_limits 배치가 다름(필드 %u개, %zu바이트, 기대 %u개, %zu바이트)", fields,
-                                                 size, kKnownFieldCount, kKnownStructSize];
+    for (size_t i = 0; i < sizeof kKnownLayouts / sizeof kKnownLayouts[0]; i++) {
+        if (fields == kKnownLayouts[i].fields && size == kKnownLayouts[i].size) {
+            return YES;
         }
-        return NO;
     }
-    return YES;
+    if (reason != NULL) {
+        *reason = [NSString stringWithFormat:@"_limits 배치가 다름(필드 %u개, %zu바이트, 아는 배치 65·64개, 264바이트)", fields, size];
+    }
+    return NO;
 }
 
 uint64_t VVMetalLimitValue(const char *name)
@@ -172,9 +177,14 @@ unsigned VVMetalFillLimits(id device, const VVMetalLimitOverride *overrides, siz
         return 0;
     }
     uint8_t *base = (uint8_t *)(__bridge void *)device + ivar_getOffset(ivar);
-    memset(base, 0, kKnownStructSize);
-    __block unsigned written = 0;
     unsigned fields = 0;
+    // 배치 확인을 통과한 뒤라 크기는 아는 값 중 하나다. 그 크기만큼만 지운다.
+    const size_t size = walkLimitFields(ivar_getTypeEncoding(ivar), &fields, nil);
+    if (size == 0) {
+        return 0;
+    }
+    memset(base, 0, size);
+    __block unsigned written = 0;
     walkLimitFields(ivar_getTypeEncoding(ivar), &fields, ^(const char *name, size_t nameLength, char type, size_t offset) {
         const VVMetalLimitOverride *override = findOverride(overrides, overrideCount, name, nameLength);
         const LimitEntry *limit = findLimit(name, nameLength);

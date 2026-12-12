@@ -7,7 +7,7 @@
 #        scripts/metal-bundle.sh status     설치 상태, 버전, 서명, 커널 서비스 속성 출력(sudo 불필요)
 #
 # 배포 묶음(WI-26.010, packaging/make-dist.sh)에서는 이 스크립트 옆의 VirtioMetal.bundle을 설치한다. 그때는 개발용 overlay의
-# 장치 feature 값 대신 대상 빌드(24H241), 이 드라이버가 붙어 있음, SIP 파일 시스템 보호 해제를 확인한다.
+# 장치 feature 값 대신 대상 빌드(TARGET_BUILDS), 이 드라이버가 붙어 있음, SIP 파일 시스템 보호 해제를 확인한다.
 # remove·purge는 어느 VM에서 해도 안전하므로 sudo만 확인한다(드라이버를 끈 부팅에서도 지울 수 있게).
 #
 # 시험용 VM(overlay)에서만 씁니다. /Library/GPUBundles는 SIP 파일 시스템 보호로 막혀 있어 SIP 0x203이 필요하고(MA-10, Q-18 최종),
@@ -32,8 +32,9 @@ else
     readonly DIST_MODE=0
     readonly BUNDLE_SRC="$ROOT/build/$NAME.bundle"
 fi
-# 번들이 장치를 만드는 macOS 빌드(NFR-022). 다른 빌드에서는 설치해도 장치가 생기지 않는다
-readonly TARGET_BUILD="24H241"
+# 번들이 장치를 만드는 macOS 빌드(NFR-022, REQ-128). 다른 빌드에서는 설치해도 장치가 생기지 않는다.
+# 배포 묶음에 이 스크립트만 들어가므로 값을 직접 둔다. scripts/macos-target.sh의 VV_METAL_BUILDS와 같아야 한다(make-dist.sh 확인)
+readonly TARGET_BUILDS="22H730 23J631 24H241 25G342"
 readonly GPU_BUNDLES="/Library/GPUBundles"
 readonly BUNDLE_DST="$GPU_BUNDLES/$NAME.bundle"
 # 이전 판은 /Library/GPUBundles 밖에 둔다. Metal은 MetalPluginName으로 번들 이름을 찾으므로(MA-10) 이름만 달라도 되지만,
@@ -87,7 +88,7 @@ require_test_vm() {
     if [ "$DIST_MODE" = 1 ]; then
         local build
         build="$(sw_vers -buildVersion)"
-        [ "$build" = "$TARGET_BUILD" ] || die "대상 macOS 빌드가 아닙니다($build, 대상 $TARGET_BUILD)"
+        [[ " $TARGET_BUILDS " == *" $build "* ]] || die "대상 macOS 빌드가 아닙니다($build, 대상 $TARGET_BUILDS)"
         ioreg -rw0 -c VirtioGpuDevice -l | grep -q '"VVDeviceFeatures"' \
             || die "VirtioVGA 드라이버가 붙어 있지 않습니다. VirtioVGA 패키지를 먼저 설치하고 재부팅합니다"
     else

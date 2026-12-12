@@ -7,7 +7,9 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SRC_DIR/../../.." && pwd)"
 OUT_DIR="$ROOT/build/metal-kernels"
-DEPLOYMENT_TARGET="15.0"
+# 배포 대상은 scripts/macos-target.sh 한 곳에 둔다(WI-28.005).
+. "$ROOT/scripts/macos-target.sh"
+DEPLOYMENT_TARGET="$VV_MACOS_MIN"
 KERNELS=(add_arrays matmul prefix_sum reduce_sum)
 
 mkdir -p "$OUT_DIR"

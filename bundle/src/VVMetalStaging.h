@@ -24,8 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)init NS_UNAVAILABLE;
 
-// length 바이트 이상인 버퍼. 만들지 못하면 nil이고 이유를 로그에 남긴다.
-- (nullable VVMetalStagingLease *)leaseWithLength:(NSUInteger)length;
+// length 바이트 이상인 버퍼. 만들지 못하면 nil이고 이유를 로그에 남긴다. 자동 해제를 거치지 않고 +1로 돌려준다: 부른 쪽의
+// 자동 해제 풀에 남으면 쓴 기록이 끝나도 버퍼가 풀에 돌아오지 않는다(WI-28.003, METAL-ANALYSIS MA-119).
+- (nullable VVMetalStagingLease *)leaseWithLength:(NSUInteger)length NS_RETURNS_RETAINED;
 
 @end
 
