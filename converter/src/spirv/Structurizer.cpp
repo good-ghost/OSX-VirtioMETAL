@@ -5,6 +5,7 @@
 #include "spirv/CfgRewrite.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -55,6 +56,8 @@ private:
     void structureSwitch(uint32_t header);
     uint32_t innermostLoop(uint32_t block);
     uint32_t selectionMerge(uint32_t header, uint32_t loop);
+    uint32_t mergeWithinIteration(uint32_t header, uint32_t loop);
+    bool reentersSelection(const Analysis &a, uint32_t header, uint32_t merge) const;
     // 흐름 분석은 흐름이 바뀔 때만 다시 한다(인라인한 큰 셰이더에서 분기 블록마다 다시 하면 너무 느림, WI-17.001).
     const Analysis &current();
     const std::set<uint32_t> &bodyOf(uint32_t header);
@@ -271,6 +274,79 @@ void Structurizer::checkSelectionExits(const Analysis &a, uint32_t header, uint3
     }
 }
 
+// 합류 블록에서 나간 흐름이 이번 선택 구문의 다른 블록으로 다시 들어가는지. `if (a) { if (b) break; } 나머지`에서 b를 보는 블록은
+// 다음 반복까지 치면 모든 길이 지나므로 직후 후지배자가 되지만, 나머지로 이어지므로 합류 블록이 아니다(WI-29.010b, MPSImage traceEdges_lines).
+bool Structurizer::reentersSelection(const Analysis &a, uint32_t header, uint32_t merge) const
+{
+    if (!a.dominates(header, merge)) {
+        return false;
+    }
+    for (uint32_t x : a.dominated(merge)) {
+        for (uint32_t s : a.successors[x]) {
+            if (s != header && a.dominates(header, s) && !a.dominates(merge, s)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// 반복 한 번 안에서 두 갈래가 만나는 블록: 반복문 머리로 돌아가는 간선과 밖으로 나가는 간선(break)을 빼고, continue 블록까지 가는
+// 모든 길이 지나는 첫 블록이다.
+uint32_t Structurizer::mergeWithinIteration(uint32_t header, uint32_t loop)
+{
+    const Analysis &a = current();
+    const std::set<uint32_t> &body = bodyOf(loop);
+    const uint32_t last = mStructure.at(loop).continueBlock;
+    std::map<uint32_t, std::set<uint32_t>> after;  // 블록 → continue 블록까지 꼭 지나는 블록(자신 포함)
+    after[last] = {last};
+    // rpo의 거꾸로 순서면 안쪽 반복문을 빼고 한 번에 끝난다. 안쪽 반복문 때문에 값이 줄지 않을 때까지 되풀이한다.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = a.rpo.rbegin(); it != a.rpo.rend(); ++it) {
+            const uint32_t b = *it;
+            if (b == last || body.count(b) == 0) {
+                continue;
+            }
+            std::set<uint32_t> common;
+            bool any = false;
+            for (uint32_t s : a.successors[b]) {
+                const auto found = after.find(s);
+                if (s == loop || found == after.end()) {
+                    continue;
+                }
+                if (!any) {
+                    common = found->second;
+                    any = true;
+                } else {
+                    std::set<uint32_t> both;
+                    std::set_intersection(common.begin(), common.end(), found->second.begin(), found->second.end(),
+                                          std::inserter(both, both.begin()));
+                    common = both;
+                }
+            }
+            if (any) {
+                common.insert(b);
+                if (after[b] != common) {
+                    after[b] = common;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // 후보 가운데 header에서 가장 가까운 것은 자기 뒤로 지나는 블록이 가장 많은 것이다.
+    uint32_t merge = kNone;
+    for (uint32_t candidate : after[header]) {
+        if (candidate != header && (merge == kNone || after[candidate].size() > after[merge].size())) {
+            merge = candidate;
+        }
+    }
+    if (merge == kNone) {
+        cfg::fail("selection whose branches do not meet again within a loop iteration");
+    }
+    return merge;
+}
+
 // 조건문·switch 머리의 합류 블록: 직후 후지배자. 반복문 밖으로 나가면 break를 모으도록 요청한다. 이미 다른 구문이 쓰거나
 // 머리가 지배하지 않는 블록이면 전달 블록을 끼워 넣는다.
 uint32_t Structurizer::selectionMerge(uint32_t header, uint32_t loop)
@@ -282,6 +358,9 @@ uint32_t Structurizer::selectionMerge(uint32_t header, uint32_t loop)
     }
     if (loop != kNone && bodyOf(loop).count(merge) == 0) {
         requestCollectBreaks(loop, "selection inside a loop that leaves the loop");
+    }
+    if (loop != kNone && reentersSelection(a, header, merge)) {
+        merge = mergeWithinIteration(header, loop);
     }
     if (mUsedAsMerge.count(merge) != 0 || !a.dominates(header, merge)) {
         std::vector<uint32_t> from;

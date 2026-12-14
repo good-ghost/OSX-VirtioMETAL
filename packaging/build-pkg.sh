@@ -9,6 +9,7 @@
 #       uninstall.sh                제거
 #       metal-ws.sh                 WindowServer Metal 합성(시험 기능) 켬 조건 전환(WI-25.001)
 #       metal-apps.sh               Finder로 연 앱의 Metal 허용 목록 관리(WI-27.004)
+#       display-modes.sh            HiDPI 설정이 켜져 있어도 1:1 해상도를 모두 보이기(WI-29.012)
 #       LICENSE, THIRD-PARTY-NOTICES.txt  이 프로젝트의 MIT 라이선스와 제3자 고지 모음(scripts/make-notices.sh)
 #       vvstat                      상태 조회 도구
 #       VirtioVGA Dynamic Resize.app 창 크기 자동 전환 에이전트(로그인 항목에 이 이름으로 보임, WI-25.004)
@@ -37,6 +38,13 @@ grep -q "^readonly WS_BUILDS=(${VV_METAL_WS_BUILDS})$" "$ROOT/packaging/metal-ws
     exit 1
 }
 
+# 켬 조건 시험 표시 경로도 번들 헤더와 같아야 한다(WI-29.001).
+marker=$(sed -nE 's/^#define VV_METAL_WS_TEST_MARKER_PATH "(.*)"$/\1/p' "$ROOT/bundle/src/VVMetalBuilds.h")
+grep -q "^readonly TEST_MARKER=$marker\$" "$ROOT/packaging/metal-ws.sh" || {
+    print -u2 "packaging/metal-ws.sh의 TEST_MARKER가 bundle/src/VVMetalBuilds.h의 VV_METAL_WS_TEST_MARKER_PATH($marker)와 다릅니다"
+    exit 1
+}
+
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/kext/Info.plist")
 readonly VERSION=$version
 readonly COMPONENT="$PKG_DIR/VirtioVGA-component.pkg"
@@ -56,6 +64,7 @@ install -m 755 "$ROOT/packaging/opencore-setup.sh" "$SUPPORT/opencore-setup.sh"
 install -m 755 "$ROOT/packaging/uninstall.sh" "$SUPPORT/uninstall.sh"
 install -m 755 "$ROOT/packaging/metal-ws.sh" "$SUPPORT/metal-ws.sh"
 install -m 755 "$ROOT/packaging/metal-apps.sh" "$SUPPORT/metal-apps.sh"
+install -m 755 "$ROOT/packaging/display-modes.sh" "$SUPPORT/display-modes.sh"
 "$ROOT/prefpane/build.sh"
 ditto --norsrc --noextattr "$ROOT/build/VirtioVGA.prefPane" "$STAGE/Library/PreferencePanes/VirtioVGA.prefPane"
 # 라이선스와 고지 모음(prefpane/build.sh가 만든 것)

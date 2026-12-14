@@ -1,36 +1,41 @@
-# Metal compute guide
+# Metal guide
 
 English | [한국어](METAL.md)
 
 | Item | Details |
 | ---- | ------- |
-| Status | Testing stage. Runs compute kernels in allowed processes. WindowServer compositing is an experimental feature, off by default (§8). Installed only on test VMs (SIP 0x203) |
-| Version | kext and bundle 0.14.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5). 0.13.0 adds atomics and SIMD-group functions, an allow list for apps opened from Finder, and depth textures, gradient sampling and 8/16-bit writes. 0.14.0 adds support for macOS 13, 14 and 26) |
-| Verified environment | macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` and 26.7.3 `25G342` x86_64 guests (0.14.0), QEMU 10.0.13, virglrenderer 1.1.0, host AMD Radeon (RADV GFX1151) |
+| Status | Testing stage. Runs compute kernels and basic rendering in allowed processes. WindowServer compositing is an experimental feature, off by default (§8). Installed only on test VMs (SIP 0x203) |
+| Version | kext and bundle 0.15.0 (§1 to §7 cover 0.10.0 (M7), §8 from 0.11.0. 0.12.0 adds performance improvements (buffer memory reuse, skipping IOSurface uploads) and the measurement switch (§5). 0.13.0 adds atomics and SIMD-group functions, an allow list for apps opened from Finder, and depth textures, gradient sampling and 8/16-bit writes. 0.14.0 adds support for macOS 13, 14 and 26. 0.15.0 allows compositing on 13 and 14, fixes its mapping failures and improves compatibility for allowed apps) |
+| Verified environment | macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` and 26.7.3 `25G342` x86_64 guests (0.15.0), QEMU 10.0.13, virglrenderer 1.1.0, host AMD Radeon (RADV GFX1151) |
 | Design and evidence | [METAL-DESIGN.en.md](METAL-DESIGN.en.md), METAL-ANALYSIS.en.md |
 
-This lets programs in the macOS guest run compute kernels on the host GPU through the Metal API. The bundle `VirtioMetal.bundle` creates a Metal device, converts Metal shaders (AIR) to SPIR-V and runs them on [guest Vulkan (Venus)](VULKAN.en.md). What is offered to allowed apps is compute. 0.11.0 also contains render pipelines, textures and IOSurfaces for WindowServer compositing, but they serve the experimental feature that is off by default (§8). When it is off, the desktop is drawn by the 2D framebuffer as in 0.9.3.
+This lets programs in the macOS guest use the host GPU through the Metal API. The bundle `VirtioMetal.bundle` creates a Metal device, converts Metal shaders (AIR) to SPIR-V and runs them on [guest Vulkan (Venus)](VULKAN.en.md). The focus is compute, and allowed apps can also use the render pipelines, textures and IOSurfaces added in 0.11.0. WindowServer drawing the screen with this device is an experimental feature that is off by default (§8). When it is off, the desktop is drawn by the 2D framebuffer as in 0.9.3.
 
 ## 1. What works
 
 | Metal feature | Support |
 | ------------- | ------- |
-| Device | One device (`Virtio GPU`) in `MTLCreateSystemDefaultDevice` and `MTLCopyAllDevices`. Visible only in allowed processes (§3) |
+| Device | One device (`Virtio GPU`) in `MTLCreateSystemDefaultDevice` and `MTLCopyAllDevices`. Visible only in allowed processes (§3). For command-line programs on 13 and 14 see §4 |
 | Buffers | `newBufferWithLength:`, `newBufferWithBytes:`. Storage modes Shared, Managed and Private (Private only without initial data). The maximum length is `maxBufferLength` (depends on the host; a little over 4 GB in the verified environment) |
 | Command queues and command buffers | Multiple queues, `commit`, `waitUntilCompleted`, completion handlers, status and errors |
-| Blit encoder | Buffer copy (`copyFromBuffer:`) and fill (`fillBuffer:`) |
-| Compute encoder | `setComputePipelineState:`, `setBuffer:offset:atIndex:`, `setBytes:` (4 KiB or less), `setThreadgroupMemoryLength:atIndex:`, `dispatchThreadgroups:`, `dispatchThreads:` (only when the grid divides evenly by the threadgroup size) |
+| Blit encoder | Buffer copy and fill, copies between buffers and textures, mipmap generation |
+| Compute encoder | `setComputePipelineState:`, `setBuffer:offset:atIndex:`, `setBytes:` (4 KiB or less), `setThreadgroupMemoryLength:atIndex:`, `dispatchThreadgroups:`, `dispatchThreads:` (grids that do not divide evenly from 0.15.0), indirect dispatch (0.15.0) |
 | Libraries | `newLibraryWithSource:` (Metal compiler) and metallibs (`newLibraryWithData:`, `URL`, `File`, the default library). A metallib's format is checked before it reaches Metal, and an invalid file ends with `nil` and `MTLLibraryErrorDomain` 1 |
+| Textures and samplers | 1D, 2D, 3D, 2D array and cube textures; sampling, reads and writes. No BC compressed formats |
+| Rendering | Vertex and fragment pipelines, color and depth attachments, indirect draws and depth bias (0.15.0). No MSAA |
+| Synchronization and memory | Shared events and fences (0.15.0), heaps (automatic placement only, 0.15.0) |
+| System frameworks | What was tested of MPS (blur, matrix multiplication and others), MPSGraph (0.15.0), Core Image filters and MetalKit texture loading (MA-134, 137) |
 | Compute pipelines | `newComputePipelineStateWithFunction:error:`. A kernel that cannot be converted ends with `nil` and an error that states the reason |
 
-What a kernel can use (converter scope, [METAL-DESIGN](METAL-DESIGN.en.md) §5.2 and §5.3):
+What a shader can use (converter scope, [METAL-DESIGN](METAL-DESIGN.en.md) §5.2 to §5.10):
 
-- Arithmetic, bitwise operations and comparisons on 32-bit and 64-bit integers and 32-bit floats, vectors of 32-bit elements
-- Structured `if`, `for` and `while`
-- 4-byte reads and writes of `device`, `constant` and `threadgroup` memory, `threadgroup_barrier`
-- The built-in variables `thread_position_in_grid`, `thread_position_in_threadgroup`, `threadgroup_position_in_grid` and `threads_per_threadgroup`
+- Arithmetic, bitwise operations, comparisons and conversions on 32-bit and 64-bit integers, 32-bit floats, 8/16-bit integers and `half`, and their vectors
+- Math functions such as `sqrt`, `pow`, `exp`, `sin` and `atan2`
+- `if`, `for`, `while` and `switch`, function calls (including `noinline`), constant arrays inside shaders
+- Reads and writes of `device`, `constant` and `threadgroup` memory, `threadgroup_barrier`, 32-bit atomics, SIMD-group and quad functions
+- The built-in variables for positions and sizes of the grid, threadgroups and SIMD groups
 
-Anything else fails at pipeline creation. For example, `sqrt` ends with `call to air.fast_sqrt.f32 is not supported`. The tested reference kernels are `add_arrays`, `matmul`, `prefix_sum` and `reduce_sum` in `tests/metal/kernels/`.
+What each version added and what is not accepted is in §4 "Shader scope". Using an unsupported feature makes pipeline creation end with `nil` and an error that states the reason. The reference kernels compared with CPU values are `add_arrays`, `matmul`, `prefix_sum` and `reduce_sum` in `tests/metal/kernels/`.
 
 ## 2. Turning it on
 
@@ -39,7 +44,7 @@ The installation details are in [INSTALL.en.md](INSTALL.en.md) §10. Only the or
 1. **Prepare a test VM.** Use a qcow2 overlay based on the original disk. The bundle is loaded into almost every GUI process (METAL-ANALYSIS MA-16), so a defect can spread to the whole system.
 2. **Change SIP to 0x203** (OpenCore `csr-active-config` `03020000`). Metal looks for bundles only in `/Library/GPUBundles` and `/System/Library/Extensions`, and SIP's file system protection blocks `/Library/GPUBundles` (MA-10). AMFI stays on.
 3. **Add `vvideo_3d=1 vvideo_metal=1` to boot-args** ([INSTALL.en.md](INSTALL.en.md) §5.1). The kernel publishes the Metal service only when both are present.
-4. **Install kext 0.10.0 and the bundle.** Build the bundle with `scripts/build-bundle.sh release` and install it with `sudo scripts/metal-bundle.sh install`. The build needs Mesa Venus ([VULKAN.en.md](VULKAN.en.md) §3) and LLVM (`converter/llvm/build-llvm.sh`) first.
+4. **Install the kext and the bundle of the same version.** Build the bundle with `scripts/build-bundle.sh release` and install it with `sudo scripts/metal-bundle.sh install`. The build needs Mesa Venus ([VULKAN.en.md](VULKAN.en.md) §3) and LLVM (`converter/llvm/build-llvm.sh`) first.
 5. **Reboot.**
 6. **Check.** `scripts/metal-bundle.sh status` shows `MetalPluginName = VirtioMetal`, and a program run as in §3 below sees one device.
 
@@ -70,20 +75,20 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 | Item | Details |
 | ---- | ------- |
 | Allowed processes only | Only processes started with `VVMETAL_ENABLE=1` and apps on the allow list (0.13.0) see the device. WindowServer and ordinary apps run without a Metal device (still no Sequoia wallpaper or transparency effects) |
-| Compute only | No render pipelines, textures, samplers, indirect commands, function tables or raytracing. Their creation methods return `nil` |
+| Missing features | MSAA, argument buffers, indirect command buffers, tessellation, mesh shaders, parallel render encoders, function tables, raytracing, counters, BC compressed textures, cube arrays and texture buffers, `Depth24Unorm_Stencil8`, line fill mode, depth clamp and occlusion queries are missing. Creation methods return `nil` or an error, and encoder commands end the command buffer with an error. Shared events, fences, indirect draw and dispatch and depth bias work from 0.15.0 |
 | Feature queries | `supportsFamily:` answers `NO` for every family. Programs that choose features by family may not use the device |
-| Shader scope | Anything outside the scope in §1 (math functions, `half`, `char`, `short`, unaligned access, 64-bit atomics, imageblocks and so on) is a pipeline creation error. From 0.13.0, 32-bit integer atomics and floating-point atomic add and subtract on device and threadgroup memory, `threadgroup` variables declared inside kernels, SIMD-group and quad functions (reductions, scans, shuffles, votes, SIMD barrier) with their built-in arguments, 8- and 16-bit writes to buffers (`uchar`, `half` and so on), compare sampling, sampling and reads of depth textures (`depth2d`), and gradient sampling (`gradient2d`) are accepted. Framebuffer fetch (reading `[[color(n)]]`) is not accepted (an Apple GPU family feature that x86 apps do not use) |
+| Shader scope | Anything outside the scope in §1 (argument buffers, cube arrays, cube texture reads and writes, function tables, 64-bit atomics, imageblocks and so on) is a pipeline creation error. From 0.13.0, 32-bit integer atomics and floating-point atomic add and subtract on device and threadgroup memory, `threadgroup` variables declared inside kernels, SIMD-group and quad functions (reductions, scans, shuffles, votes, SIMD barrier) with their built-in arguments, 8- and 16-bit writes to buffers (`uchar`, `half` and so on), compare sampling, sampling and reads of depth textures (`depth2d`), and gradient sampling (`gradient2d`) are accepted. From 0.15.0, sampling, reading and writing 2D array, cube and 3D textures, `gather`, constant arrays in shaders, pointers that refer to different buffers per condition, bit counting, `sincos`, `tanh` and similar functions, the `[[depth]]` output of fragment functions, and linked functions (`linkedFunctions`) of compute pipelines are accepted. The 11 MPSGraph and MPS operations tested, including addition, matrix multiplication, convolution and softmax, work (MA-137). Framebuffer fetch (reading `[[color(n)]]`) is not accepted (an Apple GPU family feature that x86 apps do not use) |
 | SIMD width | If the device can fix the subgroup size, compute pipelines run with a SIMD width of 32 and `threadExecutionWidth` is 32 (up to 0.12.0 it was the device default of 64). On devices that cannot fix it, the device default applies |
 | Floating-point atomics | The device has no floating-point atomic extension, so they are handled with a compare-exchange loop. Many threads adding to the same address is slow (2^20 threads adding to one address take about 1.6 seconds, close to the host GPU 2-second limit). Spreading over addresses is close to integer speed |
-| Non-uniform threadgroups | `dispatchThreads:` works only when the grid divides evenly by the threadgroup size. Otherwise the command buffer ends with an error |
-| Reflection | Pipeline reflection is not created (`nil`) |
-| Validation layer | Turning on the validation layer with `MTL_DEBUG_LAYER=1` drops the device from the list (MA-39, MU-17, cause not investigated) |
+| Reflection | From 0.15.0, compute and render pipelines report argument names, indexes, types and struct fields. Buffers used by the vertex descriptor (`[[stage_in]]`) are not listed, and types that cannot be told from the name, such as enums, are `MTLDataTypeNone` (MA-136) |
+| Validation layer | API validation (`MTL_DEBUG_LAYER=1`) works from 0.15.0 (MA-138). With it on, the layer aborts apps that use `read_write` textures, linked functions, or `R8Unorm_sRGB` and `RG8Unorm_sRGB` textures. Shader validation (`MTL_SHADER_VALIDATION=1`) is not supported and drops the device from the list |
 | Long GPU jobs | A job over the host GPU time limit (about 2 seconds, [VULKAN.en.md](VULKAN.en.md) §1.1, T-15) ends as a success with wrong results, and the next command buffer ends with `MTLCommandBufferErrorDeviceRemoved`. Each time one zombie context stays in the kernel and is reclaimed at device reset (MA-43) |
 | Corrupted shaders | A corrupted metallib whose hash was recomputed can end the process inside macOS LLVM's bitcode reader (64 of 1000, MA-47). If LLVM hangs and grows its memory, the bundle's conversion guard ends the process after 5 seconds or 2 GB of growth and writes a fault log. Other processes and the system are not affected |
 | Device reset | When the device is reset (for example with `scripts/vvctl.sh reset`), a Metal process working at that moment may end (MA-46). New processes work normally |
 | Fixed OS builds | No device is created on macOS other than the supported builds (`22H730`, `23J631`, `24H241`, `25G342`). After a macOS update the private interfaces must be checked again (NFR-022) |
-| Default device on 13 and 14 | In command-line programs that do not link AppKit/CoreGraphics, `MTLCreateSystemDefaultDevice` returns `nil`. Pick the device from `MTLCopyAllDevices` (regular GUI apps are not affected, MA-125) |
+| Default device on 13 and 14 | In command-line programs where CoreGraphics is not loaded, `MTLCreateSystemDefaultDevice` returns `nil` (a condition in Apple's documentation). Link CoreGraphics or pick the device from `MTLCopyAllDevices` (regular GUI apps are not affected, MA-125, 140) |
 | Memory release cost | As with Vulkan, releasing mapped memory can stall the device for about 100 ms (T-12). The bundle avoids most of it by reusing the memory of Shared and Managed buffers (32 MiB or smaller) instead of releasing it (idle memory cap 64 MiB, WI-26.004), but larger buffers or memory over the cap still stall |
+| App memory with the switch on | With WindowServer compositing on, after moving between large resolutions such as 2560×1600 several times, allowed apps may get `nil` for Shared and Managed buffers of about 64 MiB in total for about a minute. Normally an app can use up to 128 MiB (0.15.0, MA-132, 135) |
 
 ## 5. Diagnostics
 
@@ -130,11 +135,11 @@ From 0.11.0, macOS screen compositing (WindowServer) can draw the screen with th
 
 | Item | Details |
 | ---- | ------- |
-| What works | Login, desktop, windows and text, moving windows, Dock, menus, dialogs, changing resolution (including HiDPI), waking from sleep, logging out and in |
-| What does not | Transparency effects such as the Dock background blur and the menu bar background (there is no display pipe, so they cannot be implemented this way, METAL-DESIGN §10.6). |
-| Performance | Idle WindowServer CPU is similar, 0.9% on and 0.7% off (MA-96). It is not faster |
+| What works | Login, desktop, windows and text, moving windows, Dock, menus, dialogs, changing resolution (including HiDPI), waking from display sleep, logging out and in |
+| What does not | Transparency effects such as the Dock background blur and the menu bar background (there is no display pipe, so they cannot be implemented this way, METAL-DESIGN §10.6). 10-bit video does not appear either, but this looks like a macOS limit that is the same with the switch on or off ([INSTALL](INSTALL.en.md#supported-macos-builds)) |
+| Performance | Idle WindowServer CPU is similar, 0.9% on and 0.7% off (MA-96). It is not faster. 0.15.0 removes the mapping failures on resolution changes and shortens the time the screen stalls (on 15, 22.9 s → 2 to 3 s in total for 40 switches, MA-132) |
 | Prerequisites | Bundle installed as in §2 (SIP 0x203), boot-args `vvideo_3d=1 vvideo_metal=1` |
-| Risks | Turning it on adds `amfi_get_out_of_my_way=1` to boot-args, which **turns off code signing checks (AMFI) system-wide**. If a device reset happens, WindowServer restarts and the login session ends (MA-97). Only OS build `24H241` is supported |
+| Risks | Turning it on adds `amfi_get_out_of_my_way=1` to boot-args, which **turns off code signing checks (AMFI) system-wide**. If a device reset happens, WindowServer restarts and the login session ends (MA-97). Through 0.14.0 it can be turned on only on OS build `24H241`; `22H730` and `23J631` are added from 0.15.0. `25G342` (26) is not allowed because WindowServer crashes with it on (MA-130, MA-142) |
 
 ### 8.1 Turning it on and off
 

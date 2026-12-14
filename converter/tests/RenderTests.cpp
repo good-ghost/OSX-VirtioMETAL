@@ -41,7 +41,7 @@ Converted convert(const std::string &function, const std::vector<std::string> *l
             names.push_back(name.c_str());
         }
     }
-    const vvair2spv_options options = {link != nullptr ? 1 : 0, names.data(), names.size()};
+    const vvair2spv_options options = {link != nullptr ? 1 : 0, names.data(), names.size(), nullptr, 0};
     vvair2spv_result result;
     Converted out;
     out.status = vvair2spv_convert_function(bitcode.data(), bitcode.size(), function.c_str(), &options, &result);

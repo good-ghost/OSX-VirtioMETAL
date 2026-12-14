@@ -4,7 +4,7 @@
 // 주 디스플레이의 모드 목록(HiDPI 포함)을 차례로 돌며 바꾸고, 바뀐 뒤 현재 모드가 요청과 같은지 확인한다.
 // 끝나면 시작할 때의 모드로 되돌린다. 실패 수가 0이 아니거나 시작 모드로 돌아가지 못하면 종료 코드 1.
 //
-// 되돌리기(WI-24.002, METAL-ANALYSIS MA-95): macOS는 EDID 기본 타이밍(QEMU 창 크기에 따라 바뀜)보다 큰 모드를 HiDPI로만
+// 되돌리기(WI-24.002, METAL-ANALYSIS MA-95·139): macOS HiDPI 설정이 켜져 있으면 macOS는 EDID 기본 타이밍(QEMU 창 크기에 따라 바뀜)보다 큰 모드를 HiDPI로만
 // 목록에 올린다. 시작 모드가 목록에 없는 1:1 모드면 되돌리기 요청은 성공으로 끝나도 화면이 바뀌지 않는다. 그래서 되돌린 뒤
 // 실제 모드를 확인하고, 다르면 그렇게 알리고 다시 맞추는 방법(QEMU 창 크기 조정이나 재부팅)을 출력한다.
 import CoreGraphics
@@ -87,7 +87,7 @@ if backToStart {
     let now = afterRestore.map(describe) ?? "unknown"
     let listed = allModes.contains { key($0) == key(original) }
     print("restore \(describe(original)) -> MISMATCH now \(now)" +
-          (listed ? "" : " (start mode is not in the mode list: macOS offers it only as HiDPI now; resize the QEMU window or reboot)"))
+          (listed ? "" : " (start mode is not in the mode list: macOS offers it only as HiDPI now; run display-modes.sh on and reboot, or resize the QEMU window)"))
 }
 print("failures=\(failures)")
 exit(failures == 0 && backToStart ? 0 : 1)

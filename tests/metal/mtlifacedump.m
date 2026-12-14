@@ -36,7 +36,10 @@ static const char *const kProtocols[] = {"MTLDevice",
                                          "MTLLibrary",
                                          "MTLFunction",
                                          "MTLEvent",
-                                         "MTLSharedEvent"};
+                                         "MTLSharedEvent",
+                                         // WI-29.004: 힙(26 WindowServer·MPS)
+                                         "MTLHeap",
+                                         "MTLHeapSPI"};
 
 static NSString *sysctlString(const char *name)
 {

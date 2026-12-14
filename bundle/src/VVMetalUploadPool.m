@@ -1,6 +1,8 @@
 // setBytes:length:atIndex:용 업로드 버퍼 풀 (WI-11.007).
 #import "VVMetalUploadPool.h"
 
+#import "VVMetalWindowUse.h"
+
 #import <os/lock.h>
 #include <string.h>
 
@@ -105,6 +107,7 @@ long VVMetalIdleUploadChunkCount(void)
             os_log_error(VVMetalLog(), "upload pool: cannot create a %d-byte buffer", VVMetalUploadChunkLength);
             return nil;
         }
+        VVMetalWindowUseSetKind((__bridge const void *)buffer, VVMetalWindowUpload);
     }
     return [[VVMetalUploadChunk alloc] initWithPool:self buffer:buffer];
 }

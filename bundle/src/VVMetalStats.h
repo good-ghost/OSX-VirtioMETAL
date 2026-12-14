@@ -21,6 +21,7 @@ typedef NS_ENUM(NSUInteger, VVMetalCounter) {
 };
 
 void VVMetalCount(VVMetalCounter counter);
+uint64_t VVMetalCounterValue(VVMetalCounter counter);
 
 // 장치를 처음 만든 뒤 부른다. 주기 요약과 종료 요약을 한 번만 설정한다.
 void VVMetalStatsStart(void);

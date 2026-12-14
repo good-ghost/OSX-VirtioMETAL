@@ -9,6 +9,8 @@
 //   air.render_target 뒤 i32 첨부 번호와 i32 이중 소스 번호
 #include "air/AirReader.hpp"
 
+#include <set>
+#include <algorithm>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -53,7 +55,7 @@ std::string describe(const llvm::Value *value)
 
 class Reader {
 public:
-    Reader(ir::Module &module, std::string &error) : mModule(module), mError(error) {}
+    Reader(ir::Module &module, const llvm::DataLayout &layout, std::string &error) : mModule(module), mLayout(layout), mError(error) {}
 
     ir::TypeId type(llvm::Type *type);
     bool readFunction(llvm::Function &function, ir::Function &out);
@@ -69,6 +71,7 @@ private:
     uint32_t blockIndex(const llvm::BasicBlock *block) const { return mBlockIndex.at(block); }
 
     ir::Module &mModule;
+    const llvm::DataLayout &mLayout;
     std::string &mError;
     std::map<const llvm::Value *, uint32_t> mInstructionIndex;
     std::map<const llvm::BasicBlock *, uint32_t> mBlockIndex;
@@ -140,11 +143,28 @@ uint32_t Reader::constant(llvm::Constant *c)
         mConstantIndex[c] = static_cast<uint32_t>(mModule.constants.size());  // 초기값이 자신을 가리켜도 끝나게 먼저 등록
         mModule.constants.push_back(out);
         const uint32_t index = static_cast<uint32_t>(mModule.constants.size() - 1);
-        if (global->isConstant() && global->hasInitializer()) {
+        // 상수 주소 공간의 전역은 const 표시가 없어도 셰이더가 쓸 수 없다(MPSNDArray의 특수화된 속성 값, MA-137).
+        constexpr unsigned kConstantAddressSpace = 2;
+        if ((global->isConstant() || global->getAddressSpace() == kConstantAddressSpace) && global->hasInitializer()) {
             const uint32_t initializer = constant(global->getInitializer());
             mModule.constants[index].elements.push_back(initializer);
         }
         return index;
+    } else if (auto *expression = llvm::dyn_cast<llvm::ConstantExpr>(c);
+               expression != nullptr && expression->getOpcode() == llvm::Instruction::GetElementPtr) {
+        // 전역 변수 안의 정해진 자리(상수 배열의 원소 등, WI-29.010b): Global에 바이트 오프셋을 둔다
+        llvm::APInt offset(mLayout.getIndexTypeSizeInBits(c->getType()), 0);
+        auto *global = llvm::dyn_cast<llvm::GlobalVariable>(expression->stripAndAccumulateConstantOffsets(mLayout, offset, true));
+        if (global != nullptr && !offset.isNegative()) {
+            const uint32_t base = constant(global);
+            out = mModule.constants[base];
+            out.type = type(c->getType());
+            out.baseGlobal = base;
+            out.intBits = offset.getZExtValue();
+        } else {
+            out.kind = ir::ConstantKind::Unsupported;
+            out.text = describe(c);
+        }
     } else if (llvm::isa<llvm::ConstantPointerNull>(c)) {
         out.kind = ir::ConstantKind::Null;
     } else if (llvm::isa<llvm::PoisonValue>(c)) {
@@ -424,6 +444,50 @@ std::optional<uint32_t> asUint(const llvm::MDOperand &operand)
     return std::nullopt;
 }
 
+// 중첩과 필드 수의 상한. 메타데이터가 망가졌거나 서로를 가리켜도 끝나게 한다(NFR-019).
+constexpr uint32_t kMaxStructDepth = 16;
+constexpr size_t kMaxStructMembers = 4096;
+
+// air.struct_type_info: 필드마다 {i32 offset, i32 size, i32 배열 길이(0이면 배열 아님), !"형식", !"이름"}이 이어지고, 필드가 구조체면
+// 그 앞에 !"air.struct_type_info", !안쪽 목록이 온다(MA-136). 인자 정보(reflection)에만 쓰므로 모양이 다르면 거기까지만 읽는다.
+void readStructMembers(const llvm::MDNode *node, uint32_t parent, uint32_t depth, std::vector<ir::StructMember> &out)
+{
+    constexpr unsigned kFieldOperands = 5;
+    if (node == nullptr || depth >= kMaxStructDepth) {
+        return;
+    }
+    for (unsigned i = 0; i + kFieldOperands <= node->getNumOperands() && out.size() < kMaxStructMembers;) {
+        const llvm::MDNode *inner = nullptr;
+        const llvm::MDString *key = asString(node->getOperand(i));
+        if (key != nullptr) {
+            if (key->getString() != "air.struct_type_info" || i + 2 + kFieldOperands > node->getNumOperands()) {
+                return;
+            }
+            inner = llvm::dyn_cast_or_null<llvm::MDNode>(node->getOperand(i + 1).get());
+            i += 2;
+        }
+        const std::optional<uint32_t> offset = asUint(node->getOperand(i)), size = asUint(node->getOperand(i + 1)),
+                                      length = asUint(node->getOperand(i + 2));
+        const llvm::MDString *typeName = asString(node->getOperand(i + 3)), *name = asString(node->getOperand(i + 4));
+        if (!offset || !size || !length || typeName == nullptr || name == nullptr) {
+            return;
+        }
+        ir::StructMember member;
+        member.name = name->getString().str();
+        member.typeName = typeName->getString().str();
+        member.offset = *offset;
+        member.size = *size;
+        member.arrayLength = *length;
+        member.parent = parent;
+        i += kFieldOperands;
+        member.isStruct = inner != nullptr;
+        out.push_back(member);
+        if (inner != nullptr) {
+            readStructMembers(inner, static_cast<uint32_t>(out.size()), depth + 1, out);
+        }
+    }
+}
+
 bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
 {
     // !{ptr @f, !{출력(없음)}, !{인자...}}
@@ -463,6 +527,10 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
             arg.role = ir::ArgumentRole::ThreadgroupPositionInGrid;
         } else if (role == "air.threadgroups_per_grid") {
             arg.role = ir::ArgumentRole::ThreadgroupsPerGrid;
+        } else if (role == "air.threads_per_grid") {
+            arg.role = ir::ArgumentRole::ThreadsPerGrid;
+        } else if (role == "air.dispatch_threads_per_threadgroup") {
+            arg.role = ir::ArgumentRole::DispatchThreadsPerThreadgroup;
         } else if (role == "air.thread_index_in_threadgroup") {
             arg.role = ir::ArgumentRole::ThreadIndexInThreadgroup;
         } else if (role == "air.thread_index_in_simdgroup") {
@@ -554,6 +622,9 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
                 arg.argTypeAlign = asUint(node->getOperand(i + 1)).value_or(0);
             } else if (key == "air.buffer_size" && hasNext) {
                 arg.bufferSize = asUint(node->getOperand(i + 1));
+            } else if (key == "air.struct_type_info" && hasNext) {
+                readStructMembers(llvm::dyn_cast_or_null<llvm::MDNode>(node->getOperand(i + 1).get()), ir::StructMember::kTopLevel, 0,
+                                  arg.members);
             } else if (key == "air.arg_type_name" && hasNext) {
                 if (const llvm::MDString *name = asString(node->getOperand(i + 1))) {
                     arg.argTypeName = name->getString().str();
@@ -594,6 +665,8 @@ bool Reader::readOutputMetadata(const llvm::MDNode *entry)
             }
         } else if (role == "air.point_size") {
             output.role = ir::OutputRole::PointSize;
+        } else if (role == "air.depth") {
+            output.role = ir::OutputRole::Depth;
         } else if (role == "air.render_target") {
             const std::optional<uint32_t> target = node->getNumOperands() > 1 ? asUint(node->getOperand(1)) : std::nullopt;
             const std::optional<uint32_t> index = node->getNumOperands() > 2 ? asUint(node->getOperand(2)) : std::nullopt;
@@ -630,16 +703,14 @@ void (*afterLlvmParse)() = nullptr;
 
 namespace {
 
-// 진입 함수를 찾아 읽는다. graphics면 정점·조각 목록도 찾는다.
-ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bool graphics)
+// 비트코드를 파싱하고 검증한다. 실패하면 nullptr과 이유.
+std::unique_ptr<llvm::Module> parseModule(BitcodeSpan bitcode, llvm::LLVMContext &context, std::string &error)
 {
-    ReadResult result;
-    llvm::LLVMContext context;
     const llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data), bitcode.size);
     llvm::Expected<std::unique_ptr<llvm::Module>> parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "air"), context);
     if (!parsed) {
-        result.error = "cannot read bitcode: " + llvm::toString(parsed.takeError());
-        return result;
+        error = "cannot read bitcode: " + llvm::toString(parsed.takeError());
+        return nullptr;
     }
     // 비트코드 리더는 형식만 확인하므로 망가진 입력에서 규칙을 어긴 IR(phi가 선행 블록이 아닌 블록을 가리킴, 진입 블록으로
     // 가는 분기 등)이 나올 수 있다. 그대로 옮기면 잘못된 SPIR-V가 된다(WI-12.007 무작위 입력 시험에서 확인, REQ-101).
@@ -648,13 +719,114 @@ ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bo
     llvm::raw_string_ostream verifyStream(verifyErrors);
     if (llvm::verifyModule(**parsed, &verifyStream)) {
         verifyStream.flush();
-        result.error = "bitcode is not valid LLVM IR: " + verifyErrors.substr(0, verifyErrors.find('\n'));
+        error = "bitcode is not valid LLVM IR: " + verifyErrors.substr(0, verifyErrors.find('\n'));
+        return nullptr;
+    }
+    return std::move(*parsed);
+}
+
+// 특수화하지 않은 함수 상수를 쓰면 그 수.
+unsigned functionConstantCount(const llvm::Module &module)
+{
+    const llvm::NamedMDNode *constants = module.getNamedMetadata("air.function_constants");
+    return constants != nullptr ? constants->getNumOperands() : 0;
+}
+
+// 셰이더 안의 constexpr sampler: !air.sampler_states = !{!{!"air.sampler_state", ptr addrspace(2) @전역}}
+void readSamplerStates(const llvm::Module &module, Reader &reader, ir::Module &out)
+{
+    const llvm::NamedMDNode *states = module.getNamedMetadata("air.sampler_states");
+    for (unsigned i = 0; states != nullptr && i < states->getNumOperands(); ++i) {
+        const llvm::MDNode *node = states->getOperand(i);
+        auto *global = node->getNumOperands() > 1 ? llvm::mdconst::dyn_extract_or_null<llvm::GlobalVariable>(node->getOperand(1)) : nullptr;
+        if (global != nullptr) {
+            out.samplerStates.push_back(reader.globalConstant(global));
+        }
+    }
+}
+
+// 부르지만 몸이 없는 "<이름>.MTL_VISIBLE_FN_REF"를 linked에서 찾아 module.functions에 넣는다. 넣은 함수가 또 다른 것을 부를 수 있어
+// 더 넣을 것이 없을 때까지 되풀이한다. linked에 없는 것은 그대로 두어 생성기가 이름과 함께 거절한다.
+bool readLinkedFunctions(const std::vector<LinkedFunction> &linked, ir::Module &module, std::string &error)
+{
+    static const std::string kSuffix = ".MTL_VISIBLE_FN_REF";
+    std::set<std::string> done;
+    for (;;) {
+        std::string wanted;
+        const auto scan = [&](const ir::Function &function) {
+            for (const ir::Instruction &in : function.instructions) {
+                if (wanted.empty() && in.callee.size() > kSuffix.size() &&
+                    in.callee.compare(in.callee.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0 && done.count(in.callee) == 0) {
+                    wanted = in.callee;
+                }
+            }
+        };
+        scan(module.kernel);
+        for (const ir::Function &function : module.functions) {
+            scan(function);
+        }
+        if (wanted.empty()) {
+            return true;
+        }
+        done.insert(wanted);
+        const std::string name = wanted.substr(0, wanted.size() - kSuffix.size());
+        const auto source = std::find_if(linked.begin(), linked.end(), [&](const LinkedFunction &f) { return f.name == name; });
+        if (source == linked.end()) {
+            continue;
+        }
+        llvm::LLVMContext context;
+        const std::unique_ptr<llvm::Module> parsed = parseModule(source->bitcode, context, error);
+        if (parsed == nullptr) {
+            error = "linked function '" + name + "': " + error;
+            return false;
+        }
+        llvm::Function *function = parsed->getFunction(name);
+        if (function == nullptr || function->isDeclaration() || functionConstantCount(*parsed) > 0) {
+            error = "linked function '" + name + "' has no specialized body";
+            return false;
+        }
+        Reader reader(module, parsed->getDataLayout(), error);
+        const size_t first = module.functions.size();
+        ir::Function body;
+        if (!reader.readFunction(*function, body)) {
+            return false;
+        }
+        module.functions.push_back(std::move(body));
+        if (!reader.readCallees(*function)) {
+            return false;
+        }
+        readSamplerStates(*parsed, reader, module);
+        // 모듈이 달라도 안쪽 함수 이름은 같을 수 있다(_ZL…). 이 모듈에서 온 함수는 연결 이름을 앞에 붙여 나눈다.
+        std::map<std::string, std::string> renamed;
+        for (size_t i = first; i < module.functions.size(); ++i) {
+            const std::string previous = module.functions[i].name;
+            module.functions[i].name = i == first ? wanted : wanted + "/" + previous;
+            renamed[previous] = module.functions[i].name;
+        }
+        for (size_t i = first; i < module.functions.size(); ++i) {
+            for (ir::Instruction &in : module.functions[i].instructions) {
+                const auto found = renamed.find(in.callee);
+                if (found != renamed.end()) {
+                    in.callee = found->second;
+                }
+            }
+        }
+    }
+}
+
+// 진입 함수를 찾아 읽는다. graphics면 정점·조각 목록도 찾는다.
+ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bool graphics, const std::vector<LinkedFunction> &linked)
+{
+    ReadResult result;
+    llvm::LLVMContext context;
+    const std::unique_ptr<llvm::Module> parsed = parseModule(bitcode, context, result.error);
+    if (parsed == nullptr) {
         return result;
     }
     if (testing::afterLlvmParse != nullptr) {
         testing::afterLlvmParse();
     }
-    llvm::Module &module = **parsed;
+    llvm::Module &module = *parsed;
     result.module.targetTriple = module.getTargetTriple();
     if (result.module.targetTriple.rfind(kAirTriplePrefix, 0) != 0) {
         result.error = "not AIR bitcode (target " + result.module.targetTriple + ")";
@@ -711,29 +883,21 @@ ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bo
     }
     // 함수 상수는 Metal이 특수화할 때(newFunctionWithName:constantValues:) 접고 인라인해 함수 객체의 비트코드에서 사라진다
     // (MA-62). 특수화하지 않은 모듈은 정적 초기화 함수·함수 상수 전역 변수를 갖고 있어 받지 않는다.
-    if (const llvm::NamedMDNode *constants = module.getNamedMetadata("air.function_constants");
-        constants != nullptr && constants->getNumOperands() > 0) {
+    if (const unsigned constants = functionConstantCount(module); constants > 0) {
         result.status = ReadStatus::Unsupported;
-        result.error = std::string(kind) + " '" + functionName + "' uses " + std::to_string(constants->getNumOperands()) +
+        result.error = std::string(kind) + " '" + functionName + "' uses " + std::to_string(constants) +
                        " function constants that are not specialized (create it with newFunctionWithName:constantValues:)";
         return result;
     }
     result.module.kernel.stage = stage;
-    Reader reader(result.module, result.error);
+    Reader reader(result.module, module.getDataLayout(), result.error);
     if (!reader.readFunction(*function, result.module.kernel) || !reader.readCallees(*function) || !reader.readKernelMetadata(entry) ||
         (stage != ir::Stage::Kernel && !reader.readOutputMetadata(entry))) {
         return result;
     }
-    // 셰이더 안의 constexpr sampler: !air.sampler_states = !{!{!"air.sampler_state", ptr addrspace(2) @전역}}
-    if (const llvm::NamedMDNode *states = module.getNamedMetadata("air.sampler_states")) {
-        for (unsigned i = 0; i < states->getNumOperands(); ++i) {
-            const llvm::MDNode *node = states->getOperand(i);
-            auto *global = node->getNumOperands() > 1 ? llvm::mdconst::dyn_extract_or_null<llvm::GlobalVariable>(node->getOperand(1))
-                                                      : nullptr;
-            if (global != nullptr) {
-                result.module.samplerStates.push_back(reader.globalConstant(global));
-            }
-        }
+    readSamplerStates(module, reader, result.module);
+    if (!readLinkedFunctions(linked, result.module, result.error)) {
+        return result;
     }
     result.status = ReadStatus::Ok;
     return result;
@@ -741,14 +905,14 @@ ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bo
 
 }  // namespace
 
-ReadResult readKernel(BitcodeSpan bitcode, const std::string &functionName)
+ReadResult readKernel(BitcodeSpan bitcode, const std::string &functionName, const std::vector<LinkedFunction> &linked)
 {
-    return readFunction(bitcode, functionName, false);
+    return readFunction(bitcode, functionName, false, linked);
 }
 
-ReadResult readEntry(BitcodeSpan bitcode, const std::string &functionName)
+ReadResult readEntry(BitcodeSpan bitcode, const std::string &functionName, const std::vector<LinkedFunction> &linked)
 {
-    return readFunction(bitcode, functionName, true);
+    return readFunction(bitcode, functionName, true, linked);
 }
 
 }  // namespace vvair2spv::air

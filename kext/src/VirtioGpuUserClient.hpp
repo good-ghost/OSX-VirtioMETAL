@@ -61,4 +61,5 @@ private:
     task_t mTask = nullptr;
     volatile UInt32 mPhase = kPhaseNone;
     uint32_t mContext = 0;
+    bool mWindowServer = false;  // 켬 조건에서 WindowServer가 연 연결(WI-29.006). open()이 넣고 바뀌지 않는다
 };

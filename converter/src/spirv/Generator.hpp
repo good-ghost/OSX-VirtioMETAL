@@ -27,6 +27,7 @@ struct Binding {
     uint32_t index = 0;          // [[buffer(n)]]·[[texture(n)]]·[[sampler(n)]]의 n, ConstantSampler는 셰이더 안의 순번
     uint32_t dimension = 0;      // 이미지: 1·2·3, 큐브는 4
     bool arrayed = false;        // 이미지
+    bool requiresNormalizedCoordinates = false;  // Sampler: 정규 좌표로 보고 계산했다(상수가 아닌 텍셀 오프셋, WI-29.010b)
     uint64_t samplerState[2] = {0, 0};  // ConstantSampler: AIR의 상수 샘플러 값(decodeConstantSampler로 푼다)
 };
 
@@ -48,12 +49,14 @@ struct GenerateResult {
     // (WI-11.007, METAL-DESIGN §5.3). 번호는 kMaxArgumentSlots 미만이다.
     uint32_t bufferMask = 0;
     uint32_t threadgroupMask = 0;
+    uint32_t optionalBufferMask = 0;  // bufferMask 가운데 다른 메모리와 실행 중에 골라 쓰는 것(WI-29.010b)
     ir::Stage stage = ir::Stage::Kernel;
     // 정점: 사용자 출력의 varying 이름(Location 순서). 조각: 입력 Location에 쓴 이름 목록(링크한 목록 또는 입력 순서).
     std::vector<std::string> varyings;
     uint32_t vertexInputMask = 0;   // 정점: [[attribute(n)]] 번호(비트 n)
     uint32_t renderTargetMask = 0;  // 조각: [[color(n)]] 번호(비트 n)
     std::vector<Binding> bindings;  // 버퍼·텍스처·샘플러(binding 순)
+    bool usesGridConstants = false;  // 커널이 kGridConstantsBytes의 push constant를 읽는다(WI-29.010)
 };
 
 struct GenerateOptions {
@@ -61,6 +64,12 @@ struct GenerateOptions {
     // 없으면 조각 입력 순서대로 Location 0, 1, 2…를 준다(단독 변환).
     std::optional<std::vector<std::string>> varyings;
 };
+
+// 나누어떨어지지 않는 격자(WI-29.010, METAL-DESIGN §5.3). 번들은 격자를 threadgroup 크기가 다른 조각들로 나눠 실행하므로, 조각의
+// 크기(SpecId 0~2)와 별도로 dispatch가 정한 크기를 SpecId 3~5로 준다. 0(기본값)이면 조각의 크기와 같다.
+// push constant: offset 0 uvec3 threads_per_grid, offset 16 uvec3 threadgroups_per_grid. 0이면 NumWorkgroups에서 구한다.
+constexpr uint32_t kNominalSizeSpecIdX = 3;
+constexpr uint32_t kGridConstantsBytes = 32;
 
 // [[buffer(n)]]·[[threadgroup(n)]] 번호의 상한(Metal의 compute 버퍼 인자 31개). 넘으면 UNSUPPORTED.
 constexpr uint32_t kMaxArgumentSlots = 31;

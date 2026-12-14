@@ -17,6 +17,9 @@
 #include "../tests/fixtures/atomic_reference.h"
 #include "../tests/fixtures/simd_reference.h"
 #include "../tests/fixtures/narrow_reference.h"
+#include "../tests/fixtures/grid_reference.h"
+#include "../tests/fixtures/pointer_reference.h"
+#include "../../bundle/src/VVMetalGridSplit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -192,9 +195,9 @@ std::vector<uint32_t> readSpirv(const std::string &path)
     return words;
 }
 
-// 커널 하나를 실행한다. buffers의 순서가 binding 번호다.
-bool dispatch(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer> &buffers, uint32_t localX, uint32_t localY,
-              uint32_t threadgroupWords, uint32_t groupsX, uint32_t groupsY)
+// 격자를 나눈 조각들을 실행한다(WI-29.010). buffers의 순서가 binding 번호다. constants가 있으면 push constant 32바이트를 준다.
+bool dispatchParts(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer> &buffers, uint32_t threadgroupWords,
+                   const std::vector<VVGridPart> &parts, const uint32_t nominal[3], const uint32_t *constants)
 {
     VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     moduleInfo.codeSize = spirv.size() * 4;
@@ -215,22 +218,31 @@ bool dispatch(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pipelineLayoutInfo.setLayoutCount = 1;
     pipelineLayoutInfo.pSetLayouts = &setLayout;
+    constexpr uint32_t kGridConstantsBytes = 32;
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, kGridConstantsBytes};
+    pipelineLayoutInfo.pushConstantRangeCount = constants != nullptr ? 1 : 0;
+    pipelineLayoutInfo.pPushConstantRanges = &range;
     VkPipelineLayout pipelineLayout;
     vkCreatePipelineLayout(vk.device, &pipelineLayoutInfo, nullptr, &pipelineLayout);
-    const uint32_t specValues[4] = {localX, localY, 1, threadgroupWords};
-    const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {100, 12, 4}};
-    VkSpecializationInfo spec{4, entries, sizeof specValues, specValues};
-    VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSize{
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-    subgroupSize.requiredSubgroupSize = vk.requiredSubgroupSize;
-    const void *stageNext = vk.requiredSubgroupSize != 0 && vk.subgroupSizeControl ? &subgroupSize : nullptr;
-    pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stageNext, 0, VK_SHADER_STAGE_COMPUTE_BIT, module,
-                          "main", &spec};
-    pipelineInfo.layout = pipelineLayout;
-    VkPipeline pipeline;
-    if (vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
-        return false;
+    std::vector<VkPipeline> pipelines;
+    for (const VVGridPart &part : parts) {
+        const uint32_t specValues[7] = {part.size[0], part.size[1], part.size[2], threadgroupWords, nominal[0], nominal[1], nominal[2]};
+        const VkSpecializationMapEntry entries[7] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {100, 12, 4}, {3, 16, 4}, {4, 20, 4}, {5, 24, 4}};
+        VkSpecializationInfo spec{7, entries, sizeof specValues, specValues};
+        VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipelineInfo.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSize{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+        subgroupSize.requiredSubgroupSize = vk.requiredSubgroupSize;
+        const void *stageNext = vk.requiredSubgroupSize != 0 && vk.subgroupSizeControl ? &subgroupSize : nullptr;
+        pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stageNext, 0, VK_SHADER_STAGE_COMPUTE_BIT, module,
+                              "main", &spec};
+        pipelineInfo.layout = pipelineLayout;
+        VkPipeline pipeline;
+        if (vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
+            return false;
+        }
+        pipelines.push_back(pipeline);
     }
     VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(buffers.size())};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -265,9 +277,15 @@ bool dispatch(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer
     vkAllocateCommandBuffers(vk.device, &commandInfo, &command);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(command, &begin);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
-    vkCmdDispatch(command, groupsX, groupsY, 1);
+    if (constants != nullptr) {
+        vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, kGridConstantsBytes, constants);
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const VVGridPart &part = parts[i];
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[i]);
+        vkCmdDispatchBase(command, part.base[0], part.base[1], part.base[2], part.groups[0], part.groups[1], part.groups[2]);
+    }
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0,
                          nullptr);
@@ -278,11 +296,23 @@ bool dispatch(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer
     const bool ok = vkQueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS && vkQueueWaitIdle(vk.queue) == VK_SUCCESS;
     vkDestroyCommandPool(vk.device, commandPool, nullptr);
     vkDestroyDescriptorPool(vk.device, pool, nullptr);
-    vkDestroyPipeline(vk.device, pipeline, nullptr);
+    for (VkPipeline pipeline : pipelines) {
+        vkDestroyPipeline(vk.device, pipeline, nullptr);
+    }
     vkDestroyPipelineLayout(vk.device, pipelineLayout, nullptr);
     vkDestroyDescriptorSetLayout(vk.device, setLayout, nullptr);
     vkDestroyShaderModule(vk.device, module, nullptr);
     return ok;
+}
+
+// 나누어떨어지는 격자 하나. SpecId 3~5는 기본값(0)과 같은 뜻인 실제 크기다.
+bool dispatch(Vulkan &vk, const std::vector<uint32_t> &spirv, std::vector<Buffer> &buffers, uint32_t localX, uint32_t localY,
+              uint32_t threadgroupWords, uint32_t groupsX, uint32_t groupsY)
+{
+    const VVGridPart whole = {{0, 0, 0}, {groupsX, groupsY, 1}, {localX, localY, 1}};
+    const uint32_t zero[3] = {0, 0, 0};
+    const uint32_t constants[8] = {};
+    return dispatchParts(vk, spirv, buffers, threadgroupWords, {whole}, zero, constants);
 }
 
 bool nearlyEqual(float a, float b, float tolerance)
@@ -588,6 +618,121 @@ void runGap(Vulkan &vk, const std::string &dir)
     }
 }
 
+// 격자 내장 인자(WI-29.010, tests/fixtures/grid.metal): 나누어떨어지지 않는 격자를 조각으로 실행하고 스레드마다 비교한다.
+void runGrid(Vulkan &vk, const std::string &dir)
+{
+    const std::vector<uint32_t> spirv = readSpirv(dir + "/grid_values.spv"), narrow = readSpirv(dir + "/grid_narrow.spv");
+    if (spirv.empty() || narrow.empty()) {
+        check(false, "grid: missing .spv");
+        return;
+    }
+    for (const auto &test : kGridCases) {
+        const uint32_t *grid = test[0], *nominal = test[1];
+        const uint32_t threads = grid[0] * grid[1] * grid[2];
+        VVGridPart split[kVVGridMaxParts];
+        const uint32_t count = VVSplitGrid(grid, nominal, split);
+        const std::vector<VVGridPart> parts(split, split + count);
+        uint32_t constants[8] = {grid[0], grid[1], grid[2], 0, 0, 0, 0, 0};
+        for (int axis = 0; axis < 3; ++axis) {
+            constants[4 + axis] = (grid[axis] + nominal[axis] - 1) / nominal[axis];
+        }
+        const std::vector<uint32_t> zero(static_cast<size_t>(threads) * kGridWords, 0);
+        std::vector<Buffer> buffers = {makeBuffer(vk, zero.data(), zero.size() * 4), makeBuffer(vk, grid, 8)};
+        const bool uniform = count == 1 && std::memcmp(split[0].size, nominal, sizeof split[0].size) == 0;
+        const std::string label = std::to_string(grid[0]) + "x" + std::to_string(grid[1]) + "x" + std::to_string(grid[2]) +
+                                  " parts=" + std::to_string(count);
+        // 나누어떨어지면 push constant 0(간접 dispatch와 같은 조건)도 같은 값이어야 한다
+        for (const bool known : {true, false}) {
+            if (!known && !uniform) {
+                continue;
+            }
+            std::memset(buffers[0].mapped, 0, zero.size() * 4);
+            const uint32_t unknown[8] = {};
+            const bool ran = dispatchParts(vk, spirv, buffers, 1, parts, nominal, known ? constants : unknown);
+            const uint32_t *out = static_cast<const uint32_t *>(buffers[0].mapped);
+            uint32_t bad = 0;
+            for (uint32_t t = 0; t < threads; ++t) {
+                uint32_t want[kGridWords];
+                gridExpected(grid, nominal, t % grid[0], t / grid[0] % grid[1], t / grid[0] / grid[1], want);
+                bad += std::memcmp(out + t * kGridWords, want, sizeof want) == 0 ? 0 : 1;
+            }
+            check(ran && bad == 0, "grid_values " + label + (known ? "" : " unknown") + " mismatches=" + std::to_string(bad));
+        }
+        for (Buffer &buffer : buffers) {
+            freeBuffer(vk, buffer);
+        }
+    }
+    const uint32_t grid[3] = {100, 1, 1}, nominal[3] = {16, 1, 1}, constants[8] = {100, 1, 1, 0, 7, 1, 1, 0};
+    VVGridPart split[kVVGridMaxParts];
+    const uint32_t count = VVSplitGrid(grid, nominal, split);
+    std::vector<Buffer> buffers = {makeBuffer(vk, nullptr, grid[0] * 4)};
+    const bool ran = dispatchParts(vk, narrow, buffers, 1, std::vector<VVGridPart>(split, split + count), nominal, constants);
+    uint32_t bad = 0;
+    for (uint32_t x = 0; x < grid[0]; ++x) {
+        bad += static_cast<const uint32_t *>(buffers[0].mapped)[x] == gridNarrowExpected(grid[0], nominal[0], x) ? 0 : 1;
+    }
+    check(ran && bad == 0, "grid_narrow mismatches=" + std::to_string(bad));
+    freeBuffer(vk, buffers[0]);
+}
+
+// 포인터 추적 등(WI-29.010b, tests/fixtures/pointer.metal): 정수 커널은 비트 단위로, 실수 커널은 허용 오차로 비교한다.
+void runPointer(Vulkan &vk, const std::string &dir)
+{
+    constexpr uint32_t kLocal = 16;
+    const auto execute = [&](const std::string &name, uint32_t seed, std::vector<uint32_t> &in, std::vector<uint32_t> &out) {
+        const std::vector<uint32_t> spirv = readSpirv(dir + "/pointer_" + name + ".spv");
+        if (spirv.empty()) {
+            return false;
+        }
+        in.resize(kPointerInputs);
+        pointerInput(in.data(), seed);
+        out.assign(kPointerThreads * kPointerWords, 0xCDCDCDCDu);
+        std::vector<Buffer> buffers = {makeBuffer(vk, in.data(), in.size() * 4), makeBuffer(vk, out.data(), out.size() * 4)};
+        const bool ran = dispatch(vk, spirv, buffers, kLocal, 1, 1, kPointerThreads / kLocal, 1);
+        std::memcpy(out.data(), buffers[1].mapped, out.size() * 4);
+        for (Buffer &buffer : buffers) {
+            freeBuffer(vk, buffer);
+        }
+        return ran;
+    };
+    std::vector<uint32_t> in, out;
+    for (const uint32_t seed : {1u, 2026u, 99991u}) {
+        for (const auto &kernel : kPointerKernels) {
+            const bool ran = execute(kernel.name, seed, in, out);
+            uint32_t bad = 0;
+            for (uint32_t i = 0; ran && i < kPointerThreads; ++i) {
+                uint32_t want[kPointerWords];
+                kernel.expected(in.data(), i, want);
+                bad += std::memcmp(out.data() + i * kPointerWords, want, sizeof want) == 0 ? 0 : 1;
+            }
+            check(ran && bad == 0, std::string(kernel.name) + " seed=" + std::to_string(seed) + " mismatches=" + std::to_string(bad));
+        }
+        const bool ran = execute("float_functions", seed, in, out);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; ran && i < kPointerThreads; ++i) {
+            float want[kPointerWords], got[kPointerWords];
+            pointerFloatFunctions(in.data(), i, want);
+            std::memcpy(got, out.data() + i * kPointerWords, sizeof got);
+            for (uint32_t k = 0; k < kPointerWords; ++k) {
+                bad += (k == 3 && !pointerFloatComparable(in.data(), i)) || std::fabs(got[k] - want[k]) <= kPointerFloatTolerance * std::max(1.0f, std::fabs(want[k])) ? 0 : 1;
+            }
+        }
+        check(ran && bad == 0, "float_functions seed=" + std::to_string(seed) + " mismatches=" + std::to_string(bad));
+    }
+    const std::vector<uint32_t> linked = readSpirv(dir + "/linked_kernel.spv");
+    const uint32_t scale = 5;
+    std::vector<Buffer> buffers = {makeBuffer(vk, in.data(), in.size() * 4), makeBuffer(vk, nullptr, kPointerThreads * 4), makeBuffer(vk, &scale, 4)};
+    const bool ran = !linked.empty() && dispatch(vk, linked, buffers, kLocal, 1, 1, kPointerThreads / kLocal, 1);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < kPointerThreads; ++i) {
+        bad += static_cast<const uint32_t *>(buffers[1].mapped)[i] == linkedExpected(in[i], scale, i) ? 0 : 1;
+    }
+    check(ran && bad == 0, "linked_kernel mismatches=" + std::to_string(bad));
+    for (Buffer &buffer : buffers) {
+        freeBuffer(vk, buffer);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -623,6 +768,8 @@ int main(int argc, char **argv)
     }
     runControl(vk, dir);
     runGap(vk, dir);
+    runGrid(vk, dir);
+    runPointer(vk, dir);
     runCall(vk, dir);
     std::printf("checks=%d failures=%d\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;

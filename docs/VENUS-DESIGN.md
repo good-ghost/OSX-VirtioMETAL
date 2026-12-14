@@ -146,7 +146,7 @@ VirtioGpuUserClient ── Context 1개
 - 크기는 0이 아니고 page 단위로 올림할 때 넘치지 않아야 합니다.
 - `Submit` 크기는 4의 배수, 상한 64 KiB로 시작합니다. 사용자 버퍼는 **커널로 복사한 뒤** 보냅니다.
 - `Wait`는 한 번에 최대 1초만 잡니다. 중단(signal)할 수 있게 기다립니다.
-- 연결 16개, 컨텍스트당 blob 4096개, 창 사용량은 컨텍스트당 창의 절반을 상한으로 시작합니다.
+- 연결 16개, 컨텍스트당 blob 4096개, 창 사용량은 컨텍스트당 창의 절반을 상한으로 시작합니다(WindowServer 컨텍스트는 WI-29.006부터 4분의 3).
 - 화면 관련 호출(scanout)은 A 단계에 두지 않습니다.
 
 접근은 `vvideo_3d=1`일 때만 허용합니다. A 단계에서는 **root 또는 현재 콘솔 사용자**로 제한합니다(`clientHasPrivilege`의 root·local 검사. local의 실제 판정 범위는 시험으로 확인합니다). 샌드박스 앱은 시스템 정책상 이 user client를 열 수 없을 것으로 예상하며, 우회하지 않습니다.
@@ -205,7 +205,7 @@ meson setup <build> <mesa> -Dvulkan-drivers=virtio -Dgallium-drivers= -Dopengl=f
 - **write-combine 순서:** 링 꼬리는 잠금 명령(버스 잠금이 걸림) 대신 `mfence`로 앞뒤를 감싼 보통 저장을 씁니다. 완료를 알리는 값(링 머리, feedback, query)을 읽은 뒤에는 `lfence`를 넣습니다. x86은 write-combine 읽기의 순서를 보장하지 않습니다.
 - **보고하지 않는 기능:** HOST_CACHED, 외부 메모리(fd·dma-buf), `VK_EXT_map_memory_placed`, `VK_EXT_physical_device_drm`, 외부 동기화
 - **메모리 재사용:** 공유 메모리 보관 시간을 3초에서 60초로 늘렸습니다. 매핑한 VkDeviceMemory를 놓을 때는 여전히 약 80 ms가 걸립니다(T-12).
-- **한계:** 매핑할 수 있는 합계는 컨텍스트당 창의 절반입니다. `fork` 뒤 자식에서는 쓸 수 없습니다.
+- **한계:** 매핑할 수 있는 합계는 컨텍스트당 창의 절반입니다(WindowServer는 4분의 3, WI-29.006). `fork` 뒤 자식에서는 쓸 수 없습니다.
 
 ## 7. 호스트 설정
 

@@ -38,7 +38,7 @@ enum { kKernelCount = 4 };
 // compute가 텍스처를 묶으므로 빠졌다(mtlmps의 read_texels가 결과를 본다).
 // uses_atomic(WI-27.002), uses_simd(WI-27.003), uses_half·uses_char(WI-27.008)는 지원하게 되어 빠졌다(testCallKernels의
 // atomic.metal·simd.metal·narrow.metal이 결과를 본다). 남은 것은 상수가 아닌 표본 오프셋(MA-71).
-static NSString *const kUnsupportedKernels[] = {@"uses_offset"};
+static NSString *const kUnsupportedKernels[] = {@"uses_level_offset"};
 enum { kUnsupportedCount = sizeof kUnsupportedKernels / sizeof kUnsupportedKernels[0] };
 static const long kMaxIterations = 1000;
 // 실수 비교 허용 오차(상대). 커널은 fast-math로 컴파일되고 합의 순서가 CPU와 다를 수 있다.
@@ -951,6 +951,13 @@ static void testUnsupported(id<MTLDevice> device, NSString *root)
     }
 }
 
+// Metal 검증 레이어가 켜졌는지(WI-29.011). 켜져 있으면 일부러 잘못 쓰는 항목은 레이어가 프로세스를 끝내므로 건너뛴다.
+static BOOL validationLayerIsOn(void)
+{
+    const char *value = getenv("MTL_DEBUG_LAYER");
+    return value != NULL && strcmp(value, "0") != 0;
+}
+
 // 사용 오류는 명령 버퍼를 오류로 끝낸다(번들 설계, 결과가 틀린 채 성공으로 보이지 않게).
 static void expectEncodingError(id<MTLCommandBuffer> commandBuffer, NSString *what)
 {
@@ -973,7 +980,7 @@ static void testUsageErrors(id<MTLDevice> device, id<MTLCommandQueue> queue, id<
         [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [encoder endEncoding];
         expectEncodingError(commandBuffer, @"missing buffer");
-        // 나누어떨어지지 않는 dispatchThreads(non-uniform threadgroup)
+        // 나누어떨어지지 않는 dispatchThreads는 WI-29.010부터 오류가 아니다(값 비교는 mtlgrid)
         commandBuffer = [queue commandBuffer];
         encoder = [commandBuffer computeCommandEncoder];
         [encoder setComputePipelineState:addArrays];
@@ -982,7 +989,9 @@ static void testUsageErrors(id<MTLDevice> device, id<MTLCommandQueue> queue, id<
         }
         [encoder dispatchThreads:MTLSizeMake(100, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [encoder endEncoding];
-        expectEncodingError(commandBuffer, @"non-uniform dispatchThreads");
+        [commandBuffer commit];
+        [commandBuffer waitUntilCompleted];
+        check(commandBuffer.status == MTLCommandBufferStatusCompleted, @"non-uniform dispatchThreads completes");
         // threadgroup 크기가 상한을 넘음
         commandBuffer = [queue commandBuffer];
         encoder = [commandBuffer computeCommandEncoder];
@@ -1178,7 +1187,9 @@ int main(int argc, char **argv)
                     testGapKernels(device, root);
                     testCallKernels(device, root);
                     if (sourcePipelines[0] != [NSNull null]) {
-                        testUsageErrors(device, queue, sourcePipelines[0]);
+                        if (!validationLayerIsOn()) {
+                            testUsageErrors(device, queue, sourcePipelines[0]);
+                        }
                     }
                     if (metallib.count > 0) {
                         testOtherCreationPaths(device, metallib[0]);

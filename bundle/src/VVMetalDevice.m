@@ -25,10 +25,15 @@
 #include <mach/vm_page_size.h>
 #endif
 
+#include <unistd.h>
+
+#import "VVMetalAnswers.h"
 #import "VVMetalBlitEncoder.h"
 #import "VVMetalBuffer.h"
 #import "VVMetalCommandQueue.h"
 #import "VVMetalComputePipeline.h"
+#import "VVMetalFence.h"
+#import "VVMetalHeap.h"
 #import "VVMetalLibraryCheck.h"
 #import "VVMetalLimits.h"
 #import "VVMetalObserve.h"
@@ -41,6 +46,7 @@
 #import "VVMetalTexture.h"
 #import "VVMetalTrace.h"
 #import "VVMetalUploadPool.h"
+#import "VVMetalValidation.h"
 #import "VVMetalVulkan.h"
 
 // 프로토콜 메서드는 Metal이 정한 서명을 그대로 따라야 해서, 쓰지 않는 인자가 많다.
@@ -78,6 +84,7 @@ static void installTraceObjectIDs(void);
     uint64_t _registryID;
     io_service_t _acceleratorPort;  // WindowServer로 허용됐을 때만 보관한다(WI-14.008). 아니면 IO_OBJECT_NULL
     BOOL _metalAssertionsEnabled;
+    id _validationDevice;  // 검증 모드에서 앱에 보일 장치(WI-29.011)
 }
 
 // 허용된 프로세스에서 한 번만 프로토콜 채택을 붙인다. 허용하지 않은 프로세스에서는 클래스를 건드리지 않는다.
@@ -104,6 +111,9 @@ static BOOL adoptDeviceProtocols(Class cls)
     dispatch_once(&once, ^{
         adopted = adoptDeviceProtocols([VVMetalDevice class]);
         installTraceObjectIDs();
+#ifdef VV_DEBUG
+        VVMetalAnswersInstall();
+#endif
         // 관찰 기록은 장치를 만들기 전에 깔아야 Metal이 처음 부르는 메서드부터 남는다(WI-14.002).
         if (adopted && VVMetalObservationRequested()) {
             VVMetalObserveInstall();
@@ -232,6 +242,115 @@ static BOOL adoptDeviceProtocols(Class cls)
     return NO;
 }
 
+// 상위 구현은 아래를 YES로 답했지만 BC 형식 텍스처와 여러 표본(MSAA)은 만들지 못한다(WI-29.009, METAL-ANALYSIS MA-134).
+// 앱이 이 답을 믿고 압축 텍스처를 고르면 실패하므로 NO로 답한다. is…·…3D…·…bpc…는 같은 뜻의 비공개 이름이다.
+- (BOOL)supportsBCTextureCompression
+{
+    return NO;
+}
+
+- (BOOL)isBCTextureCompressionSupported
+{
+    return NO;
+}
+
+- (BOOL)supports3DBCTextures
+{
+    return NO;
+}
+
+- (BOOL)supports32BitMSAA
+{
+    return NO;
+}
+
+- (BOOL)supports32bpcMSAATextures
+{
+    return NO;
+}
+
+- (BOOL)isMsaa32bSupported
+{
+    return NO;
+}
+
+#pragma mark - 검증 레이어 (WI-29.011, MA-138)
+
+// 검증 모드에서 Metal이 장치를 등록할 때 부른다. 감싼 장치는 이 장치를 붙잡고, 장치는 프로세스가 끝날 때까지 산다.
+// macOS 26의 WindowServer는 검증 모드가 아닌데도 부르므로(WI-29.004b), 그때는 상위 구현처럼 nil로 답한다.
+- (id)_deviceWrapper
+{
+    if (!VVMetalValidationEnabled()) {
+        return nil;
+    }
+    @synchronized(self) {
+        if (_validationDevice == nil) {
+            _validationDevice = VVMetalValidationDevice((id<MTLDevice>)self);
+        }
+        return _validationDevice;
+    }
+}
+
+- (void)_setDeviceWrapper:(id)wrapper
+{
+    @synchronized(self) {
+        _validationDevice = wrapper;
+    }
+}
+
+// 검증 레이어가 장치에 묻는다(상위 클래스에는 없음).
+- (NSBundle *)bundleForClass
+{
+    return [NSBundle bundleForClass:[self class]];
+}
+
+// set…Bytes로 넣을 수 있는 길이. 상위 클래스의 값은 0이라 검증 레이어가 모든 setBytes를 막는다.
+- (NSUInteger)maxComputeInlineDataSize
+{
+    return VVMetalMaxSetBytesLength;
+}
+
+- (NSUInteger)maxVertexInlineDataSize
+{
+    return VVMetalMaxSetBytesLength;
+}
+
+- (NSUInteger)maxFragmentInlineDataSize
+{
+    return VVMetalMaxSetBytesLength;
+}
+
+// 검증 레이어가 기능을 허용할지 묻는 속성. 시험으로 동작을 확인한 기능만, 검증 모드에서만 YES다. QuartzCore·MPS도 이 속성으로 경로를
+// 고를 수 있어 평소에는 상위 클래스의 답(NO)을 그대로 둔다(MA-138).
+#define VV_VALIDATION_FEATURE(name)                                                                                              \
+    -(BOOL)name                                                                                                                  \
+    {                                                                                                                            \
+        return VVMetalValidationEnabled();                                                                                                      \
+    }
+VV_VALIDATION_FEATURE(supportsNonUniformThreadgroupSize)  // WI-29.010
+VV_VALIDATION_FEATURE(supportsIndirectDrawAndDispatch)  // WI-29.009
+VV_VALIDATION_FEATURE(supportsBaseVertexInstanceDrawing)  // WI-15.006
+VV_VALIDATION_FEATURE(supportsReadWriteTextureArguments)  // 32비트 한 채널, MA-134
+VV_VALIDATION_FEATURE(supportsResourceHeaps)  // WI-29.004
+VV_VALIDATION_FEATURE(supportsSharedStorageHeapResources)  // WI-29.004
+VV_VALIDATION_FEATURE(supportsSharedStorageTextures)  // WI-15.003
+VV_VALIDATION_FEATURE(supportsSamplerCompareFunction)  // WI-27.008
+VV_VALIDATION_FEATURE(supportsTextureSwizzle)  // WI-15.003
+VV_VALIDATION_FEATURE(supportsComputeMemoryBarrier)  // 늘 넣는 장벽
+VV_VALIDATION_FEATURE(supportsSIMDGroup)  // WI-27.003
+VV_VALIDATION_FEATURE(supportsSIMDReduction)  // WI-27.003
+VV_VALIDATION_FEATURE(supportsSIMDShufflesAndBroadcast)  // WI-27.003
+VV_VALIDATION_FEATURE(supportsQuadGroup)  // WI-27.003
+VV_VALIDATION_FEATURE(supportsQuadReduction)  // WI-27.003
+VV_VALIDATION_FEATURE(supportsQuadShufflesAndBroadcast)  // WI-27.003
+#undef VV_VALIDATION_FEATURE
+
+// 검증 레이어가 쓸 수 있는 [[threadgroup(n)]] 번호의 수
+- (NSUInteger)maxComputeLocalMemorySizes
+{
+    return VVMetalArgumentSlotCount;
+}
+
 #pragma mark - 장치 속성
 
 - (NSString *)name
@@ -259,6 +378,10 @@ static BOOL adoptDeviceProtocols(Class cls)
 {
 #ifdef VV_DEBUG
     VVMetalTraceTick(@"query isHeadless");  // WI-23.001
+    // 조사용(WI-29.004, 디버그 번들만): 이 파일이 있으면 WindowServer에도 headless로 답해 Metal 합성기를 켜지 않게 한다.
+    if (access("/private/var/tmp/vvmetal-ws-headless", F_OK) == 0) {
+        return YES;
+    }
 #endif
     return !VVMetalAllowedAsWindowServer();
 }
@@ -378,16 +501,17 @@ static BOOL adoptDeviceProtocols(Class cls)
     _metalAssertionsEnabled = enabled;
 }
 
-#pragma mark - 크기 계산 (힙·sparse 텍스처는 범위 밖)
+#pragma mark - 크기 계산 (힙은 WI-29.004, sparse 텍스처는 범위 밖)
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-    return (MTLSizeAndAlign){0, 0};
+    (void)options;
+    return VVMetalHeapBufferSizeAndAlign(length);
 }
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-    return (MTLSizeAndAlign){0, 0};
+    return VVMetalHeapTextureSizeAndAlign(descriptor);
 }
 
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
@@ -676,12 +800,13 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 #pragma mark - compute 파이프라인 (WI-11.007, REQ-099·101)
 
 // 공개 만들기 메서드를 모두 재정의한다. _MTLDevice의 구현은 드라이버 컴파일러 연결(SPI)에 기대므로 부르지 않는다.
-// reflection(인자 정보)은 만들지 않는다(*reflection = nil). 비동기 변형은 전역 큐에서 만들고 처리기를 부른다.
+// reflection(인자 정보)은 변환기가 읽은 것으로 준다(WI-29.010). 비동기 변형은 전역 큐에서 만들고 처리기를 부른다.
 - (id)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error
 {
     return [VVMetalComputePipeline pipelineWithDevice:(id<MTLDevice>)self
                                                vulkan:_vulkan
                                              function:function
+                                      linkedFunctions:nil
                                                 label:nil
                                       maxTotalThreads:0
                                                 error:error];
@@ -692,10 +817,11 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
                                reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                     error:(NSError **)error
 {
+    VVMetalComputePipeline *pipeline = [self newComputePipelineStateWithFunction:function error:error];
     if (reflection != NULL) {
-        *reflection = nil;
+        *reflection = pipeline.reflection;
     }
-    return [self newComputePipelineStateWithFunction:function error:error];
+    return pipeline;
 }
 
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -703,15 +829,17 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
                                  reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                       error:(NSError **)error
 {
+    VVMetalComputePipeline *pipeline = [VVMetalComputePipeline pipelineWithDevice:(id<MTLDevice>)self
+                                                                           vulkan:_vulkan
+                                                                         function:descriptor.computeFunction
+                                                                  linkedFunctions:descriptor.linkedFunctions
+                                                                            label:descriptor.label
+                                                                  maxTotalThreads:descriptor.maxTotalThreadsPerThreadgroup
+                                                                            error:error];
     if (reflection != NULL) {
-        *reflection = nil;
+        *reflection = pipeline.reflection;
     }
-    return [VVMetalComputePipeline pipelineWithDevice:(id<MTLDevice>)self
-                                               vulkan:_vulkan
-                                             function:descriptor.computeFunction
-                                                label:descriptor.label
-                                      maxTotalThreads:descriptor.maxTotalThreadsPerThreadgroup
-                                                error:error];
+    return pipeline;
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function
@@ -730,8 +858,8 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         NSError *error = nil;
-        id<MTLComputePipelineState> pipeline = [self newComputePipelineStateWithFunction:function error:&error];
-        completionHandler(pipeline, nil, error);
+        VVMetalComputePipeline *pipeline = [self newComputePipelineStateWithFunction:function error:&error];
+        completionHandler(pipeline, pipeline.reflection, error);
     });
 }
 
@@ -741,11 +869,11 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         NSError *error = nil;
-        id<MTLComputePipelineState> pipeline = [self newComputePipelineStateWithDescriptor:descriptor
-                                                                                   options:options
-                                                                                reflection:NULL
-                                                                                     error:&error];
-        completionHandler(pipeline, nil, error);
+        VVMetalComputePipeline *pipeline = [self newComputePipelineStateWithDescriptor:descriptor
+                                                                               options:options
+                                                                            reflection:NULL
+                                                                                 error:&error];
+        completionHandler(pipeline, pipeline.reflection, error);
     });
 }
 
@@ -778,16 +906,17 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
     return [VVMetalRenderPipeline pipelineWithDevice:(id<MTLDevice>)self vulkan:_vulkan descriptor:descriptor error:error];
 }
 
-// 반영(reflection)은 주지 않는다(nil). 앱은 함수의 인자 정보를 함수 객체에서 얻을 수 있다.
+// reflection은 정점·조각 함수의 인자 정보다(WI-29.010).
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                    options:(MTLPipelineOption)options
                                 reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                      error:(NSError **)error
 {
+    VVMetalRenderPipeline *pipeline = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
     if (reflection != NULL) {
-        *reflection = nil;
+        *reflection = pipeline.reflection;
     }
-    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    return pipeline;
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -806,8 +935,8 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
-        id<MTLRenderPipelineState> pipeline = [self newRenderPipelineStateWithDescriptor:descriptor error:&error];
-        completionHandler(pipeline, nil, error);
+        VVMetalRenderPipeline *pipeline = [self newRenderPipelineStateWithDescriptor:descriptor error:&error];
+        completionHandler(pipeline, pipeline.reflection, error);
     });
 }
 
@@ -843,12 +972,13 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 
 - (id)newFence
 {
-    return nil;
+    return [[VVMetalFence alloc] initWithDevice:(id<MTLDevice>)self];
 }
 
+// 자동 배치 힙(WI-29.004). macOS 26 QuartzCore가 WindowServer 시작 때 만든다(MA-128).
 - (id)newHeapWithDescriptor:(id)descriptor
 {
-    return nil;
+    return [VVMetalHeap heapWithDevice:(id<MTLDevice>)self descriptor:descriptor];
 }
 
 

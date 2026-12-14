@@ -86,6 +86,8 @@ const char *roleName(ArgumentRole role)
     case ArgumentRole::ThreadgroupPositionInGrid: return "threadgroup_position_in_grid";
     case ArgumentRole::ThreadIndexInThreadgroup: return "thread_index_in_threadgroup";
     case ArgumentRole::ThreadgroupsPerGrid: return "threadgroups_per_grid";
+    case ArgumentRole::ThreadsPerGrid: return "threads_per_grid";
+    case ArgumentRole::DispatchThreadsPerThreadgroup: return "dispatch_threads_per_threadgroup";
     case ArgumentRole::ThreadIndexInSimdgroup: return "thread_index_in_simdgroup";
     case ArgumentRole::SimdgroupIndexInThreadgroup: return "simdgroup_index_in_threadgroup";
     case ArgumentRole::ThreadsPerSimdgroup: return "threads_per_simdgroup";

@@ -261,6 +261,8 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
                 .shaderResourceMinLod = features.features.shaderResourceMinLod,
                 .independentBlend = features.features.independentBlend,
                 .sampleRateShading = features.features.sampleRateShading,
+                .drawIndirectFirstInstance = features.features.drawIndirectFirstInstance,
+                .depthBiasClamp = features.features.depthBiasClamp,
                 .computeSubgroupSize = computeSubgroupSize,
                 .subgroupExtendedTypes = features12.shaderSubgroupExtendedTypes,
             };
@@ -317,6 +319,8 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         .shaderResourceMinLod = _features.shaderResourceMinLod,
         .independentBlend = _features.independentBlend,
         .sampleRateShading = _features.sampleRateShading,
+        .drawIndirectFirstInstance = _features.drawIndirectFirstInstance,
+        .depthBiasClamp = _features.depthBiasClamp,
     };
     const VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

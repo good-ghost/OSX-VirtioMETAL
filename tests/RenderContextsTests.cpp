@@ -185,3 +185,28 @@ VV_TEST(close_withoutBegin_isIgnored)
     VV_EXPECT(!c.beginClose(kNoContext));
     VV_EXPECT(c.count(ContextState::Active) == 1 && c.count(ContextState::Free) == 2);
 }
+
+VV_TEST(context_windowServerFlag_followsTheSlot)
+{
+    Contexts c;
+    const uint32_t app = makeActive(c);
+    const uint32_t server = c.reserve(true);
+    VV_EXPECT(c.isWindowServer(server) && !c.isWindowServer(app));  // 만드는 중에도 안다
+    VV_EXPECT(c.activate(server));
+    VV_EXPECT(c.isWindowServer(server));
+    VV_EXPECT(c.beginClose(server));
+    c.finishClose(server);
+    VV_EXPECT(!c.isWindowServer(server));
+    VV_EXPECT(c.reserve() == server && !c.isWindowServer(server));  // 같은 자리를 앱이 쓰면 앱의 몫이다
+    VV_EXPECT(!c.isWindowServer(kNoContext));
+}
+
+VV_TEST(windowQuota_leavesRoomForOthers)
+{
+    const uint64_t window = 256ull << 20;
+    VV_EXPECT(windowQuota(window, false) == 128ull << 20);
+    VV_EXPECT(windowQuota(window, true) == 192ull << 20);
+    VV_EXPECT(window - windowQuota(window, true) == 64ull << 20);
+    VV_EXPECT(windowQuota(0, false) == 0 && windowQuota(0, true) == 0);
+    VV_EXPECT(windowQuota(UINT64_MAX, true) < UINT64_MAX);  // 곱하기가 넘치지 않는다
+}

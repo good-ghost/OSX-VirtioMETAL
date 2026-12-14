@@ -108,7 +108,7 @@ public:
     // 사용자 공간 인터페이스(VirtioGpuUserClient)가 쓴다 (WI-7.007). 나머지 3D 동작은 아래 private에 있다.
     // WindowServer 켬 조건(vvideo_metal_ws)으로 Metal 서비스를 공개해 둔 상태인지 (WI-14.004). Venus user client가 읽는다.
     bool metalWindowServerAllowed() const { return mMetalWindowServerAllowed; }
-    void describeRender(VVRenderDeviceInfo *info);
+    void describeRender(VVRenderDeviceInfo *info, bool windowServer);
     IOReturn readVenusCapset(uint32_t id, uint32_t version, void *out, uint32_t *bytes);
 
 private:
@@ -163,7 +163,8 @@ private:
     // stop용: 게이트 안에서 서비스 포인터를 넘겨받아 복구 경로와 겹치지 않게 한다. 호출자가 종료·release한다.
     VVMetalAccelerator *takeMetalService();
     bool isRenderReady() const;
-    IOReturn createRenderContext(uint32_t *indexOut);
+    // windowServer면 호스트 창을 더 쓸 수 있는 컨텍스트로 만든다(vv::render::windowQuota).
+    IOReturn createRenderContext(uint32_t *indexOut, bool windowServer = false);
     // 남은 제출을 잠시 기다린 뒤 장치에서 없앤다. 끝나지 않는 제출이 있으면 자리는 Zombie로 남는다.
     void destroyRenderContext(uint32_t index);
     // 명령을 커널 버퍼로 복사해 보내고 순번을 돌려준다. 완료를 기다리지 않는다.

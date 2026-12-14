@@ -87,9 +87,9 @@ Metal이 요구하는 순서(MA-13, MA-21, MA-32)에 맞춥니다.
 | `MTLCommandBuffer` | `VVMetalCommandBuffer`(`NSObject` + 공개 프로토콜, MA-40) | `VkCommandBuffer`(인코더가 붙는 WI-11.006부터, 그 전에는 semaphore 신호만 제출). 처리기는 큐마다 하나인 직렬 큐에서 scheduled → completed. 장치 손실은 `MTLCommandBufferErrorDeviceRemoved` |
 | blit 인코더 | `VVMetalBlitEncoder`(`NSObject` + 공개 프로토콜, MA-41) | `vkCmdCopyBuffer`, `vkCmdFillBuffer`. Metal의 바이트 채우기는 4바이트 정렬된 가운데만 fill, 앞뒤 1~3바이트는 장치의 패턴 버퍼에서 복사. 범위 밖·다른 장치 버퍼·같은 버퍼 겹침 복사는 기록하지 않고 로그 |
 | (기록) | `VVMetalRecording` | 명령 버퍼마다 `VkCommandPool`(TRANSIENT) 하나. 기록 시작·명령 사이·끝(host 읽기)에 메모리 장벽을 넣어 Metal의 자동 의존성 추적을 대신함(성능 최적화는 NFR-023 단계). 쓴 버퍼는 완료까지 붙잡고 완료 통지 뒤 풀과 함께 해제 |
-| compute 인코더 | `VVMetalComputeEncoder`(`NSObject` + 공개 프로토콜, MA-42) | 바인딩 상태를 모았다가 dispatch 때 descriptor set(인코더마다 pool, 완료까지 보관) 갱신 + `vkCmdDispatch`. `setBytes`(4 KiB 이하)는 장치의 업로드 풀(64 KiB Shared 버퍼를 다시 씀, T-12)에 복사해 묶음. 사용 오류(버퍼 빠짐, 크기 초과, 지원하지 않는 명령)는 로그를 남기고 명령 버퍼를 제출하지 않은 채 `MTLCommandBufferErrorInvalidResource`로 끝냄. `dispatchThreads:`는 격자가 threadgroup 크기로 나누어떨어질 때만(non-uniform threadgroup 미지원, `supportsFamily:` NO와 일치) |
+| compute 인코더 | `VVMetalComputeEncoder`(`NSObject` + 공개 프로토콜, MA-42) | 바인딩 상태를 모았다가 dispatch 때 descriptor set(인코더마다 pool, 완료까지 보관) 갱신 + `vkCmdDispatch`. `setBytes`(4 KiB 이하)는 장치의 업로드 풀(64 KiB Shared 버퍼를 다시 씀, T-12)에 복사해 묶음. 사용 오류(버퍼 빠짐, 크기 초과, 지원하지 않는 명령)는 로그를 남기고 명령 버퍼를 제출하지 않은 채 `MTLCommandBufferErrorInvalidResource`로 끝냄. 나누어떨어지지 않는 `dispatchThreads:`는 크기가 다른 조각 최대 8개로 나눠 실행(§5.3, WI-29.010) |
 | `MTLLibrary`·`MTLFunction` | 없음 — Metal의 `_MTLLibrary`·`_MTLFunctionInternal`을 그대로 씀(MA-36, WI-11.002b에서 정정) | 파이프라인을 만들 때 함수 객체의 `-bitcodeData`(AIR 비트코드 래퍼)를 변환기에 넘김 |
-| `MTLComputePipelineState` | `VVMetalComputePipeline`(`NSObject` + 공개 프로토콜, MA-42) | 변환한 SPIR-V로 만든 `VkPipeline`(threadgroup 크기·threadgroup 메모리 길이별로 캐시, §5.3). 만들 때 기본 크기로 한 번 만들어 장치가 받는지 확인. 실패는 `nil`과 `MTLLibraryErrorDomain`(변환기 `UNSUPPORTED` → `Unsupported`, 잘못된 입력 → `CompileFailure`). reflection은 만들지 않음(`nil`) |
+| `MTLComputePipelineState` | `VVMetalComputePipeline`(`NSObject` + 공개 프로토콜, MA-42) | 변환한 SPIR-V로 만든 `VkPipeline`(threadgroup 크기·threadgroup 메모리 길이별로 캐시, §5.3). 만들 때 기본 크기로 한 번 만들어 장치가 받는지 확인. 실패는 `nil`과 `MTLLibraryErrorDomain`(변환기 `UNSUPPORTED` → `Unsupported`, 잘못된 입력 → `CompileFailure`). reflection은 변환기가 AIR에서 읽은 인자 정보로 `MTLComputePipelineReflection`의 하위 클래스를 만들어 줌(WI-29.010) |
 
 - 이 객체들도 Metal의 비공개 기반 클래스(`_MTLCommandQueue`, `_MTLCommandBuffer`, `_MTLCommandEncoder`, `_MTLComputePipelineState` 등, Metal.tbd에 있음)를 상속해야 하는지는 런타임 메타데이터와 실기로 관찰해 정했습니다: 모두 필요 없음(MA-38·40·41·42, **MU-15** 해결).
 - 장치 손실과 GPU 오류(T-15)는 `MTLCommandBufferStatusError`와 오류 코드로 알립니다(REQ-096).
@@ -141,7 +141,7 @@ Metal이 요구하는 순서(MA-13, MA-21, MA-32)에 맞춥니다.
 | `br`, `phi`, `ret` | 구조화 제어 흐름(`OpSelectionMerge`, `OpLoopMerge`). 구조화할 수 없는 흐름은 오류(REQ-101). (WI-16.002) `switch`·`unreachable`과 재작성은 §5.7 |
 | `load`, `store`, `getelementptr`(주소 공간 1·2·3) | `StorageBuffer`·`Workgroup` 포인터와 `OpAccessChain` |
 | `@air.wg.barrier` | `OpControlBarrier` |
-| 내장 변수 인자(`air.thread_position_in_grid` 등 4종) | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupSize`, `WorkgroupId` |
+| 내장 변수 인자(`air.thread_position_in_grid` 등) | `LocalInvocationId`, `WorkgroupSize`, `WorkgroupId`, `NumWorkgroups`와 격자 값(§5.3 표, WI-29.010) |
 | 그 밖의 `@air.*` 내장 함수, 텍스처·샘플러, 부동소수 특수 함수 | M7 범위 밖 → 이름을 담은 오류(REQ-101) |
 
 ### 5.3 인자 배치 원칙
@@ -155,7 +155,9 @@ WI-12.006에서 확정한 대응입니다(`converter/src/spirv/Generator.cpp`). 
 | `setBytes:length:atIndex:` | (같은 binding) | 번들이 만든 작은 버퍼(4 KiB 이하는 재사용 풀)를 binding n에 |
 | `[[threadgroup(n)]]` 메모리(주소 공간 3) | `Workgroup` 변수 `uint[길이]`, 길이는 SpecId 100+n의 spec 상수(32비트 워드 수, 기본 1) | `setThreadgroupMemoryLength:atIndex:` n ÷ 4를 SpecId 100+n에 |
 | threadgroup 크기 | SpecId 0·1·2(기본 1)를 묶은 spec 상수 합성, `BuiltIn WorkgroupSize`로 꾸밈(`LocalSize 1 1 1`을 덮음) | dispatch의 threadsPerThreadgroup를 SpecId 0·1·2에, 크기별로 파이프라인 캐시 |
-| `[[thread_position_in_grid]]` | `BuiltIn GlobalInvocationId` | — |
+| dispatch가 정한 threadgroup 크기(WI-29.010) | SpecId 3·4·5(기본 0 = SpecId 0·1·2와 같음). `[[dispatch_threads_per_threadgroup]]`의 값 | 격자의 가장자리 조각에만 threadsPerThreadgroup. 조각의 실제 크기는 SpecId 0·1·2 |
+| `[[thread_position_in_grid]]` | `WorkgroupId × dispatch가 정한 크기 + LocalInvocationId`. `GlobalInvocationId`는 조각의 크기로 계산되어 가장자리에서 틀림 | 가장자리 조각은 `VK_PIPELINE_CREATE_DISPATCH_BASE_BIT` 파이프라인과 `vkCmdDispatchBase`(조각의 첫 위치) |
+| `[[threads_per_grid]]`, `[[threadgroups_per_grid]]` | push constant 32바이트(offset 0, 16의 uvec3). 0이면 `NumWorkgroups`에서 구함 | 격자를 조각으로 나눈 dispatch만 값을 넣고, 나누어떨어지는 격자와 간접 dispatch는 0 |
 | `[[thread_position_in_threadgroup]]` | `BuiltIn LocalInvocationId` | — |
 | `[[threadgroup_position_in_grid]]` | `BuiltIn WorkgroupId` | — |
 | `[[threads_per_threadgroup]]` | 위 `WorkgroupSize` spec 상수 | — |
@@ -245,7 +247,8 @@ AIR 형식은 MA-62입니다. 변환 결과의 `bindings`(종류, binding 번호
 
 - (WI-27.008) 깊이 텍스처 `depth2d`·`depth2d_array<float>`는 Depth 1인 이미지 형식이고, `sample_compare_depth_2d`는 `OpImageSampleDref*`(비교 함수는 샘플러의 compareOp: 번들이 `compareFunction`과 상수 샘플러의 `compare_func`에서 정함), `sample_depth_2d`는 표본의 x, `read_depth_2d`는 `OpImageFetch`의 x입니다. AIR의 깊이 함수에는 샘플러 뒤에 `i32 1`이 하나 더 있습니다. 기울기 표본 `sample_texture_2d_grad`(텍스처, 샘플러, 좌표, dPdx, dPdy, min_lod_clamp, i1, 오프셋, i32)는 `OpImageSampleExplicitLod` + Grad입니다.
 - (WI-27.008) 버퍼의 8·16비트 쓰기: 원소 전체가 4바이트 배수이고 4바이트로 정렬되면(`uchar4`, `half2`, `half4`) 워드로 묶어 그대로 쓰고, 아니면 원소가 든 워드에서 자기 바이트만 바꿉니다(장치·threadgroup 메모리는 원자 and로 지우고 원자 or로 넣음, 지역 변수는 읽고 고쳐 쓰기). 같은 워드의 다른 원소를 다른 스레드가 동시에 써도 서로 지우지 않습니다. LLVM `freeze`는 값 복사입니다(WI-27.003).
-- framebuffer fetch(조각에서 `[[color(n)]]` 읽기, WI-27.007 취소)와 상수가 아닌 표본 오프셋은 받지 않습니다(이름을 담은 `VVAIR2SPV_UNSUPPORTED`). 정수 텍스처는 WI-16.003, 함수 호출과 지역 변수는 WI-17.001·002(§5.8)에서 넣었습니다. 상수가 아닌 표본 오프셋은 SPIR-V `Offset` 피연산자가 Vulkan에서 gather 명령에만 허용되고(VUID-RuntimeSpirv-Offset-10213), 좌표로 흉내 내면 mip 단계 선택이 달라져 받지 않습니다(WI-17.003).
+- framebuffer fetch(조각에서 `[[color(n)]]` 읽기, WI-27.007 취소)는 받지 않습니다(이름을 담은 `VVAIR2SPV_UNSUPPORTED`). 정수 텍스처는 WI-16.003, 함수 호출과 지역 변수는 WI-17.001·002(§5.8)에서 넣었습니다. 상수가 아닌 표본 오프셋은 SPIR-V `Offset` 피연산자가 Vulkan에서 gather 명령에만 허용되어(VUID-RuntimeSpirv-Offset-10213), LOD가 0으로 정해진 표본만 좌표에 오프셋 ÷ 텍스처 크기를 더해 처리합니다(WI-29.010b). 이때 픽셀 좌표 샘플러를 묶으면 명령 버퍼가 오류로 끝납니다. 다른 LOD는 mip 단계 선택이 달라져 받지 않습니다(WI-17.003).
+- 2D 배열·큐브·3D·1D 텍스처의 표본(큐브 읽기·쓰기 제외), 읽기, 쓰기, 크기와 네 텍셀 모으기(`gather`)를 받습니다(WI-29.010b). 배열 번호는 좌표의 마지막 성분이 됩니다. 조각 함수의 `[[depth]]` 출력은 `FragDepth`입니다.
 - 상수 샘플러의 비교 함수는 `less`만 관찰했습니다. 다른 비교 함수의 값은 거절합니다.
 
 ### 5.7 구조화 제어 흐름 재작성 (WI-16.002)
@@ -303,6 +306,23 @@ Metal 컴파일러는 대부분의 함수를 인라인하지만 `noinline` 함�
 - 받지 않는 것: `simd_shuffle_rotate_*`를 뺀 회전·`quad_is_first`·`quad_active_threads_mask` 등 쓰임이 1개 이하인 함수, 정점·조각 단계의 SIMD 내장 인자(이름을 남기고 거절).
 - imageblock·타일 함수는 계속 범위 밖입니다(§5.4).
 
+### 5.10 포인터 추적과 연결 함수 (WI-29.010b, REQ-132, MA-137)
+
+SPIR-V의 Logical 주소 지정에는 포인터 값이 없습니다. 변환기는 포인터를 **뿌리(버퍼·threadgroup 인자, 전역 변수, 지역 변수) + uint 바이트 오프셋**으로 나눠 다룹니다.
+
+| 쓰임 | 처리 |
+| ---- | ---- |
+| `getelementptr`, bitcast, `phi`, `select`, `p < end` 비교 | 뿌리가 하나면 오프셋만 uint로 계산. null은 실제로 쓰이지 않는 오프셋 값 하나 |
+| 뿌리가 여럿인 포인터(조건에 따라 다른 버퍼) | 어느 메모리인지(번호)도 값으로 함께 다니고, 읽기·쓰기는 번호로 갈라지는 보조 함수로 함. 원자 연산과 8·16비트 쓰기는 받지 않음. 함께 고르는 지역 변수는 Private 변수로 만듦 |
+| 포인터를 담은 구조체(텍스처·샘플러 묶음 포함) | 값으로 만들지 않고, 꺼낼 때 넣은 값을 거슬러 찾음 |
+| 지역 변수에 넣은 포인터 | 8바이트 자리에 오프셋과 번호를 저장. 뿌리 후보는 그 자리에 쓰는 명령들에서 정적으로 구함 |
+| 셰이더 안의 상수 배열(주소 공간 2의 전역) | 초기값이 있는 Private 워드 배열 |
+| 버퍼에서 읽은 포인터(argument buffer) | 받지 않음 |
+
+- 다른 메모리와 골라 쓰는 버퍼 인자는 앱이 비워 둘 수 있습니다. 번들은 0으로 채운 4 KiB 버퍼를 대신 묶습니다. 쓰지 않는 인자(`air.arg_unused`)는 묶기를 요구하지 않습니다. 그 밖의 빠진 버퍼는 지금처럼 명령 버퍼 오류입니다.
+- 연결 함수: 셰이더가 부르는 `<이름>.MTL_VISIBLE_FN_REF`를 compute 파이프라인 서술자의 `linkedFunctions`(`functions`·`privateFunctions`)에서 찾아 비트코드를 함께 읽고 인라인합니다. 없으면 이름을 담아 거절합니다. 함수 테이블(실행 중에 고르는 호출)은 범위 밖입니다.
+- 반복문 안의 조건문에서 직후 후지배자가 다음 반복을 거쳐야 나오면, 반복 한 번 안에서 두 갈래가 만나는 블록을 합류 블록으로 씁니다(§5.7).
+
 ## 6. 시험 계획
 
 | 인수 기준 | 시험 | WI |
@@ -341,7 +361,7 @@ Metal 컴파일러는 대부분의 함수를 인라인하지만 `noinline` 함�
 | MU-12 | `-featureProfile`의 타입·값과 `initLimits`가 요구하는 한계값을 채우는 방법 — 해결(MA-30~32). 잔여: 0 말고 유효한 값이 있는지, 0이 기능 조회에 주는 영향 | 낮음 | WI-11.002 |
 | MU-13 | K1'의 user client type 5 호출 규약 — 일부 확인(MA-33). K2 확정으로 더 조사하지 않음 | 없음 | — |
 | MU-15 | 버퍼·큐·명령 버퍼·인코더·파이프라인이 Metal 비공개 기반 클래스를 상속해야 하는지, 그 SPI — 해결: 모두 필요 없음(MA-38·40·41·42) | 없음 | WI-11.004~11.007 |
-| MU-17 | Metal 검증 레이어가 우리 장치를 빼는 조건(MA-39) | 중간. 앱 개발자가 검증 레이어를 켜면 장치가 보이지 않음 | 알려진 한계로 [METAL.md](METAL.md) §4에 기록함(2026-12-04 사용자 결정, WI-13.004) |
+| MU-17 | Metal 검증 레이어가 우리 장치를 빼는 조건(MA-39) | 중간. 앱 개발자가 검증 레이어를 켜면 장치가 보이지 않음 | 해결(WI-29.011, MA-138): 검증 모드에서 `-_deviceWrapper`로 `MTLDebugDevice`를 만들어 줌(`VVMetalValidation`). 셰이더 검증은 지원하지 않아 장치를 숨김 |
 | MU-16 | 초기화 실패를 표시한 장치를 Metal이 어떻게 다루는지(§4-2) — 해결(MA-35) | 없음 | WI-11.002 |
 | R-22 | 번들 결함이 시스템 전체로 퍼짐 | 높음 | §4 안전 장치, overlay 전용 시험 |
 | T-15 | 호스트 GPU 2초 제한. Metal에서도 끊긴 작업은 성공으로 끝나고 손실은 다음 명령 버퍼에서 `DeviceRemoved`로 드러남. 실행마다 커널 zombie 컨텍스트 1개(장치 reset 때 회수, MA-43) | 중간 | 시험 커널을 짧게, VULKAN.md 안내. 손실 뒤 번들은 Vulkan을 부르지 않음(§3.4) |
@@ -401,6 +421,10 @@ WindowServer (플랫폼 바이너리, 샌드박스, _windowserver)
 | 버퍼 텍스처 (WI-20.006) | `MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:`와 비공개 `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`(QuartzCore `copy_image_to_texture`가 NoCopy 버퍼로 부름). 2D·mip 1·색 형식, offset·bytesPerRow는 텍셀 크기의 배수. IOSurface 텍스처와 같은 연결: 명령 버퍼가 처음 쓸 때 버퍼 → 이미지(GPU 복사), GPU가 썼으면 끝낼 때 이미지 → 버퍼, CPU 접근은 버퍼 메모리를 바로 씀. 공개 Metal 객체에 비공개 `globalTraceObjectID`(객체 주소)를 더함(MPS가 부름) | Venus에 선형 이미지를 버퍼 메모리에 얹는 길이 없음(MA-81). NoCopy 버퍼면 GPU가 쓴 결과는 사용자 메모리에 보이지 않음(§3.3) |
 | 선형·IOSurface 텍스처 정렬 (WI-23.006) | 장치가 답하는 선형·IOSurface 텍스처 정렬(한계값 `linearTextureAlignmentBytes`, `deviceLinear…`, `iosurface…AlignmentBytes`, `minimumTextureBufferAlignmentForPixelFormat:`)은 16바이트(지원 형식의 가장 큰 텍셀). 복사 연결이라 실제 조건은 시작·줄 길이가 텍셀 크기의 배수인 것뿐이고, 그것은 만들 때 검사함 | 256으로 답하면 QuartzCore가 줄 길이가 256 배수가 아닌 IOSurface 층 내용(WindowServer의 창·모달 표면)을 텍스처로 만들지 않고 뺌(MA-90·91) |
 | 창 몫과 쉬는 임시 버퍼 (WI-24.001) | host-visible 버퍼를 만들다 실패하면(커널의 컨텍스트별 창 몫 128 MiB에 막힘) 프로세스의 모든 임시 버퍼 풀이 쉬는 버퍼를 내놓고 한 번만 다시 만듦. 쉬는 버퍼 상한(80 MiB)은 그대로 | 풀을 줄이면 큰 화면마다 버퍼를 다시 만들어 매핑 해제 멈춤(T-12)이 늘어남. 실패할 때만 내놓음(MA-94) |
+| 창 몫의 상한과 놓는 시점 (WI-29.006) | 커널 몫은 앱 128, WindowServer 192 MiB(`vv::render::windowQuota`). 번들(`VVMetalReclaim`)은 매핑한 합을 몫 - Mesa 자리(앱 32, WindowServer 48 MiB) 안에 두려고 매핑하기 전에 쉬는 메모리를 놓고, 그래도 막히면 놓을 것이 없을 때까지 되풀이. 필요한 크기가 들어가는 가장 작은 것부터 고름. 3초 이상 조용하면 1초에 하나씩 놓아 임시 버퍼 32·풀 16 MiB까지 줄임. 풀 상한은 앱 64, WindowServer 112 MiB. 올릴 것이 없는 IOSurface 사용은 쓰기가 기록될 때만 임시 버퍼를 빌림. WI-24.001의 "한 번만 다시"와 "모두 내놓기"를 대신함 | 놓을 때마다 크기와 관계없이 약 0.1초 멈추므로 수를 줄이고 시점을 옮김. 창이 가득 차면 Mesa가 명령을 기록하지 못해 WindowServer가 끝남(MA-131·132) |
+| 매핑 메모리 읽기 (WI-29.007) | IOSurface 올리기·되돌리기와 텍스처 `getBytes`의 CPU 복사는 `VVMetalStreamCopy`(SSE4.1 스트리밍 읽기)를 씀. 원본이 일반 메모리여도 결과는 같음 | 매핑이 write-combine이라 `memcpy` 읽기는 약 250 MiB/s, 스트리밍 읽기는 약 5 GiB/s(MA-133) |
+| 이벤트·fence (WI-29.009) | 명령 버퍼를 `encodeSignalEvent:`·`encodeWaitForEvent:`에서 조각으로 잘라 차례로 제출. 신호는 앞 조각의 완료와 되돌리기 뒤에 별도 직렬 큐에서 올리고, 대기는 CPU에서 기다리며 그 명령 큐의 뒤 제출만 미룸. 실패해도 신호는 올림. fence는 객체만 있고 순서는 늘 넣는 장벽이 지킴 | `VkQueue`가 하나라 Vulkan semaphore로 기다리면 신호를 보낼 다른 명령 큐까지 막힘(MA-135) |
+| 못 하는 명령 (WI-29.009) | 렌더·compute·blit 인코더의 지원하지 않는 명령은 명령 버퍼를 오류로 끝냄. 병렬 렌더 인코더는 nil과 함께 오류로 알림. 결과가 같은 설정(기본값, 큐 장벽, 미룬 저장 방식의 Store·DontCare)은 받음 | 로그만 남기면 앱은 틀린 결과를 성공으로 봄(MA-134·135) |
 | 버퍼 메모리 재사용 (WI-26.004) | host-visible(Shared·Managed) 버퍼의 메모리는 크기 단위(4 KiB~32 MiB, 2의 거듭제곱 구간을 8칸으로 나눈 값, WI-26.013)로 잡고, 버퍼를 해제할 때 VkBuffer만 지우고 메모리는 매핑한 채 프로세스의 풀에 넣음(쉬는 메모리 상한 64 MiB). 새 버퍼는 같은 단위·메모리 종류의 메모리를 다시 쓰고(VkBuffer는 요청 길이 그대로), 처음 내용이 없으면 0으로 채움. 창 몫에 막히면 임시 버퍼 풀과 함께 이 풀도 비우고 다시 시도. 풀은 Vulkan 백엔드를 붙잡지 않고, 백엔드가 장치를 없애기 직전에 자기 항목을 놓음 | 매핑 메모리 해제가 약 100 ms 장치를 멈춰(T-12) WindowServer 모드 전환 때 해제 275회가 각각 막혔음(MA-102). 32 MiB보다 큰 버퍼는 풀에 넣지 않음(창 몫). 처음의 2의 거듭제곱 단위는 쓰는 중인 버퍼를 최대 2배로 키워 큰 HiDPI 모드에서 창 몫을 채웠음(MA-105) |
 | IOSurface 올리기 건너뛰기 (WI-26.005) | IOSurface 이미지마다 이미지와 IOSurface 내용이 같아졌을 때의 IOSurface seed를 기록(올린 직후는 잠글 때 받은 seed, GPU 결과를 되돌린 직후는 쓰기 잠금을 푼 뒤의 seed). 다음 올리기에서 seed가 그대로면 CPU 복사와 GPU 복사를 건너뜀. 되돌리기를 버리거나 되돌리기 잠금이 실패하면 기록을 지움. 되돌리기는 줄이지 않음(다른 프로세스가 CPU로 읽을 수 있음) | WindowServer 모드 전환의 올리기가 대부분 바뀌지 않은 IOSurface였음(MA-103). 알려진 한계: 되돌린 뒤 잠금을 풀고 seed를 읽는 사이에 다른 쪽이 쓰면 그 쓰기를 놓칠 수 있음(같은 IOSurface에 GPU 결과와 다른 CPU 쓰기가 동시에 오는 경우로, 순서가 정해지지 않음) |
 | IOSurface 이미지 공유 (WI-20.001) | 장치 안에서 같은 IOSurface(ID·평면·크기)를 감싼 텍스처는 VkImage 하나를 나눔(형식이 같거나 텍셀 크기가 같은 색 형식이고, 이미지가 새 텍스처의 용도를 모두 가질 때. 아니면 따로 만듦). 이미지는 "쓰기를 기록했지만 아직 되돌리지 않은 명령 버퍼 수"를 셈(기록이 처음 쓸 때 늘리고, 되돌리기 복사 뒤나 기록을 버릴 때 줄임). 0보다 크면 새 명령 버퍼는 IOSurface에서 올리지 않고 이미지를 그대로 씀(한 장치의 명령 버퍼는 한 Vulkan 큐에 커밋 순서로 제출) | 앞 결과를 지키고 올리기도 줄임(MA-78). 되돌리기가 남은 동안 CPU가 IOSurface에 쓴 내용은 이미지에 반영되지 않음(한계 (2)와 같은 종류) | 정확성 우선(PHASE-PLAN-15 §3) |

@@ -17,7 +17,7 @@ namespace {
 
 using namespace vvair2spv;
 
-constexpr const char *kVersion = "0.3.0";  // 0.2.0: 정점·조각(WI-15.004), 0.3.0: 텍스처·수학(WI-15.005)
+constexpr const char *kVersion = "0.5.0";  // 0.2.0: 정점·조각(WI-15.004), 0.3.0: 텍스처·수학(WI-15.005), 0.4.0: 격자·인자 정보(WI-29.010), 0.5.0: 포인터 추적·연결 함수(WI-29.010b)
 
 void clearResult(vvair2spv_result *out)
 {
@@ -33,6 +33,10 @@ void clearResult(vvair2spv_result *out)
     out->render_target_mask = 0;
     out->bindings = nullptr;
     out->binding_count = 0;
+    out->uses_grid_constants = 0;
+    out->optional_buffer_mask = 0;
+    out->arguments = nullptr;
+    out->argument_count = 0;
 }
 
 char *copyString(const std::string &text)
@@ -52,6 +56,66 @@ vvair2spv_status fail(vvair2spv_result *out, vvair2spv_status status, const std:
         std::memcpy(out->error, message.c_str(), message.size() + 1);
     }
     return status;
+}
+
+// 인자 정보를 옮긴다. 메모리가 모자라면 false(담은 데까지는 vvair2spv_result_free가 해제한다).
+bool copyArguments(const ir::Function &function, vvair2spv_result *out)
+{
+    std::vector<std::pair<const ir::Argument *, vvair2spv_argument_kind>> chosen;
+    constexpr uint32_t kThreadgroupAddressSpace = 3;
+    for (const ir::Argument &argument : function.arguments) {
+        if (!argument.locationIndex) {
+            continue;
+        }
+        if (argument.role == ir::ArgumentRole::Buffer) {
+            chosen.emplace_back(&argument, argument.addressSpace == kThreadgroupAddressSpace ? VVAIR2SPV_ARGUMENT_THREADGROUP
+                                                                                             : VVAIR2SPV_ARGUMENT_BUFFER);
+        } else if (argument.role == ir::ArgumentRole::Texture) {
+            chosen.emplace_back(&argument, VVAIR2SPV_ARGUMENT_TEXTURE);
+        } else if (argument.role == ir::ArgumentRole::Sampler) {
+            chosen.emplace_back(&argument, VVAIR2SPV_ARGUMENT_SAMPLER);
+        }
+    }
+    if (chosen.empty()) {
+        return true;
+    }
+    out->arguments = static_cast<vvair2spv_argument *>(std::calloc(chosen.size(), sizeof(vvair2spv_argument)));
+    if (out->arguments == nullptr) {
+        return false;
+    }
+    out->argument_count = chosen.size();
+    for (size_t i = 0; i < chosen.size(); ++i) {
+        const ir::Argument &from = *chosen[i].first;
+        vvair2spv_argument &to = out->arguments[i];
+        to.kind = chosen[i].second;
+        to.index = *from.locationIndex;
+        to.name = copyString(from.name);
+        to.type_name = copyString(from.argTypeName);
+        to.size = from.argTypeSize;
+        to.align = from.argTypeAlign;
+        to.access = from.access == ir::Access::ReadWrite ? 1 : from.access == ir::Access::Write ? 2 : 0;
+        to.used = from.unused ? 0 : 1;
+        if (to.name == nullptr || to.type_name == nullptr) {
+            return false;
+        }
+        if (from.members.empty()) {
+            continue;
+        }
+        to.members = static_cast<vvair2spv_struct_member *>(std::calloc(from.members.size(), sizeof(vvair2spv_struct_member)));
+        if (to.members == nullptr) {
+            return false;
+        }
+        to.member_count = from.members.size();
+        for (size_t m = 0; m < from.members.size(); ++m) {
+            const ir::StructMember &member = from.members[m];
+            to.members[m] = {copyString(member.name), copyString(member.typeName), member.offset, member.size, member.arrayLength,
+                             member.parent, member.isStruct ? 1 : 0};
+            if (to.members[m].name == nullptr || to.members[m].type_name == nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 vvair2spv_status convert(const void *bitcode, size_t size, const char *functionName, bool graphics,
@@ -78,8 +142,20 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
         }
         generateOptions.varyings = std::move(varyings);
     }
+    std::vector<air::LinkedFunction> linked;
+    for (size_t i = 0; options != nullptr && i < options->linked_function_count; ++i) {
+        const vvair2spv_linked_function &function = options->linked_functions[i];
+        if (function.bitcode == nullptr || function.name == nullptr) {
+            return fail(out, VVAIR2SPV_INVALID_ARGUMENT, "linked_functions has an empty entry");
+        }
+        const air::WrapperResult unwrapped = air::extractBitcode(static_cast<const uint8_t *>(function.bitcode), function.size);
+        if (!unwrapped.ok) {
+            return fail(out, VVAIR2SPV_INVALID_INPUT, std::string("invalid AIR bitcode of linked function ") + function.name + ": " + unwrapped.error);
+        }
+        linked.push_back({unwrapped.bitcode, function.name});
+    }
     const air::ReadResult read =
-        graphics ? air::readEntry(wrapper.bitcode, functionName) : air::readKernel(wrapper.bitcode, functionName);
+        graphics ? air::readEntry(wrapper.bitcode, functionName, linked) : air::readKernel(wrapper.bitcode, functionName, linked);
     switch (read.status) {
     case air::ReadStatus::Ok:
         break;
@@ -113,6 +189,11 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
                                                           : VVAIR2SPV_STAGE_KERNEL;
     out->vertex_input_mask = generated.vertexInputMask;
     out->render_target_mask = generated.renderTargetMask;
+    out->uses_grid_constants = generated.usesGridConstants ? 1 : 0;
+    out->optional_buffer_mask = generated.optionalBufferMask;
+    if (!copyArguments(read.module.kernel, out)) {
+        return VVAIR2SPV_INTERNAL;
+    }
     if (!generated.bindings.empty()) {
         out->bindings = static_cast<vvair2spv_binding *>(std::calloc(generated.bindings.size(), sizeof(vvair2spv_binding)));
         if (out->bindings == nullptr) {
@@ -128,6 +209,7 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
             out->bindings[i].arrayed = b.arrayed ? 1 : 0;
             out->bindings[i].sampler_state[0] = b.samplerState[0];
             out->bindings[i].sampler_state[1] = b.samplerState[1];
+            out->bindings[i].requires_normalized_coordinates = b.requiresNormalizedCoordinates ? 1 : 0;
         }
     }
     if (!generated.varyings.empty()) {
@@ -157,7 +239,11 @@ extern "C" vvair2spv_status vvair2spv_convert(const void *bitcode, size_t size, 
     clearResult(out);
     // C 경계 밖으로 예외를 내보내지 않는다. 원인은 결과의 error에 담는다.
     try {
-        return convert(bitcode, size, function_name, false, nullptr, out);
+        const vvair2spv_status status = convert(bitcode, size, function_name, false, nullptr, out);
+        if (status == VVAIR2SPV_INTERNAL) {
+            vvair2spv_result_free(out);  // 결과를 담다 메모리가 모자랐으면 담은 데까지 해제한다
+        }
+        return status;
     } catch (const std::bad_alloc &) {
         vvair2spv_result_free(out);
         return VVAIR2SPV_INTERNAL;
@@ -201,6 +287,17 @@ extern "C" void vvair2spv_result_free(vvair2spv_result *out)
     }
     std::free(out->varyings);
     std::free(out->bindings);
+    for (size_t i = 0; out->arguments != nullptr && i < out->argument_count; ++i) {
+        vvair2spv_argument &argument = out->arguments[i];
+        std::free(argument.name);
+        std::free(argument.type_name);
+        for (size_t m = 0; argument.members != nullptr && m < argument.member_count; ++m) {
+            std::free(argument.members[m].name);
+            std::free(argument.members[m].type_name);
+        }
+        std::free(argument.members);
+    }
+    std::free(out->arguments);
     clearResult(out);
 }
 

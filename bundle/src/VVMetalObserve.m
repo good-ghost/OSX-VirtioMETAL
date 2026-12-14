@@ -8,7 +8,12 @@
 #import <os/lock.h>
 #import <os/log.h>
 
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static const char *const kLogSubsystem = "local.virtiovga.VirtioMetal";
 static const char *const kLogCategory = "observe";
@@ -19,7 +24,7 @@ static const char *const kObservedClasses[] = {
     "VVMetalDevice",        "VVMetalBuffer",          "VVMetalCommandQueue",    "VVMetalCommandBuffer",
     "VVMetalBlitEncoder",   "VVMetalComputeEncoder",  "VVMetalComputePipeline",
     "VVMetalSamplerState",  "VVMetalDepthStencilState", "VVMetalTexture", "VVMetalRenderPipeline",
-    "VVMetalRenderEncoder",
+    "VVMetalRenderEncoder", "VVMetalHeap",
 };
 // 수명 관리·런타임 질의처럼 기록할 뜻이 없거나 가로채면 위험한 선택자
 static const char *const kExcludedSelectors[] = {
@@ -31,7 +36,7 @@ static const char *const kExcludedSelectors[] = {
     "mutableCopy", "copyWithZone:", "mutableCopyWithZone:",
     // 번들 내부끼리 부르는 메서드(다른 프로세스의 호출이 아님)
     "vkBuffer", "bufferMask", "threadgroupMask", "pipelineLayout", "setLayout",
-    "pipelineForThreadgroupSize:threadgroupWords:", "encoderEnded", "encoderFailed:",
+    "usesGridConstants", "substituteForBuffer:", "usesPixelCoordinates", "pipelineForThreadgroupSize:nominalSize:threadgroupWords:", "encoderEnded", "encoderFailed:",
     "formatInfo", "baseLevel", "baseLayer", "sliceCount", "sizeOfLevel:", "containsRegion:level:slice:",
     "useInRecording:write:", "sampledView", "storageView", "attachmentViewForLevel:slice:", "imageWidth", "imageHeight",
     "pipeline", "pipelineLayout", "topologyClass", "vertexBufferMask", "colorAttachmentCount", "hasDepth", "hasStencil",
@@ -61,8 +66,69 @@ static BOOL isPowerOfTwo(uint64_t value)
 }
 
 // 호출 수를 세고, 1·2·4·8… 번째면 남긴다.
+#ifdef VV_DEBUG
+// 조사용(WI-29.004, 디버그 번들만): 최근 호출을 돌려 담아 두었다가 SIGABRT 때 멈춘 스레드의 것을 순서대로 기록한다.
+// 보통 기록은 횟수가 2의 거듭제곱일 때만 남아 끝나기 직전의 호출을 알 수 없다(QuartzCore assert, MA-130).
+enum { kRingEntries = 1024, kRingTextLength = 200, kRingDumpEntries = 120 };
+typedef struct {
+    uint64_t thread;
+    char text[kRingTextLength];
+} RingEntry;
+static RingEntry gRing[kRingEntries];
+static atomic_ulong gRingNext;
+static struct sigaction gPreviousAbortAction;
+
+static uint64_t currentThreadId(void)
+{
+    uint64_t thread = 0;
+    pthread_threadid_np(NULL, &thread);
+    return thread;
+}
+
+static void ringAdd(const char *className, const char *event, const char *name, NSString *detail)
+{
+    RingEntry *entry = &gRing[atomic_fetch_add(&gRingNext, 1) % kRingEntries];
+    entry->thread = currentThreadId();
+    snprintf(entry->text, sizeof entry->text, "%s %s %s%s", className, event, name, detail.UTF8String ?: "");
+}
+
+// 신호 처리기 안에서 os_log를 부르는 것은 안전하지 않지만, 프로세스가 이미 끝나는 중이고 디버그 조사에만 쓴다.
+static void dumpRingOnAbort(int signalNumber)
+{
+    const uint64_t thread = currentThreadId();
+    const unsigned long next = atomic_load(&gRingNext);
+    const unsigned long available = next < kRingEntries ? next : kRingEntries;
+    unsigned long first = next - available;
+    unsigned long matching = 0;
+    for (unsigned long i = next; i > next - available && matching < kRingDumpEntries; i--) {
+        if (gRing[(i - 1) % kRingEntries].thread == thread) {
+            matching++;
+            first = i - 1;
+        }
+    }
+    for (unsigned long i = first; i < next; i++) {
+        const RingEntry *entry = &gRing[i % kRingEntries];
+        if (entry->thread == thread) {
+            os_log_error(observeLog(), "abort-ring %lu %{public}s", i, entry->text);
+        }
+    }
+    sigaction(signalNumber, &gPreviousAbortAction, NULL);
+    raise(signalNumber);
+}
+
+static void installAbortRing(void)
+{
+    struct sigaction action = {.sa_handler = dumpRingOnAbort};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGABRT, &action, &gPreviousAbortAction);
+}
+#endif
+
 static void record(Class cls, const char *event, const char *name, NSString *detail)
 {
+#ifdef VV_DEBUG
+    ringAdd(class_getName(cls), event, name, detail);
+#endif
     NSString *key = [NSString stringWithFormat:@"%s %s %s", class_getName(cls), event, name];
     uint64_t count;
     os_unfair_lock_lock(&gCountLock);
@@ -238,6 +304,9 @@ static void recordDescriptors(Class cls, NSInvocation *invocation)
         if (summary == nil) {
             continue;
         }
+#ifdef VV_DEBUG
+        ringAdd(class_getName(cls), "desc", name, [@" " stringByAppendingString:summary]);
+#endif
         NSString *key = [NSString stringWithFormat:@"%s %s %@", class_getName(cls), name, summary];
         BOOL fresh;
         os_unfair_lock_lock(&gCountLock);
@@ -252,6 +321,52 @@ static void recordDescriptors(Class cls, NSInvocation *invocation)
     }
 }
 
+#ifdef VV_DEBUG
+// 조사용(WI-29.002, 디버그 번들만): 이 root 소유 표시 파일이 있으면 번들 클래스에 없는 선택자에 0을 돌려주는 빈 구현을
+// 붙이고 기록한다. 새 macOS의 WindowServer가 부르는 빠진 메서드를 한 번의 부팅으로 모으려는 것이다(하나 빠질 때마다
+// 예외로 끝나면 부팅마다 하나씩만 보인다, MA-127). 실수 반환값·큰 구조체 반환은 맞지 않으므로 조사에만 쓴다.
+static const char *const kSwallowMarkerPath = "/private/var/tmp/vvmetal-swallow-unknown";
+
+static BOOL swallowEnabled(void)
+{
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        struct stat info;
+        enabled = lstat(kSwallowMarkerPath, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == 0;
+    });
+    return enabled;
+}
+
+// 실제로 보낸 메시지만 삼킨다(respondsToSelector:로 묻기만 한 선택자는 그대로 "없음"). 메시지 전달 경로에서 인자 수만큼
+// 정수 인자를 받고 정수 0을 돌려주는 서명을 만들어 준다.
+static NSMethodSignature *swallowSignature(SEL selector)
+{
+    const char *name = sel_getName(selector);
+    if (name[0] == '_') {
+        return nil;  // 내부용 선택자는 삼키지 않는다
+    }
+    NSMutableString *types = [NSMutableString stringWithString:@"Q@:"];
+    for (const char *p = name; *p != '\0'; p++) {
+        if (*p == ':') {
+            [types appendString:@"Q"];
+        }
+    }
+    return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+}
+
+static NSMethodSignature *observeMethodSignature(id self, SEL _cmd, SEL selector)
+{
+    Class cls = observedClassOf(self, "methodSignatureForSelector:");
+    IMP original = cls != Nil ? originalImp(cls, "methodSignatureForSelector:") : NULL;
+    NSMethodSignature *signature = original != NULL ? ((NSMethodSignature * (*)(id, SEL, SEL)) original)(self, _cmd, selector) : nil;
+    if (signature == nil && swallowEnabled()) {
+        signature = swallowSignature(selector);
+    }
+    return signature;
+}
+#endif
+
 static void observeForwardInvocation(id self, SEL _cmd, NSInvocation *invocation)
 {
     const SEL selector = invocation.selector;
@@ -265,6 +380,18 @@ static void observeForwardInvocation(id self, SEL _cmd, NSInvocation *invocation
         record(cls, "call", sel_getName(selector), returnSummary(invocation));
         return;
     }
+#ifdef VV_DEBUG
+    if (cls != Nil && swallowEnabled() && !class_respondsToSelector(object_getClass(self), selector) &&
+        sel_getName(selector)[0] != '_') {
+        uint64_t zero = 0;
+        if (invocation.methodSignature.methodReturnLength == sizeof zero) {
+            [invocation setReturnValue:&zero];
+        }
+        os_log_error(observeLog(), "%{public}s swallowed unknown %{public}s (debug)", class_getName(cls), sel_getName(selector));
+        record(cls, "swallowed", sel_getName(selector), nil);
+        return;
+    }
+#endif
     // 관찰하지 않은 선택자: 원래 처리(인식하지 못한 선택자 예외 등)로 넘긴다.
     IMP original = cls != Nil ? originalImp(cls, "forwardInvocation:") : NULL;
     if (original != NULL) {
@@ -403,6 +530,11 @@ static void observeClass(Class cls, NSUInteger *hooked, NSUInteger *skipped)
     hookRuntimeMethod(cls, @selector(forwardInvocation:), (IMP)observeForwardInvocation);
     hookRuntimeMethod(cls, @selector(respondsToSelector:), (IMP)observeRespondsToSelector);
     hookRuntimeMethod(cls, @selector(doesNotRecognizeSelector:), (IMP)observeDoesNotRecognize);
+#ifdef VV_DEBUG
+    if (swallowEnabled()) {
+        hookRuntimeMethod(cls, @selector(methodSignatureForSelector:), (IMP)observeMethodSignature);
+    }
+#endif
 }
 
 void VVMetalObserveInstall(void)
@@ -412,6 +544,9 @@ void VVMetalObserveInstall(void)
         gCounts = [NSMutableDictionary dictionary];
         gDescriptorSeen = [NSMutableSet set];
         gOriginals = [NSMutableDictionary dictionary];
+#ifdef VV_DEBUG
+        installAbortRing();
+#endif
         for (size_t i = 0; i < sizeof kObservedClasses / sizeof kObservedClasses[0]; i++) {
             Class cls = objc_getClass(kObservedClasses[i]);
             if (cls == Nil) {

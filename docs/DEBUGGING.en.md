@@ -202,7 +202,7 @@ Check: the first command returns `PE_parse_boot_argn at bootargs.c:196`.
 
 ## 4. Preparing test VMs for several macOS builds (WI-28.011)
 
-Each supported build (13, 14, 15, 26, [INSTALL.en.md](INSTALL.en.md#supported-macos-builds-0140)) gets its own test VM, and the same distribution bundle is installed and tested on each. The default OSX-KVM setup boots OpenCore from a separate disk (`OpenCore.qcow2`, `snapshot=on`), so changes to config.plist do not survive the next boot. Test VMs move OpenCore into the EFI partition of the macOS disk and boot from that disk alone (the same setup as the development VM).
+Each supported build (13, 14, 15, 26, [INSTALL.en.md](INSTALL.en.md#supported-macos-builds)) gets its own test VM, and the same distribution bundle is installed and tested on each. The default OSX-KVM setup boots OpenCore from a separate disk (`OpenCore.qcow2`, `snapshot=on`), so changes to config.plist do not survive the next boot. Test VMs move OpenCore into the EFI partition of the macOS disk and boot from that disk alone (the same setup as the development VM).
 
 1. Make a copy of the VM disk on the host (the way back).
 2. Boot with the OpenCore disk attached and find the two EFI partitions in the guest (`diskutil list`; usually `disk0s1` on the OpenCore disk and `disk1s1` on the macOS disk).
@@ -211,4 +211,39 @@ Each supported build (13, 14, 15, 26, [INSTALL.en.md](INSTALL.en.md#supported-ma
 5. Then do the OpenCore setup (`opencore-setup.sh`, boot-args, SIP). Setup done before the copy is overwritten by it.
 6. Install the pkg from the distribution bundle. On a new VM with SIP on, the pkg defers kext registration and `opencore-setup.sh` completes it ([NEW-VM-INSTALL.en.md](NEW-VM-INSTALL.en.md) §4, §5). Install the Metal bundle with `metal-bundle.sh install` at SIP 0x203.
 
-Per-build regressions copy the development VM's `build/metal-tools` and `build/metal-kernels` plus the test shader sources (`converter/tests/fixtures/*.metal`, `tests/metal/kernels/*.metal`) to the VM and run the same commands (METAL-ANALYSIS MA-125). The test VMs have no compiler, and calling developer tools such as `otool` or `python3` brings up the command line tools install dialog.
+Run per-build regressions with the script in §4.1. To test WindowServer compositing on a build outside the allow list, make a disk copy of that VM, install the debug bundle and turn it on with `sudo metal-ws.sh on --test` (creates the marker `/private/var/tmp/vvmetal-ws-test`; refused with the release bundle). To turn it off use `sudo metal-ws.sh off` (also removes the marker) and go back to the release bundle (WI-29.001). The test VMs have no compiler, and calling developer tools such as `otool` or `python3` brings up the command line tools install dialog.
+
+### 4.1 Checking a new macOS build and per-build regressions (WI-29.014)
+
+Use the same script before adding a new macOS build to the supported list and for regressions on a supported build. One run compares the interfaces, reconverts the test shaders and runs the regressions, and reports only what differs from the baseline. Remote Login must be on in the VM.
+
+1. On the development VM, make the regression kit and copy it to `build/` in the host repository. The kit holds the test tools, the test shader sources and an interface dump of the development VM, which is the base for the comparison.
+
+```bash
+tests/metal/regkit.sh
+```
+
+2. On the host (Linux), build the converter library (`converter/build.sh`, in an environment with `llvm-config-19` and `spirv-val`).
+3. Run the check on the host. If the converter tools are in a container, pass the command that enters it with `--linux-run`.
+
+```bash
+scripts/host/vv-new-build.sh --app --linux-run "distrobox enter <container> --" <user>@<vm-address>
+```
+
+`--app` also tests an app opened through the allow list (needs passwordless `sudo` in the VM; only the test app is added for a moment and removed). Results stay in `build/new-build/<build number>/`. The exit code is 0 (all the same), 1 (something differs) or 2 (could not run). `--check <result folder>` repeats only the comparison without a VM. The script prints in Korean; the table gives the messages as printed.
+
+| Output | Meaning | What to do |
+| ------ | ------- | ---------- |
+| `확인할 것: _limits 배치` (to review: `_limits` layout) | The limits structure of `_MTLDevice` differs from the base. Normal on 13 (`22H730`) | On a new build, check that `bundle/src/VVMetalLimits.m` accepts the layout |
+| `확인할 것: … 필수 메서드` (to review: required methods) | Protocols the bundle's objects follow have more required methods. Normal on 26 (`25G342`) | Compare the names in `iface-compare.txt` with the bundle sources |
+| `다름: 함수 객체에 bitcodeData가 없음`, `다름: _MTLDevice가 구현하지 않은 …` (differs: `bitcodeData` missing, device methods not implemented) | An interface the bundle relies on is missing | Do not add the build to the supported list before the bundle is fixed |
+| `다름: 변환 또는 spirv-val 실패` (differs: conversion or spirv-val failed) | The AIR of that build's compiler has another form (as in MA-123, 124) | Read the reasons in `convert.txt` and fix the converter |
+| `다름: <test name>` (differs) | A regression result is not the one in `tests/metal/regress-baseline.txt` | Look at `logs/<test name>.txt` |
+
+For **a new build that is not on the list**:
+
+1. Run step 3 without the driver. There is no device, so only the interfaces are compared and the exit code is 1.
+2. If the interfaces look fine, make a copy of the VM disk and install the pkg and the **debug** bundle. `metal-bundle.sh install` refuses builds that are not on the list, so add the new build to `TARGET_BUILDS` only in the copy you moved to the VM.
+3. Run step 3 again with `--assume-build 24H241`. Only the debug bundle follows this value, and only in the test processes.
+4. If nothing differs, and with the user's confirmation, change `VV_METAL_BUILDS` in `scripts/macos-target.sh` together with the places listed at the top of that file (the build scripts check that they match). Run step 3 with the release bundle and without `--assume-build`, and check for exit code 0.
+5. Allow WindowServer compositing (`VV_METAL_WS_BUILDS`) only for builds that pass the separate switch-on test (last paragraph of §4 above, REQUIREMENT Q-30).

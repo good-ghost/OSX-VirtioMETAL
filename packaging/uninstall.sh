@@ -21,6 +21,10 @@ fi
 if [[ -x "$SUPPORT_DIR/metal-ws.sh" ]]; then
     "$SUPPORT_DIR/metal-ws.sh" off --yes || print -u2 "WindowServer 켬 조건을 끄지 못했습니다. boot-args를 확인해 주세요."
 fi
+# 우리가 만든 디스플레이 재정의 파일을 지웁니다. 다른 도구의 파일이면 남깁니다(WI-29.012).
+if [[ -x "$SUPPORT_DIR/display-modes.sh" ]]; then
+    "$SUPPORT_DIR/display-modes.sh" off || print -u2 "디스플레이 재정의 파일을 지우지 못했습니다."
+fi
 "$SUPPORT_DIR/opencore-setup.sh" --remove "$@"
 
 console_user=$(stat -f %Su /dev/console)

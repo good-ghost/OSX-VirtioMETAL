@@ -98,7 +98,8 @@ done
 "$(xcrun --find dsymutil)" "$BUNDLE/Contents/MacOS/$NAME" -o "$DSYM"
 "$(xcrun --find strip)" -S "$BUNDLE/Contents/MacOS/$NAME"
 
-sed -e "s/@VERSION@/$VERSION/g" -e "s/@MIN_MACOS@/$DEPLOYMENT_TARGET/g" "$INFO_TEMPLATE" > "$BUNDLE/Contents/Info.plist"
+# VVBuildConfiguration(debug|release)은 metal-ws.sh의 시험용 켜기가 디버그 번들인지 볼 때 쓴다(WI-29.001).
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@MIN_MACOS@/$DEPLOYMENT_TARGET/g" -e "s/@CONFIG@/$CONFIG/g" "$INFO_TEMPLATE" > "$BUNDLE/Contents/Info.plist"
 cp "$ICD_SRC" "$BUNDLE/Contents/Frameworks/libvulkan_virtio.dylib"
 cp "$MESA_LICENSE" "$BUNDLE/Contents/Resources/MESA-LICENSE.rst"
 cp "$LLVM_LICENSE" "$BUNDLE/Contents/Resources/LLVM-LICENSE.TXT"

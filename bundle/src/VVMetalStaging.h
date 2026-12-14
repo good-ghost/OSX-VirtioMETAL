@@ -33,9 +33,12 @@ NS_ASSUME_NONNULL_BEGIN
 // 이 프로세스의 풀들이 쉬게 둔 임시 버퍼 수(자원 회수 시험용). 이 버퍼들은 장치가 사는 동안 남는다.
 long VVMetalIdleStagingBufferCount(void);
 
-// 이 프로세스의 모든 풀이 쉬게 둔 임시 버퍼를 해제하고, 해제한 바이트 수를 돌려준다(WI-24.001, METAL-ANALYSIS MA-94).
-// host-visible 버퍼를 만들지 못했을 때 부른다: 매핑한 버퍼는 커널이 컨텍스트마다 호스트 창의 몫(절반)까지만 허락하므로,
-// 쉬는 임시 버퍼가 그 몫을 차지하면 새 버퍼의 매핑이 VK_ERROR_MEMORY_MAP_FAILED로 실패한다.
-NSUInteger VVMetalStagingTrimAll(void);
+// 매핑한 버퍼는 커널이 컨텍스트마다 호스트 창의 몫까지만 허락하므로(MA-94·131), 쉬는 임시 버퍼가 그 몫을 차지하면 새 버퍼의
+// 매핑이 VK_ERROR_MEMORY_MAP_FAILED로 실패한다. VVMetalReclaim이 이 함수로 자리를 낸다.
+// 쉬는 임시 버퍼가 keepBytes를 넘는 풀에서 가장 오래 쉰 것 하나를 내놓고 그 바이트 수를, 없으면 0을 돌려준다(WI-29.006).
+NSUInteger VVMetalStagingReleaseOldest(NSUInteger keepBytes);
+// 막혔을 때 자리를 낸다: minBytes가 0이 아니면 그 크기 이상인 것 가운데 가장 작은 것, 0이면 가장 큰 것 하나를 놓고 그 바이트
+// 수를, 없으면 0을 돌려준다(WI-29.006).
+NSUInteger VVMetalStagingRelease(NSUInteger minBytes);
 
 NS_ASSUME_NONNULL_END

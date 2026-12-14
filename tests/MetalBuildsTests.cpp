@@ -14,10 +14,23 @@ VV_TEST(metalBuilds_supportedListHasFourBuilds)
 
 VV_TEST(metalBuilds_windowServerOnlyTestedBuilds)
 {
-    // Q-30 결정 C: 켬 조건 시험을 통과한 빌드만. 지금은 24H241.
-    VV_EXPECT(VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, "24H241"));
+    // Q-30 결정 C: 켬 조건 시험을 통과한 빌드만. 26(25G342)은 WindowServer 충돌이 남아 넣지 않는다(WI-29.004, MA-130).
+    for (const char *build : {"22H730", "23J631", "24H241"}) {
+        VV_EXPECT(VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, build));
+        VV_EXPECT(VVMetalWindowServerBuildAllowed(build, false, false));
+    }
     VV_EXPECT(!VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, "25G342"));
-    VV_EXPECT(!VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, "22H730"));
+}
+
+VV_TEST(metalBuilds_windowServerTestMarkerOnlyInDebug)
+{
+    // WI-29.001: 목록 밖 빌드는 디버그 번들 + 시험 표시일 때만. 목록 안 빌드는 표시와 관계없이 허용.
+    VV_EXPECT(!VVMetalWindowServerBuildAllowed("25G342", false, false));
+    VV_EXPECT(!VVMetalWindowServerBuildAllowed("25G342", false, true));
+    VV_EXPECT(!VVMetalWindowServerBuildAllowed("25G342", true, false));
+    VV_EXPECT(VVMetalWindowServerBuildAllowed("25G342", true, true));
+    VV_EXPECT(VVMetalWindowServerBuildAllowed("24H241", false, false));
+    VV_EXPECT(VVMetalWindowServerBuildAllowed("24H241", true, false));
 }
 
 VV_TEST(metalBuilds_wholeWordsOnly)

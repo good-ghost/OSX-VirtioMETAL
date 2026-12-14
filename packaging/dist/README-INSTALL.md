@@ -6,7 +6,7 @@ QEMU `virtio-vga-gl`(Venus) 위의 macOS 게스트를 위한 실험용 드라이
 
 | 항목 | 조건 |
 | ---- | ---- |
-| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`. 다른 빌드에서는 Metal 장치가 생기지 않습니다. WindowServer 합성(시험 기능)은 `24H241`에서만 켤 수 있고, 13·14는 드라이버가 폴링으로 동작합니다 |
+| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`. 다른 빌드에서는 Metal 장치가 생기지 않습니다. WindowServer 합성(시험 기능)은 `22H730`·`23J631`·`24H241`에서만 켤 수 있고, 13·14는 드라이버가 폴링으로 동작합니다. 시스템 잠자기는 끄고 쓰세요(INSTALL §8) |
 | 호스트 | QEMU `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on`(또는 같은 GL 표시) |
 | 부트로더 | OpenCore |
 | 서명 | 없음. Apple 서명·공증을 받지 않았습니다 |
@@ -71,7 +71,7 @@ Metal 번들은 `/Library/GPUBundles`에 들어가야 하고, 이 폴더는 SIP�
    ```bash
    sudo ./metal-bundle.sh install
    ```
-4. 확인: `./metal-bundle.sh status`. 장치는 허용한 프로세스(환경 변수 `VVMETAL_ENABLE=1`)에만 보입니다(METAL §3).
+4. 확인: `./metal-bundle.sh status`. 장치는 허용한 프로세스(환경 변수 `VVMETAL_ENABLE=1`로 실행했거나 `metal-apps.sh`로 허용한 앱)에만 보입니다(METAL §3).
 
 WindowServer 합성(시험 기능, 기본 꺼짐)은 시스템 설정의 VirtioVGA 패널에서 켜고 끕니다. 켜면 **AMFI(시스템 전체 코드 서명 검사)가 꺼집니다.** 위험과 되돌리는 방법은 METAL §8과 패널의 설명을 먼저 읽어 주세요.
 

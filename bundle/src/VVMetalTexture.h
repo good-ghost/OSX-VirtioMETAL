@@ -2,6 +2,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 
+#import "VVMetalHeap.h"
 #import "VVMetalRecording.h"
 #import "VVMetalTextureFormat.h"
 #import "VVMetalVulkan.h"
@@ -28,7 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 // 텍스처 하나 또는 다른 텍스처의 뷰. 뷰는 같은 VVMetalImage를 쓰고 시작 mip·레이어만 다르다.
-@interface VVMetalTexture : NSObject <MTLTexture>
+@interface VVMetalTexture : NSObject <MTLTexture, VVMetalHeapResource>
 
 // 실패(지원하지 않는 형식·종류·용도, 범위 밖 크기, Vulkan 할당 실패)하면 nil이고 이유를 로그에 남긴다.
 + (nullable instancetype)textureWithDevice:(id<MTLDevice>)device descriptor:(MTLTextureDescriptor *)descriptor;

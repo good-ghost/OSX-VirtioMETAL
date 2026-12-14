@@ -34,6 +34,7 @@ bool probedType(UInt32 type)
     }
     return false;
 }
+constexpr unsigned kQuotaPropertyBits = 64;
 } // namespace
 
 VVMetalAccelerator *VVMetalAccelerator::publish(VirtioGpuDevice *device, bool allowWindowServer)
@@ -50,6 +51,11 @@ VVMetalAccelerator *VVMetalAccelerator::publish(VirtioGpuDevice *device, bool al
     if (allowWindowServer) {
         service->setProperty(m::kWindowServerAllowedKey, kOSBooleanTrue);
     }
+    VVRenderDeviceInfo info = {};
+    device->describeRender(&info, false);
+    service->setProperty(m::kWindowQuotaKey, info.maxMappedBytes, kQuotaPropertyBits);
+    device->describeRender(&info, true);
+    service->setProperty(m::kWindowServerQuotaKey, info.maxMappedBytes, kQuotaPropertyBits);
     service->publishStats(service->mRefusals);
     if (!service->attach(device)) {
         service->release();

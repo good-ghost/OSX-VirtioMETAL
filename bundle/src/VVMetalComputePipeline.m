@@ -13,8 +13,10 @@
 #import "VVMetalConversionGuard.h"
 #import "VVMetalFailureDump.h"
 #import "VVMetalPolicy.h"
+#import "VVMetalReflection.h"
 #import "VVMetalState.h"
 #import "VVMetalStats.h"
+#import "VVMetalTrace.h"
 
 #include "vvair2spv/vvair2spv.h"
 
@@ -23,13 +25,16 @@
 
 // 함수 객체가 AIR을 주는 선택자(런타임 메타데이터로 확인, NFR-020 v2.5, MA-36). VVMetalPolicy가 허용 판단에서도 확인한다.
 static NSString *const kBitcodeSelectorName = @"bitcodeData";
-// METAL-DESIGN §5.3: threadgroup 크기 SpecId 0·1·2, [[threadgroup(n)]] 길이 SpecId 100+n.
+// METAL-DESIGN §5.3: threadgroup 크기 SpecId 0·1·2, dispatch가 정한 크기 SpecId 3·4·5(WI-29.010), [[threadgroup(n)]] 길이 SpecId 100+n.
 static const uint32_t kThreadgroupSizeSpecId = 0;
+static const uint32_t kNominalSizeSpecId = 3;
 static const uint32_t kThreadgroupLengthSpecIdBase = 100;
 // SPIR-V OpCapability(17)의 Int64(11). 장치가 shaderInt64를 지원하지 않으면 이 기능을 쓰는 셰이더를 거절한다.
 static const uint32_t kSpirvOpCapability = 17;
 static const uint32_t kSpirvCapabilityInt64 = 11;
 static const size_t kSpirvHeaderWords = 5;
+// 비워 둔 선택 인자 대신 묶는 버퍼의 크기. 셰이더는 이 인자를 골랐을 때만 읽는다(MA-137).
+static const NSUInteger kZeroBufferBytes = 4096;
 
 static _Atomic long gLivePipelines;
 
@@ -41,6 +46,7 @@ long VVMetalLivePipelineCount(void)
 // 파이프라인 캐시의 열쇠. 쓰지 않는 threadgroup 번호의 길이는 0으로 둬 같은 열쇠가 되게 한다.
 typedef struct {
     uint32_t size[3];
+    uint32_t nominal[3];  // 격자 가장자리 조각: dispatch가 정한 크기. 안쪽과 나누어떨어지는 격자는 0(size와 같음)
     uint32_t words[VVMetalArgumentSlotCount];
 } VVPipelineKey;
 
@@ -89,6 +95,10 @@ static BOOL spirvUsesInt64(const uint32_t *words, size_t count)
     NSUInteger _maxTotalThreads;
     uint32_t _bufferMask;
     uint32_t _threadgroupMask;
+    BOOL _usesGridConstants;
+    uint32_t _optionalBufferMask;
+    VVMetalBuffer *_zeroBuffer;  // _optionalBufferMask가 0이 아닐 때만
+    NSArray *_reflected;  // 인자 정보(WI-29.010)
     VkShaderModule _shader;
     VkDescriptorSetLayout _setLayout;
     VkPipelineLayout _pipelineLayout;
@@ -104,12 +114,13 @@ static BOOL spirvUsesInt64(const uint32_t *words, size_t count)
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)device
                             vulkan:(VVMetalVulkan *)vulkan
                           function:(id<MTLFunction>)function
+                   linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
                              label:(NSString *)label
                    maxTotalThreads:(NSUInteger)maxTotalThreads
                              error:(NSError **)error
 {
     VVMetalComputePipeline *pipeline = [[VVMetalComputePipeline alloc] initWithDevice:device vulkan:vulkan label:label];
-    NSError *failure = [pipeline buildFromFunction:function maxTotalThreads:maxTotalThreads];
+    NSError *failure = [pipeline buildFromFunction:function linkedFunctions:linkedFunctions maxTotalThreads:maxTotalThreads];
     if (failure != nil) {
         os_log_error(VVMetalLog(), "pipeline %{public}@ not created: %{public}@", function.name ?: @"(nil)",
                      failure.localizedDescription);
@@ -158,7 +169,9 @@ static NSData *functionBitcode(id<MTLFunction> function)
 }
 
 // 성공하면 nil, 실패하면 원인을 담은 오류.
-- (NSError *)buildFromFunction:(id<MTLFunction>)function maxTotalThreads:(NSUInteger)maxTotalThreads
+- (NSError *)buildFromFunction:(id<MTLFunction>)function
+               linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+               maxTotalThreads:(NSUInteger)maxTotalThreads
 {
     if (function == nil || ![(id)function conformsToProtocol:@protocol(MTLFunction)]) {
         return pipelineError(MTLLibraryErrorCompileFailure, @"compute function is missing");
@@ -191,17 +204,48 @@ static NSData *functionBitcode(id<MTLFunction> function)
 #ifdef VV_DEBUG
     VVMetalConversionGuardTestHook();
 #endif
-    const vvair2spv_status status = vvair2spv_convert(bitcode.bytes, bitcode.length, _functionName.UTF8String, &converted);
+    // 셰이더가 이름으로 부르는 연결 함수(MPSNDArray·MPSGraph의 prefix·postfix, WI-29.010b, MA-137). 비트코드를 함께 넘겨 인라인한다.
+    NSArray<id<MTLFunction>> *visible = [(linkedFunctions.functions ?: @[]) arrayByAddingObjectsFromArray:linkedFunctions.privateFunctions ?: @[]];
+    NSMutableArray<NSData *> *linkedBitcode = [NSMutableArray array];  // 변환이 끝날 때까지 붙잡는다
+    vvair2spv_linked_function linked[visible.count > 0 ? visible.count : 1];
+    for (id<MTLFunction> linkedFunction in visible) {
+        NSData *data = functionBitcode(linkedFunction);
+        if (data.length > 0) {
+            linked[linkedBitcode.count] = (vvair2spv_linked_function){data.bytes, data.length, linkedFunction.name.UTF8String};
+            [linkedBitcode addObject:data];
+        }
+    }
+    const vvair2spv_options options = {.linked_functions = linked, .linked_function_count = linkedBitcode.count};
+    const vvair2spv_status status = vvair2spv_convert_function(bitcode.bytes, bitcode.length, _functionName.UTF8String, &options, &converted);
     [guard stop];
     if (status != VVAIR2SPV_OK) {
         NSString *message = [NSString stringWithFormat:@"cannot convert function %@ (status %d): %s", _functionName, (int)status,
                                                        converted.error != NULL ? converted.error : "no reason"];
         VVMetalDumpFailedFunction(_functionName, bitcode, message);
+        for (id<MTLFunction> linkedFunction in visible) {
+            VVMetalDumpFailedFunction(linkedFunction.name, functionBitcode(linkedFunction) ?: [NSData data], [@"linked into " stringByAppendingString:_functionName]);
+        }
         vvair2spv_result_free(&converted);
         return pipelineError(libraryErrorForStatus(status), message);
     }
+#ifdef VV_DEBUG
+    // 조사용: 변환에 성공한 함수도 남긴다(VVMetalRenderPipeline과 같음, WI-21.002)
+    NSString *dumpNames = VVMetalTraceRequestedNames();
+    if (dumpNames != nil && [_functionName containsString:dumpNames]) {
+        VVMetalDumpFailedFunction(_functionName, bitcode, @"converted; dumped on request (VVMETAL_DUMP_FUNCTIONS)");
+    }
+#endif
     _bufferMask = converted.buffer_mask;
     _threadgroupMask = converted.threadgroup_mask;
+    _optionalBufferMask = converted.optional_buffer_mask & converted.buffer_mask;
+    if (_optionalBufferMask != 0) {
+        _zeroBuffer = (VVMetalBuffer *)[_device newBufferWithLength:kZeroBufferBytes options:MTLResourceStorageModeShared];
+        if (_zeroBuffer != nil) {
+            memset(_zeroBuffer.contents, 0, kZeroBufferBytes);
+        }
+    }
+    _usesGridConstants = converted.uses_grid_constants != 0;
+    _reflected = VVMetalBindingsFromResult(&converted);
     NSError *failure = nil;
     // 텍스처·샘플러도 렌더 파이프라인과 같은 binding으로 묶는다(WI-20.007, MPS 이미지 커널, MA-81).
     if (!_vulkan.supportsShaderInt64 && spirvUsesInt64(converted.words, converted.word_count)) {
@@ -221,7 +265,8 @@ static NSData *functionBitcode(id<MTLFunction> function)
     for (uint32_t slot = 0; slot < VVMetalArgumentSlotCount; slot++) {
         words[slot] = 1;
     }
-    if ([self pipelineForThreadgroupSize:MTLSizeMake(1, 1, 1) threadgroupWords:words] == VK_NULL_HANDLE) {
+    const uint32_t one[3] = {1, 1, 1};
+    if ([self pipelineForThreadgroupSize:one nominalSize:one threadgroupWords:words] == VK_NULL_HANDLE) {
         return pipelineError(MTLLibraryErrorInternal, @"the Vulkan device refused the converted shader");
     }
     return nil;
@@ -300,7 +345,7 @@ static NSData *functionBitcode(id<MTLFunction> function)
             immutable[i] = sampler.sampler;
             bindings[bindingCount].pImmutableSamplers = &immutable[i];
         } else {
-            const VVMetalShaderBinding record = {b->binding, b->kind, b->index};
+            const VVMetalShaderBinding record = {b->binding, b->kind, b->index, b->requires_normalized_coordinates != 0};
             [_imageBindings appendBytes:&record length:sizeof record];
         }
         bindingCount++;
@@ -314,10 +359,13 @@ static NSData *functionBitcode(id<MTLFunction> function)
     if (result != VK_SUCCESS) {
         return pipelineError(MTLLibraryErrorInternal, [NSString stringWithFormat:@"vkCreateDescriptorSetLayout %d", result]);
     }
+    const VkPushConstantRange gridConstants = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VVMetalGridConstants)};
     const VkPipelineLayoutCreateInfo layoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
         .pSetLayouts = &_setLayout,
+        .pushConstantRangeCount = _usesGridConstants ? 1 : 0,
+        .pPushConstantRanges = &gridConstants,
     };
     result = createPipelineLayout(_vulkan.device, &layoutInfo, NULL, &_pipelineLayout);
     return result == VK_SUCCESS
@@ -325,13 +373,14 @@ static NSData *functionBitcode(id<MTLFunction> function)
                : pipelineError(MTLLibraryErrorInternal, [NSString stringWithFormat:@"vkCreatePipelineLayout %d", result]);
 }
 
-- (VkPipeline)pipelineForThreadgroupSize:(MTLSize)size threadgroupWords:(const uint32_t *)words
+- (VkPipeline)pipelineForThreadgroupSize:(const uint32_t *)size nominalSize:(const uint32_t *)nominal threadgroupWords:(const uint32_t *)words
 {
     VVPipelineKey key;
     memset(&key, 0, sizeof key);
-    key.size[0] = (uint32_t)size.width;
-    key.size[1] = (uint32_t)size.height;
-    key.size[2] = (uint32_t)size.depth;
+    memcpy(key.size, size, sizeof key.size);
+    if (memcmp(size, nominal, sizeof key.size) != 0) {
+        memcpy(key.nominal, nominal, sizeof key.nominal);
+    }
     for (uint32_t slot = 0; slot < VVMetalArgumentSlotCount; slot++) {
         if ((_threadgroupMask & (1u << slot)) != 0) {
             key.words[slot] = words[slot];
@@ -368,13 +417,18 @@ static NSData *functionBitcode(id<MTLFunction> function)
         os_log_error(VVMetalLog(), "pipeline %{public}@: device lost", _functionName);
         return VK_NULL_HANDLE;
     }
-    VkSpecializationMapEntry entries[3 + VVMetalArgumentSlotCount];
-    uint32_t data[3 + VVMetalArgumentSlotCount];
+    VkSpecializationMapEntry entries[6 + VVMetalArgumentSlotCount];
+    uint32_t data[6 + VVMetalArgumentSlotCount];
     uint32_t count = 0;
     for (uint32_t axis = 0; axis < 3; axis++) {
         entries[count] = (VkSpecializationMapEntry){
             .constantID = kThreadgroupSizeSpecId + axis, .offset = count * sizeof(uint32_t), .size = sizeof(uint32_t)};
         data[count++] = key->size[axis];
+    }
+    for (uint32_t axis = 0; axis < 3; axis++) {
+        entries[count] = (VkSpecializationMapEntry){
+            .constantID = kNominalSizeSpecId + axis, .offset = count * sizeof(uint32_t), .size = sizeof(uint32_t)};
+        data[count++] = key->nominal[axis];
     }
     for (uint32_t slot = 0; slot < VVMetalArgumentSlotCount; slot++) {
         if ((_threadgroupMask & (1u << slot)) != 0) {
@@ -398,6 +452,7 @@ static NSData *functionBitcode(id<MTLFunction> function)
     };
     const VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .flags = key->nominal[0] != 0 ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0,  // 가장자리 조각은 vkCmdDispatchBase로 실행한다
         .stage =
             {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -456,6 +511,16 @@ static NSData *functionBitcode(id<MTLFunction> function)
 - (uint32_t)threadgroupMask
 {
     return _threadgroupMask;
+}
+
+- (VVMetalBuffer *)substituteForBuffer:(uint32_t)slot
+{
+    return (_optionalBufferMask & (1u << slot)) != 0 ? _zeroBuffer : nil;
+}
+
+- (BOOL)usesGridConstants
+{
+    return _usesGridConstants;
 }
 
 - (NSString *)functionName
@@ -559,11 +624,13 @@ static NSData *functionBitcode(id<MTLFunction> function)
     return nil;
 }
 
-// macOS 26 SDK에서 추가된 요구 메서드. 대상 macOS 15에서는 불리지 않는다.
-- (MTLComputePipelineReflection *)reflection API_AVAILABLE(macos(26.0))
+// macOS 26에서 프로토콜에 추가됐다. 그 전에는 장치의 만들기 메서드가 쓴다(WI-29.010).
+- (MTLComputePipelineReflection *)reflection
 {
-    return nil;
+    return VVMetalComputeReflection(_reflected ?: @[]);
 }
+
+// 아래는 macOS 26 SDK에서 추가된 요구 메서드. 대상 macOS 15에서는 불리지 않는다.
 
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name API_AVAILABLE(macos(26.0))
 {

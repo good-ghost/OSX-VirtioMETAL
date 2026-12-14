@@ -12,6 +12,7 @@ typedef struct {
     uint32_t binding;
     vvair2spv_binding_kind kind;
     uint32_t index;  // [[buffer/texture/sampler(n)]]의 n
+    BOOL needsNormalizedCoordinates;  // 샘플러: 픽셀 좌표 샘플러를 묶으면 거절한다(WI-29.010b)
 } VVMetalShaderBinding;
 
 enum { VVMetalStageVertex = 0, VVMetalStageFragment = 1, VVMetalStageCount = 2, VVMetalMaxVertexBuffers = 31,
@@ -47,6 +48,8 @@ enum { VVMetalStageVertex = 0, VVMetalStageFragment = 1, VVMetalStageCount = 2, 
 // VK_NULL_HANDLE과 *reason.
 - (VkPipeline)pipelineForTopologyClass:(VkPrimitiveTopology)topologyClass reason:(NSString *_Nullable *_Nonnull)reason;
 - (VkDescriptorSetLayout)setLayoutForStage:(int)stage;
+// 정점·조각 함수의 인자 정보(WI-29.010). 부를 때마다 새 객체를 준다.
+- (MTLRenderPipelineReflection *)reflection;
 - (const VVMetalShaderBinding *)bindingsForStage:(int)stage count:(NSUInteger *)count;
 // 렌더 패스 첨부 형식과 맞는지(Vulkan은 같아야 한다). 맞지 않으면 이유.
 - (nullable NSString *)mismatchWithColorFormats:(const VkFormat *)formats count:(uint32_t)count depth:(VkFormat)depth stencil:(VkFormat)stencil;

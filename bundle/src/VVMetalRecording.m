@@ -3,6 +3,7 @@
 
 #import "VVMetalBuffer.h"
 #import "VVMetalPolicy.h"
+#import "VVMetalReclaim.h"
 
 // 명령 사이 장벽이 다루는 단계와 접근. blit(전송), compute(WI-11.007), 렌더 패스(WI-15.006: 정점 입력·색·깊이 첨부)가
 // 서로의 쓰기를 읽을 수 있게 모든 단계·모든 메모리 접근으로 둔다. 이미지 레이아웃은 늘 GENERAL이라(METAL-DESIGN §10.4)
@@ -10,6 +11,9 @@
 static const VkPipelineStageFlags kCommandStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 static const VkAccessFlags kCommandWrites = VK_ACCESS_MEMORY_WRITE_BIT;
 static const VkAccessFlags kCommandReadsWrites = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+
+// Mesa가 한 번에 매핑하는 공유 메모리 풀의 크기(vn_instance.c의 cs_shmem_pool).
+static const NSUInteger kMesaMappingBytes = 8 * 1024 * 1024;
 
 static _Atomic long gLiveRecordings;
 
@@ -36,6 +40,16 @@ long VVMetalLiveRecordingCount(void)
 + (instancetype)recordingWithVulkan:(VVMetalVulkan *)vulkan
 {
     VVMetalRecording *recording = [[VVMetalRecording alloc] initWithVulkan:vulkan];
+    if ([recording begin]) {
+        return recording;
+    }
+    // Mesa가 명령 기록용 메모리를 매핑하지 못했을 수 있다. 쉬는 메모리를 놓고 한 번 다시 해 본다(WI-29.006, MA-132). 여기서
+    // 실패하면 텍스처를 만들지 못하고 WindowServer는 그때 스스로 끝난다.
+    recording = nil;
+    if (vulkan.deviceLost || VVMetalReclaimIdle(kMesaMappingBytes) == 0) {
+        return nil;
+    }
+    recording = [[VVMetalRecording alloc] initWithVulkan:vulkan];
     return [recording begin] ? recording : nil;
 }
 
@@ -158,6 +172,13 @@ long VVMetalLiveRecordingCount(void)
         }
     }
     if (write && [_writtenSurfaces indexOfObjectIdenticalTo:surface] == NSNotFound) {
+        @autoreleasepool {  // 위와 같은 이유(MA-119)
+            id state = [surface vvDownloadStateFromUpload:[_surfaces objectForKey:surface]];
+            if (state == nil) {
+                return NO;
+            }
+            [_surfaces setObject:state forKey:surface];
+        }
         [_writtenSurfaces addObject:surface];
         [surface vvBeginWrite];
     }

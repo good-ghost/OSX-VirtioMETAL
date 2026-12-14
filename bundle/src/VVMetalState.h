@@ -16,6 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 
 @property(nonatomic, readonly) VkSampler sampler;
+@property(nonatomic, readonly) BOOL usesPixelCoordinates;  // MTLSamplerDescriptor.normalizedCoordinates = NO
 
 @end
 

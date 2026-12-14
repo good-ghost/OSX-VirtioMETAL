@@ -215,6 +215,7 @@ static NSString *fillSamplerInfo(MTLSamplerDescriptor *d, VVMetalVulkan *vulkan,
     }
     VVMetalSamplerState *state = [[VVMetalSamplerState alloc] initWithDevice:device vulkan:vulkan sampler:sampler];
     state->_label = [descriptor.label copy];
+    state->_usesPixelCoordinates = info.unnormalizedCoordinates != VK_FALSE;
     os_log_debug(VVMetalLog(), "sampler %{public}@ created: min=%d mag=%d mip=%d address=%d,%d,%d aniso=%g compare=%d pixel=%d",
                  state->_label ?: @"(nil)", info.minFilter, info.magFilter, info.mipmapMode, info.addressModeU, info.addressModeV,
                  info.addressModeW, info.anisotropyEnable ? info.maxAnisotropy : 1.0f, info.compareEnable ? info.compareOp : -1,

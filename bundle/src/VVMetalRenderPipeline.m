@@ -12,6 +12,7 @@
 #import "VVMetalConversionGuard.h"
 #import "VVMetalFailureDump.h"
 #import "VVMetalPolicy.h"
+#import "VVMetalReflection.h"
 #import "VVMetalState.h"
 #import "VVMetalTextureFormat.h"
 
@@ -223,6 +224,7 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
     id<MTLDevice> _device;
     VVMetalVulkan *_vulkan;
     NSString *_label;
+    NSArray *_reflected[VVMetalStageCount];  // 단계별 인자 정보(WI-29.010)
     VkShaderModule _shaders[VVMetalStageCount];
     VkDescriptorSetLayout _setLayouts[VVMetalStageCount];
     VkPipelineLayout _pipelineLayout;
@@ -321,7 +323,7 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
     for (NSUInteger i = 0; i < link.count; i++) {
         names[i] = link[i].UTF8String;
     }
-    const vvair2spv_options options = {link != nil ? 1 : 0, names, link.count};
+    const vvair2spv_options options = {.link_varyings = link != nil ? 1 : 0, .varyings = names, .varying_count = link.count};
     vvair2spv_result converted;
     VVMetalConversionGuard *guard = [VVMetalConversionGuard guardForConversionOf:function.name];
 #ifdef VV_DEBUG
@@ -370,6 +372,7 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
         }
         *varyingsOut = varyings;
         *vertexInputMask = converted.vertex_input_mask;
+        _reflected[stage] = VVMetalBindingsFromResult(&converted);
         failure = [self createSetLayoutForStage:stage bindings:converted.bindings count:converted.binding_count];
     }
     vvair2spv_result_free(&converted);
@@ -449,7 +452,8 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
             immutable[i] = sampler.sampler;
             layout[i].pImmutableSamplers = &immutable[i];
         } else {
-            const VVMetalShaderBinding record = {bindings[i].binding, bindings[i].kind, bindings[i].index};
+            const VVMetalShaderBinding record = {bindings[i].binding, bindings[i].kind, bindings[i].index,
+                                                bindings[i].requires_normalized_coordinates != 0};
             [_bindings[stage] appendBytes:&record length:sizeof record];
         }
     }
@@ -682,7 +686,8 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
         VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,   VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
         VK_DYNAMIC_STATE_STENCIL_OP,         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-        VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS,    VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_BIAS,
     };
     const VkPipelineDynamicStateCreateInfo dynamic = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
@@ -931,9 +936,9 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     return MTLSizeMake(0, 0, 0);
 }
 
-- (MTLRenderPipelineReflection *)reflection API_AVAILABLE(macos(26.0))
+- (MTLRenderPipelineReflection *)reflection
 {
-    return nil;
+    return VVMetalRenderReflection(_reflected[VVMetalStageVertex] ?: @[], _reflected[VVMetalStageFragment] ?: @[]);
 }
 
 // 파이프라인 객체가 잡은 메모리 크기(MTLAllocation). 셰이더·파이프라인 메모리는 드라이버가 들고 있어 알 수 없다.

@@ -126,6 +126,7 @@ typedef struct {
     uint32_t frontReference;
     uint32_t backReference;
     float blendConstants[4];
+    float depthBias, depthBiasSlope, depthBiasClamp;
 } VVDynamicState;
 
 @implementation VVMetalRenderEncoder {
@@ -346,9 +347,12 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     return YES;
 }
 
-- (void)logUnsupported:(const char *)command
+// 무시하면 결과가 틀린 채 성공으로 보이므로 명령 버퍼를 오류로 끝낸다(WI-29.009). WindowServer는 이 명령들을 부르지 않았다(MA-135).
+- (void)failUnsupported:(const char *)command
 {
-    os_log_error(VVMetalLog(), "render: %{public}s is not supported and was ignored", command);
+    if ([self canRecord:command]) {
+        [self fail:[NSString stringWithFormat:@"%s is not supported", command]];
+    }
 }
 
 #pragma mark 상태
@@ -375,7 +379,10 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 - (void)setViewports:(const MTLViewport[_Nonnull])viewports count:(NSUInteger)count
 {
     if (count >= 1) {
-        [self setViewport:viewports[0]];  // 여러 뷰포트(viewport array)는 첫 것만
+        [self setViewport:viewports[0]];
+    }
+    if (count > 1) {
+        [self failUnsupported:"setViewports with more than one viewport"];
     }
 }
 
@@ -388,6 +395,9 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 {
     if (count >= 1) {
         [self setScissorRect:scissorRects[0]];
+    }
+    if (count > 1) {
+        [self failUnsupported:"setScissorRects with more than one rect"];
     }
 }
 
@@ -433,28 +443,32 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
 {
     if (fillMode != MTLTriangleFillModeFill) {
-        [self logUnsupported:"setTriangleFillMode lines"];
+        [self failUnsupported:"setTriangleFillMode lines"];
     }
 }
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
 {
-    if (depthBias != 0.0f || slopeScale != 0.0f) {
-        [self logUnsupported:"setDepthBias"];
+    if (clamp != 0.0f && !_vulkan.features.depthBiasClamp) {
+        [self failUnsupported:"setDepthBias with a clamp"];
+        return;
     }
+    _state.depthBias = depthBias;
+    _state.depthBiasSlope = slopeScale;
+    _state.depthBiasClamp = clamp;
 }
 
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
 {
     if (depthClipMode != MTLDepthClipModeClip) {
-        [self logUnsupported:"setDepthClipMode clamp"];
+        [self failUnsupported:"setDepthClipMode clamp"];
     }
 }
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
 {
     if (mode != MTLVisibilityResultModeDisabled) {
-        [self logUnsupported:"setVisibilityResultMode"];
+        [self failUnsupported:"setVisibilityResultMode"];
     }
 }
 
@@ -752,6 +766,9 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             if (sampler == nil) {
                 return [NSString stringWithFormat:@"%s sampler %u is not set", stageName, b.index];
             }
+            if (b.needsNormalizedCoordinates && sampler.usesPixelCoordinates) {
+                return [NSString stringWithFormat:@"%s sampler %u uses pixel coordinates with a non-constant texel offset", stageName, b.index];
+            }
             [_recording retainObject:sampler];
             imageInfos[i] = (VkDescriptorImageInfo){sampler.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -908,6 +925,9 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
             reference(cb, flags[f], references[f]);
         }
         ((PFN_vkCmdSetBlendConstants)[vulkan deviceProcAddr:"vkCmdSetBlendConstants"])(cb, state.blendConstants);
+        ((PFN_vkCmdSetDepthBiasEnable)[vulkan deviceProcAddr:"vkCmdSetDepthBiasEnable"])(cb, state.depthBias != 0.0f ||
+                                                                                                state.depthBiasSlope != 0.0f);
+        ((PFN_vkCmdSetDepthBias)[vulkan deviceProcAddr:"vkCmdSetDepthBias"])(cb, state.depthBias, state.depthBiasClamp, state.depthBiasSlope);
     };
 }
 
@@ -991,6 +1011,82 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
 {
     [self drawIndexedPrimitives:primitiveType indexCount:indexCount indexType:indexType indexBuffer:indexBuffer
               indexBufferOffset:indexBufferOffset instanceCount:1 baseVertex:0 baseInstance:0];
+}
+
+#pragma mark 간접 그리기 (WI-29.009)
+
+// 인자 구조체의 배치가 같다: MTLDrawPrimitivesIndirectArguments = VkDrawIndirectCommand,
+// MTLDrawIndexedPrimitivesIndirectArguments = VkDrawIndexedIndirectCommand.
+_Static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand), "indirect draw layout");
+_Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand), "indirect indexed draw layout");
+
+// 쓸 수 있으면 버퍼를 기록에 붙잡아 돌려주고, 아니면 이유를 남기고 nil.
+- (nullable VVMetalBuffer *)indirectBuffer:(id<MTLBuffer>)indirectBuffer offset:(NSUInteger)offset size:(NSUInteger)size command:(const char *)command
+{
+    static const NSUInteger kIndirectAlignment = 4;
+    if (![(id)indirectBuffer isKindOfClass:[VVMetalBuffer class]] || offset % kIndirectAlignment != 0 ||
+        offset > indirectBuffer.length || size > indirectBuffer.length - offset) {
+        [self fail:[NSString stringWithFormat:@"%s: indirect buffer missing, unaligned or out of range (offset %lu)", command,
+                                              (unsigned long)offset]];
+        return nil;
+    }
+    if (!_vulkan.features.drawIndirectFirstInstance) {
+        // baseInstance가 0이 아니면 정의되지 않는데, GPU가 채우는 값이라 미리 알 수 없다
+        [self fail:[NSString stringWithFormat:@"%s needs drawIndirectFirstInstance", command]];
+        return nil;
+    }
+    [_recording retainObject:(VVMetalBuffer *)indirectBuffer];
+    return (VVMetalBuffer *)indirectBuffer;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
+{
+    VVRenderCommand prepare = [self prepareDrawWithType:primitiveType indexed:NO command:"drawPrimitives:indirectBuffer"];
+    VVMetalBuffer *arguments = prepare == nil ? nil
+                                              : [self indirectBuffer:indirectBuffer offset:indirectBufferOffset
+                                                                size:sizeof(VkDrawIndirectCommand) command:"drawPrimitives:indirectBuffer"];
+    if (arguments == nil) {
+        return;
+    }
+    const VkBuffer vkArguments = arguments.vkBuffer;
+    VVMetalVulkan *vulkan = _vulkan;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        prepare(cb);
+        ((PFN_vkCmdDrawIndirect)[vulkan deviceProcAddr:"vkCmdDrawIndirect"])(cb, vkArguments, indirectBufferOffset, 1,
+                                                                            sizeof(VkDrawIndirectCommand));
+    }];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset
+{
+    if (![(id)indexBuffer isKindOfClass:[VVMetalBuffer class]]) {
+        [self fail:@"drawIndexedPrimitives:indirectBuffer with an index buffer from another device"];
+        return;
+    }
+    VVRenderCommand prepare = [self prepareDrawWithType:primitiveType indexed:YES command:"drawIndexedPrimitives:indirectBuffer"];
+    VVMetalBuffer *arguments = prepare == nil ? nil
+                                              : [self indirectBuffer:indirectBuffer offset:indirectBufferOffset
+                                                                size:sizeof(VkDrawIndexedIndirectCommand)
+                                                             command:"drawIndexedPrimitives:indirectBuffer"];
+    if (arguments == nil) {
+        return;
+    }
+    VVMetalBuffer *indices = (VVMetalBuffer *)indexBuffer;
+    [_recording retainObject:indices];
+    const VkBuffer vkArguments = arguments.vkBuffer, vkIndices = indices.vkBuffer;
+    const VkIndexType type = indexType == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    VVMetalVulkan *vulkan = _vulkan;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        prepare(cb);
+        ((PFN_vkCmdBindIndexBuffer)[vulkan deviceProcAddr:"vkCmdBindIndexBuffer"])(cb, vkIndices, indexBufferOffset, type);
+        ((PFN_vkCmdDrawIndexedIndirect)[vulkan deviceProcAddr:"vkCmdDrawIndexedIndirect"])(cb, vkArguments, indirectBufferOffset, 1,
+                                                                                          sizeof(VkDrawIndexedIndirectCommand));
+    }];
 }
 
 #pragma mark 렌더 장벽 (WI-21.003)
@@ -1144,6 +1240,12 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
 
 #pragma mark MTLCommandEncoder
 
+// 검증 레이어가 묻는다(WI-29.011). 명령 버퍼가 인코더의 주인이고, 끝난 인코더는 nil이다(레이어가 이것으로 인코딩이 끝났는지 본다).
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    return _ended ? nil : (id<MTLCommandBuffer>)_owner;
+}
+
 - (id<MTLDevice>)device
 {
     return _device;
@@ -1230,382 +1332,392 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
 
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
 {
-    [self logUnsupported:"dispatchThreadsPerTile:"];
+    [self failUnsupported:"dispatchThreadsPerTile:"];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id <MTLBuffer>)controlPointIndexBuffer controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirectBuffer:(id <MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-    [self logUnsupported:"drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:"];
+    [self failUnsupported:"drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:"];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id <MTLBuffer>)controlPointIndexBuffer controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
 {
-    [self logUnsupported:"drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:"];
-}
-
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id <MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset indirectBuffer:(id <MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
-{
-    [self logUnsupported:"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"];
+    [self failUnsupported:"drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:"];
 }
 
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
 {
-    [self logUnsupported:"drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
+    [self failUnsupported:"drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
 }
 
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
 {
-    [self logUnsupported:"drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
+    [self failUnsupported:"drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
 }
 
 - (void) drawMeshThreads:(MTLSize)threadsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
 {
-    [self logUnsupported:"drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
+    [self failUnsupported:"drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
 }
 
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset indirectBuffer:(id <MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-    [self logUnsupported:"drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:"];
+    [self failUnsupported:"drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:"];
 }
 
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
 {
-    [self logUnsupported:"drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:"];
-}
-
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(id <MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
-{
-    [self logUnsupported:"drawPrimitives:indirectBuffer:indirectBufferOffset:"];
+    [self failUnsupported:"drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:"];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-    [self logUnsupported:"executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:"];
+    [self failUnsupported:"executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:"];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange
 {
-    [self logUnsupported:"executeCommandsInBuffer:withRange:"];
+    [self failUnsupported:"executeCommandsInBuffer:withRange:"];
 }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier
 {
-    [self logUnsupported:"sampleCountersInBuffer:atSampleIndex:withBarrier:"];
+    [self failUnsupported:"sampleCountersInBuffer:atSampleIndex:withBarrier:"];
 }
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping API_AVAILABLE(macos(26.0))
 {
-    [self logUnsupported:"setColorAttachmentMap:"];
+    if (mapping != nil) {
+        [self failUnsupported:"setColorAttachmentMap:"];
+    }
+}
+
+// 미룬 저장 방식(MTLStoreActionUnknown으로 시작한 패스): 패스는 늘 저장하므로 Store는 이미 지켜졌고 DontCare는 저장해도 맞다.
+- (void)acceptDeferredStore:(MTLStoreAction)action command:(const char *)command
+{
+    if (action != MTLStoreActionStore && action != MTLStoreActionDontCare) {
+        [self failUnsupported:command];
+    }
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
 {
-    [self logUnsupported:"setColorStoreAction:atIndex:"];
+    [self acceptDeferredStore:storeAction command:"setColorStoreAction"];
 }
 
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex
 {
-    [self logUnsupported:"setColorStoreActionOptions:atIndex:"];
+    if (storeActionOptions != MTLStoreActionOptionNone) {
+        [self failUnsupported:"setColorStoreActionOptions"];
+    }
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction
 {
-    [self logUnsupported:"setDepthStoreAction:"];
+    [self acceptDeferredStore:storeAction command:"setDepthStoreAction"];
 }
 
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
 {
-    [self logUnsupported:"setDepthStoreActionOptions:"];
+    if (storeActionOptions != MTLStoreActionOptionNone) {
+        [self failUnsupported:"setDepthStoreActionOptions"];
+    }
 }
 
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound
 {
-    [self logUnsupported:"setDepthTestMinBound:maxBound:"];
+    if (minBound > 0.0f || maxBound < 1.0f) {
+        [self failUnsupported:"setDepthTestMinBound:maxBound:"];
+    }
 }
 
 - (void)setFragmentAccelerationStructure:(nullable id <MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setFragmentAccelerationStructure:atBufferIndex:"];
+    [self failUnsupported:"setFragmentAccelerationStructure:atBufferIndex:"];
 }
 
 - (void)setFragmentIntersectionFunctionTable:(nullable id <MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setFragmentIntersectionFunctionTable:atBufferIndex:"];
+    [self failUnsupported:"setFragmentIntersectionFunctionTable:atBufferIndex:"];
 }
 
 - (void)setFragmentIntersectionFunctionTables:(const id <MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range
 {
-    [self logUnsupported:"setFragmentIntersectionFunctionTables:withBufferRange:"];
+    [self failUnsupported:"setFragmentIntersectionFunctionTables:withBufferRange:"];
 }
 
 - (void)setFragmentVisibleFunctionTable:(nullable id <MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setFragmentVisibleFunctionTable:atBufferIndex:"];
+    [self failUnsupported:"setFragmentVisibleFunctionTable:atBufferIndex:"];
 }
 
 - (void)setFragmentVisibleFunctionTables:(const id <MTLVisibleFunctionTable> __nullable [__nonnull])functionTables withBufferRange:(NSRange)range
 {
-    [self logUnsupported:"setFragmentVisibleFunctionTables:withBufferRange:"];
+    [self failUnsupported:"setFragmentVisibleFunctionTables:withBufferRange:"];
 }
 
 - (void)setMeshBuffer:(nullable id <MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setMeshBuffer:offset:atIndex:"];
+    [self failUnsupported:"setMeshBuffer:offset:atIndex:"];
 }
 
 - (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setMeshBufferOffset:atIndex:"];
+    [self failUnsupported:"setMeshBufferOffset:atIndex:"];
 }
 
 - (void)setMeshBuffers:(const id <MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range
 {
-    [self logUnsupported:"setMeshBuffers:offsets:withRange:"];
+    [self failUnsupported:"setMeshBuffers:offsets:withRange:"];
 }
 
 - (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setMeshBytes:length:atIndex:"];
+    [self failUnsupported:"setMeshBytes:length:atIndex:"];
 }
 
 - (void)setMeshSamplerState:(nullable id <MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setMeshSamplerState:atIndex:"];
+    [self failUnsupported:"setMeshSamplerState:atIndex:"];
 }
 
 - (void)setMeshSamplerState:(nullable id <MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setMeshSamplerState:lodMinClamp:lodMaxClamp:atIndex:"];
+    [self failUnsupported:"setMeshSamplerState:lodMinClamp:lodMaxClamp:atIndex:"];
 }
 
 - (void)setMeshSamplerStates:(const id <MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range
 {
-    [self logUnsupported:"setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:"];
+    [self failUnsupported:"setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:"];
 }
 
 - (void)setMeshSamplerStates:(const id <MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
 {
-    [self logUnsupported:"setMeshSamplerStates:withRange:"];
+    [self failUnsupported:"setMeshSamplerStates:withRange:"];
 }
 
 - (void)setMeshTexture:(nullable id <MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setMeshTexture:atIndex:"];
+    [self failUnsupported:"setMeshTexture:atIndex:"];
 }
 
 - (void)setMeshTextures:(const id <MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
 {
-    [self logUnsupported:"setMeshTextures:withRange:"];
+    [self failUnsupported:"setMeshTextures:withRange:"];
 }
 
 - (void)setObjectBuffer:(nullable id <MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectBuffer:offset:atIndex:"];
+    [self failUnsupported:"setObjectBuffer:offset:atIndex:"];
 }
 
 - (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectBufferOffset:atIndex:"];
+    [self failUnsupported:"setObjectBufferOffset:atIndex:"];
 }
 
 - (void)setObjectBuffers:(const id <MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range
 {
-    [self logUnsupported:"setObjectBuffers:offsets:withRange:"];
+    [self failUnsupported:"setObjectBuffers:offsets:withRange:"];
 }
 
 - (void)setObjectBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectBytes:length:atIndex:"];
+    [self failUnsupported:"setObjectBytes:length:atIndex:"];
 }
 
 - (void)setObjectSamplerState:(nullable id <MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectSamplerState:atIndex:"];
+    [self failUnsupported:"setObjectSamplerState:atIndex:"];
 }
 
 - (void)setObjectSamplerState:(nullable id <MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectSamplerState:lodMinClamp:lodMaxClamp:atIndex:"];
+    [self failUnsupported:"setObjectSamplerState:lodMinClamp:lodMaxClamp:atIndex:"];
 }
 
 - (void)setObjectSamplerStates:(const id <MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range
 {
-    [self logUnsupported:"setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:"];
+    [self failUnsupported:"setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:"];
 }
 
 - (void)setObjectSamplerStates:(const id <MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
 {
-    [self logUnsupported:"setObjectSamplerStates:withRange:"];
+    [self failUnsupported:"setObjectSamplerStates:withRange:"];
 }
 
 - (void)setObjectTexture:(nullable id <MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectTexture:atIndex:"];
+    [self failUnsupported:"setObjectTexture:atIndex:"];
 }
 
 - (void)setObjectTextures:(const id <MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
 {
-    [self logUnsupported:"setObjectTextures:withRange:"];
+    [self failUnsupported:"setObjectTextures:withRange:"];
 }
 
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setObjectThreadgroupMemoryLength:atIndex:"];
+    [self failUnsupported:"setObjectThreadgroupMemoryLength:atIndex:"];
 }
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction
 {
-    [self logUnsupported:"setStencilStoreAction:"];
+    [self acceptDeferredStore:storeAction command:"setStencilStoreAction"];
 }
 
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
 {
-    [self logUnsupported:"setStencilStoreActionOptions:"];
+    if (storeActionOptions != MTLStoreActionOptionNone) {
+        [self failUnsupported:"setStencilStoreActionOptions"];
+    }
 }
 
 - (void)setTessellationFactorBuffer:(nullable id <MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride
 {
-    [self logUnsupported:"setTessellationFactorBuffer:offset:instanceStride:"];
+    [self failUnsupported:"setTessellationFactorBuffer:offset:instanceStride:"];
 }
 
 - (void)setTessellationFactorScale:(float)scale
 {
-    [self logUnsupported:"setTessellationFactorScale:"];
+    [self failUnsupported:"setTessellationFactorScale:"];
 }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setThreadgroupMemoryLength:offset:atIndex:"];
+    [self failUnsupported:"setThreadgroupMemoryLength:offset:atIndex:"];
 }
 
 - (void)setTileAccelerationStructure:(nullable id <MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setTileAccelerationStructure:atBufferIndex:"];
+    [self failUnsupported:"setTileAccelerationStructure:atBufferIndex:"];
 }
 
 - (void)setTileBuffer:(nullable id <MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setTileBuffer:offset:atIndex:"];
+    [self failUnsupported:"setTileBuffer:offset:atIndex:"];
 }
 
 - (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setTileBufferOffset:atIndex:"];
+    [self failUnsupported:"setTileBufferOffset:atIndex:"];
 }
 
 - (void)setTileBuffers:(const id <MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range
 {
-    [self logUnsupported:"setTileBuffers:offsets:withRange:"];
+    [self failUnsupported:"setTileBuffers:offsets:withRange:"];
 }
 
 - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setTileBytes:length:atIndex:"];
+    [self failUnsupported:"setTileBytes:length:atIndex:"];
 }
 
 - (void)setTileIntersectionFunctionTable:(nullable id <MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setTileIntersectionFunctionTable:atBufferIndex:"];
+    [self failUnsupported:"setTileIntersectionFunctionTable:atBufferIndex:"];
 }
 
 - (void)setTileIntersectionFunctionTables:(const id <MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range
 {
-    [self logUnsupported:"setTileIntersectionFunctionTables:withBufferRange:"];
+    [self failUnsupported:"setTileIntersectionFunctionTables:withBufferRange:"];
 }
 
 - (void)setTileSamplerState:(nullable id <MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setTileSamplerState:atIndex:"];
+    [self failUnsupported:"setTileSamplerState:atIndex:"];
 }
 
 - (void)setTileSamplerState:(nullable id <MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:"];
+    [self failUnsupported:"setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:"];
 }
 
 - (void)setTileSamplerStates:(const id <MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range
 {
-    [self logUnsupported:"setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:"];
+    [self failUnsupported:"setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:"];
 }
 
 - (void)setTileSamplerStates:(const id <MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
 {
-    [self logUnsupported:"setTileSamplerStates:withRange:"];
+    [self failUnsupported:"setTileSamplerStates:withRange:"];
 }
 
 - (void)setTileTexture:(nullable id <MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setTileTexture:atIndex:"];
+    [self failUnsupported:"setTileTexture:atIndex:"];
 }
 
 - (void)setTileTextures:(const id <MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
 {
-    [self logUnsupported:"setTileTextures:withRange:"];
+    [self failUnsupported:"setTileTextures:withRange:"];
 }
 
 - (void)setTileVisibleFunctionTable:(nullable id <MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setTileVisibleFunctionTable:atBufferIndex:"];
+    [self failUnsupported:"setTileVisibleFunctionTable:atBufferIndex:"];
 }
 
 - (void)setTileVisibleFunctionTables:(const id <MTLVisibleFunctionTable> __nullable [__nonnull])functionTables withBufferRange:(NSRange)range
 {
-    [self logUnsupported:"setTileVisibleFunctionTables:withBufferRange:"];
+    [self failUnsupported:"setTileVisibleFunctionTables:withBufferRange:"];
 }
 
 - (void)setVertexAccelerationStructure:(nullable id <MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setVertexAccelerationStructure:atBufferIndex:"];
+    [self failUnsupported:"setVertexAccelerationStructure:atBufferIndex:"];
 }
 
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(nullable const MTLVertexAmplificationViewMapping *)viewMappings
 {
-    [self logUnsupported:"setVertexAmplificationCount:viewMappings:"];
+    if (count > 1) {
+        [self failUnsupported:"setVertexAmplificationCount:viewMappings:"];
+    }
 }
 
 - (void) setVertexBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setVertexBuffer:offset:attributeStride:atIndex:"];
+    [self failUnsupported:"setVertexBuffer:offset:attributeStride:atIndex:"];
 }
 
 - (void) setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setVertexBufferOffset:attributeStride:atIndex:"];
+    [self failUnsupported:"setVertexBufferOffset:attributeStride:atIndex:"];
 }
 
 - (void) setVertexBuffers:(id<MTLBuffer> const __nullable [__nonnull])buffers offsets:(NSUInteger const [__nonnull])offsets attributeStrides:(NSUInteger const [__nonnull])strides withRange:(NSRange)range
 {
-    [self logUnsupported:"setVertexBuffers:offsets:attributeStrides:withRange:"];
+    [self failUnsupported:"setVertexBuffers:offsets:attributeStrides:withRange:"];
 }
 
 - (void) setVertexBytes:(void const *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
 {
-    [self logUnsupported:"setVertexBytes:length:attributeStride:atIndex:"];
+    [self failUnsupported:"setVertexBytes:length:attributeStride:atIndex:"];
 }
 
 - (void)setVertexIntersectionFunctionTable:(nullable id <MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setVertexIntersectionFunctionTable:atBufferIndex:"];
+    [self failUnsupported:"setVertexIntersectionFunctionTable:atBufferIndex:"];
 }
 
 - (void)setVertexIntersectionFunctionTables:(const id <MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range
 {
-    [self logUnsupported:"setVertexIntersectionFunctionTables:withBufferRange:"];
+    [self failUnsupported:"setVertexIntersectionFunctionTables:withBufferRange:"];
 }
 
 - (void)setVertexVisibleFunctionTable:(nullable id <MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self logUnsupported:"setVertexVisibleFunctionTable:atBufferIndex:"];
+    [self failUnsupported:"setVertexVisibleFunctionTable:atBufferIndex:"];
 }
 
 - (void)setVertexVisibleFunctionTables:(const id <MTLVisibleFunctionTable> __nullable [__nonnull])functionTables withBufferRange:(NSRange)range
 {
-    [self logUnsupported:"setVertexVisibleFunctionTables:withBufferRange:"];
+    [self failUnsupported:"setVertexVisibleFunctionTables:withBufferRange:"];
 }
 
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages API_AVAILABLE(macos(26.0))
 {
-    [self logUnsupported:"barrierAfterQueueStages:beforeStages:"];
+    // 명령 버퍼 사이에는 늘 장벽을 넣는다(VVMetalRecording)
 }
 
 #pragma mark SPI

@@ -25,6 +25,10 @@ static const char *const kEnableEnvironmentName = "VVMETAL_ENABLE";
 static const char *const kObserveEnvironmentName = "VVMETAL_OBSERVE";
 // WindowServer를 허용하는 커널 서비스 속성(kext/include/vv/MetalPolicy.hpp kWindowServerAllowedKey, REQ-116, Q-22).
 static CFStringRef const kWindowServerAllowedKey = CFSTR("VVMetalWindowServer");
+// 매핑할 수 있는 호스트 창(같은 헤더의 kWindowQuotaKey·kWindowServerQuotaKey, WI-29.006). 속성이 없는 예전 커널은 128 MiB였다.
+static CFStringRef const kWindowQuotaKey = CFSTR("VVMetalWindowQuota");
+static CFStringRef const kWindowServerQuotaKey = CFSTR("VVMetalWindowServerQuota");
+static const uint64_t kDefaultWindowQuota = 128ull * 1024 * 1024;
 // WindowServer 실행 파일(네 빌드 모두 같은 경로, `ps`로 확인, WI-28.007). 비교는 실제 경로(realpath)끼리 한다.
 static const char *const kWindowServerExecutable = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
 // 커널 서비스 클래스(kext/src/VVMetalAccelerator.hpp). Metal이 번들을 찾았다면 있어야 한다(REQ-090).
@@ -117,6 +121,31 @@ static BOOL kernelAllowsWindowServer(void)
     return allowed;
 }
 
+uint64_t VVMetalWindowQuota(void)
+{
+    static uint64_t quota;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        quota = kDefaultWindowQuota;
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kKernelServiceClass));
+        if (service == IO_OBJECT_NULL) {
+            return;
+        }
+        CFTypeRef value = IORegistryEntryCreateCFProperty(service, VVMetalAllowedAsWindowServer() ? kWindowServerQuotaKey : kWindowQuotaKey,
+                                                          kCFAllocatorDefault, 0);
+        IOObjectRelease(service);
+        int64_t bytes = 0;
+        if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &bytes) && bytes > 0) {
+            quota = (uint64_t)bytes;
+        }
+        if (value != NULL) {
+            CFRelease(value);
+        }
+    });
+    return quota;
+}
+
 // 시스템 실행 파일의 위치. 여기 있는 프로세스는 허용 목록으로 허용하지 않는다(R-22).
 static const char *const kSystemExecutablePrefix = "/System/";
 
@@ -200,6 +229,19 @@ BOOL VVMetalObservationRequested(void)
     return gAllowedAsWindowServer || environmentFlagIsOne(kObserveEnvironmentName);
 }
 
+#ifdef VV_DEBUG
+static const bool kDebugBundle = true;
+#else
+static const bool kDebugBundle = false;
+#endif
+
+// 켬 조건 시험 표시(VV_METAL_WS_TEST_MARKER_PATH). root 소유 일반 파일일 때만 있다고 본다(일반 사용자가 만들 수 없게).
+static bool windowServerTestMarkerPresent(void)
+{
+    struct stat info;
+    return lstat(VV_METAL_WS_TEST_MARKER_PATH, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == 0;
+}
+
 BOOL VVMetalProcessIsAllowed(void)
 {
     if (!environmentFlagIsOne(kEnableEnvironmentName) && !processIsWindowServer() && allowedByList()) {
@@ -235,12 +277,17 @@ BOOL VVMetalProcessIsAllowed(void)
         return NO;
     }
     // Q-30 결정 C: WindowServer 합성은 켬 조건 시험을 통과한 빌드에서만 허용한다. 커널 쪽 켬 조건이 있어도 다른 빌드의
-    // WindowServer는 장치를 받지 않고 M7처럼 그린다.
-    if (gAllowedAsWindowServer && !VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, build)) {
+    // WindowServer는 장치를 받지 않고 M7처럼 그린다. 목록 밖 빌드의 켬 조건 시험은 디버그 번들과 root 소유 시험 표시
+    // 파일이 있을 때만 허용한다(WI-29.001, REQ-130, R-29).
+    if (gAllowedAsWindowServer && !VVMetalWindowServerBuildAllowed(build, kDebugBundle, windowServerTestMarkerPresent())) {
         gAllowedAsWindowServer = NO;
         os_log_error(VVMetalLog(), "device refused: WindowServer compositing is not allowed on build %{public}s (allowed %{public}s)",
                      build, VV_METAL_WINDOWSERVER_BUILDS);
         return NO;
+    }
+    if (gAllowedAsWindowServer && !VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, build)) {
+        os_log(VVMetalLog(), "windowserver: build %{public}s allowed by test marker %{public}s (debug bundle)", build,
+               VV_METAL_WS_TEST_MARKER_PATH);
     }
     if (objc_getProtocol(kDeviceSPIProtocol) == NULL) {
         os_log_error(VVMetalLog(), "device refused: protocol %{public}s not found", kDeviceSPIProtocol);

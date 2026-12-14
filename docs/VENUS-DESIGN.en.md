@@ -146,7 +146,7 @@ The service `VirtioGpuRender` is registered only when 3D is ready. Call numbers 
 - A size must be nonzero and must not overflow when rounded up to a page.
 - A `Submit` size is a multiple of 4, with a limit starting at 64 KiB. The user buffer is **copied into the kernel** before sending.
 - `Wait` blocks for at most 1 second per call and is interruptible by signals.
-- Limits start at 16 connections, 4096 blobs per context and half of the window per context.
+- Limits start at 16 connections, 4096 blobs per context and half of the window per context (three quarters for the WindowServer context from WI-29.006).
 - Stage A has no display calls (scanout).
 
 Access is allowed only with `vvideo_3d=1`. Stage A limits it to **root or the current console user** (root and local checks of `clientHasPrivilege`; what local actually covers is checked by test). Sandboxed apps are expected to be unable to open this user client under system policy; this is not bypassed.
@@ -205,7 +205,7 @@ Only `mesa/` is in the repository: `src/vn_renderer_vvideo.c` (backend, MIT), `p
 - **Write-combine ordering:** the ring tail uses a plain store between two `mfence` instead of a locked instruction (which takes a bus lock). An `lfence` follows reads of values that signal completion (ring head, feedback, queries). x86 does not order write-combine reads.
 - **Features not reported:** HOST_CACHED, external memory (fd, dma-buf), `VK_EXT_map_memory_placed`, `VK_EXT_physical_device_drm`, external synchronization
 - **Memory reuse:** shared memory is kept for 60 seconds instead of 3. Freeing a mapped VkDeviceMemory still takes about 80 ms (T-12).
-- **Limits:** a context can map half of the window in total. It cannot be used in the child after `fork`.
+- **Limits:** a context can map half of the window in total (three quarters for WindowServer, WI-29.006). It cannot be used in the child after `fork`.
 
 ## 7. Host settings
 

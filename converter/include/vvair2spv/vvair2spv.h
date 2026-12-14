@@ -44,6 +44,9 @@ typedef struct vvair2spv_binding {
     uint32_t dimension;       /* 이미지: 1·2·3, 큐브 4 */
     uint32_t arrayed;         /* 이미지: 배열이면 1 */
     uint64_t sampler_state[2]; /* CONSTANT_SAMPLER: vvair2spv_decode_constant_sampler로 푼다 */
+    /* SAMPLER: 0이 아니면 정규 좌표 샘플러로 보고 변환했다(상수가 아닌 텍셀 오프셋). 픽셀 좌표 샘플러를 묶으면 결과가 틀리므로
+     * 부르는 쪽이 거절해야 한다(WI-29.010b). */
+    int requires_normalized_coordinates;
 } vvair2spv_binding;
 
 /* constexpr sampler 값을 푼 것. 값은 Metal API 열거(MTLSamplerMinMagFilter, MTLSamplerMipFilter,
@@ -61,6 +64,38 @@ typedef struct vvair2spv_sampler_desc {
     float lod_max_clamp;
     uint32_t border_color;
 } vvair2spv_sampler_desc;
+
+/* 인자 정보(reflection, WI-29.010). 값은 Metal API 열거와 같은 번호다. */
+typedef enum vvair2spv_argument_kind {
+    VVAIR2SPV_ARGUMENT_BUFFER = 0,      /* MTLBindingTypeBuffer */
+    VVAIR2SPV_ARGUMENT_THREADGROUP = 1, /* MTLBindingTypeThreadgroupMemory */
+    VVAIR2SPV_ARGUMENT_TEXTURE = 2,     /* MTLBindingTypeTexture */
+    VVAIR2SPV_ARGUMENT_SAMPLER = 3,     /* MTLBindingTypeSampler */
+} vvair2spv_argument_kind;
+
+/* 버퍼가 가리키는 구조체의 필드. 중첩 구조체의 필드는 바깥 필드 바로 뒤에 이어진다. */
+typedef struct vvair2spv_struct_member {
+    char *name;
+    char *type_name;       /* MSL 형식 이름: "float4", "packed_float3", 구조체 이름 등 */
+    uint32_t offset;       /* 바깥 구조체의 시작부터 바이트 */
+    uint32_t size;         /* 배열이면 원소 하나의 간격 */
+    uint32_t array_length; /* 0이면 배열이 아님 */
+    uint32_t parent;       /* 바깥 필드의 (번호 + 1), 맨 위면 0 */
+    int is_struct;
+} vvair2spv_struct_member;
+
+typedef struct vvair2spv_argument {
+    vvair2spv_argument_kind kind;
+    uint32_t index;   /* [[buffer/threadgroup/texture/sampler(n)]]의 n */
+    char *name;
+    char *type_name;  /* 버퍼: 가리키는 형식, 텍스처: "texture2d<float, sample>" 등 */
+    uint32_t size;    /* 버퍼·threadgroup: 가리키는 형식의 크기 */
+    uint32_t align;
+    uint32_t access;  /* MTLBindingAccess: 0 읽기, 1 읽고 쓰기, 2 쓰기 */
+    int used;         /* 함수가 실제로 쓰는지 */
+    vvair2spv_struct_member *members;
+    size_t member_count;
+} vvair2spv_argument;
 
 typedef struct vvair2spv_result {
     uint32_t *words;   /* 성공하면 SPIR-V 워드 배열, 실패하면 NULL */
@@ -83,6 +118,15 @@ typedef struct vvair2spv_result {
     /* 버퍼·텍스처·샘플러 binding(WI-15.005). buffer_mask와 같은 버퍼도 들어 있다. */
     vvair2spv_binding *bindings;
     size_t binding_count;
+    /* 커널: 0이 아니면 push constant 32바이트(offset 0 uvec3 threads_per_grid, 16 uvec3 threadgroups_per_grid, 모르면 0)를
+     * 읽는다. dispatch가 정한 threadgroup 크기는 SpecId 3~5(기본 0 = SpecId 0~2와 같음)이다(WI-29.010, METAL-DESIGN §5.3). */
+    int uses_grid_constants;
+    /* buffer_mask 가운데 셰이더가 다른 메모리와 실행 중에 골라 쓰는 번호. 앱이 비워 둘 수 있으므로(MPSGraph 행렬 곱의 편향 등)
+     * 부르는 쪽이 0으로 채운 버퍼를 대신 묶는다(WI-29.010b). */
+    uint32_t optional_buffer_mask;
+    /* 버퍼·threadgroup 메모리·텍스처·샘플러 인자의 이름과 형식(선언 순서, WI-29.010). */
+    vvair2spv_argument *arguments;
+    size_t argument_count;
 } vvair2spv_result;
 
 /* 조각 함수를 정점 함수와 이을 때 준다. link_varyings가 0이 아니면 조각 입력의 Location은 varyings 목록의 번호이고,
@@ -91,7 +135,16 @@ typedef struct vvair2spv_options {
     int link_varyings;
     const char *const *varyings;
     size_t varying_count;
+    /* 파이프라인 서술자의 linkedFunctions(WI-29.010b): 셰이더가 이름으로 부르는 다른 함수의 AIR 비트코드. 인라인한다. */
+    const struct vvair2spv_linked_function *linked_functions;
+    size_t linked_function_count;
 } vvair2spv_options;
+
+typedef struct vvair2spv_linked_function {
+    const void *bitcode;
+    size_t size;
+    const char *name;
+} vvair2spv_linked_function;
 
 /* bitcode: 함수 객체의 -bitcodeData가 주는 AIR 비트코드 래퍼(MA-36). function_name: 변환할 커널 함수 이름.
  * out은 항상 초기화된다(실패해도 vvair2spv_result_free를 불러도 된다). */

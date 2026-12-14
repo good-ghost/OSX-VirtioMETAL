@@ -21,6 +21,10 @@ inline constexpr const char *kMetalPluginClassName = "VVMetalDevice";
 inline constexpr const char *kWindowServerBootArg = "vvideo_metal_ws";
 // 번들이 읽는 서비스 속성. 있으면(true) 번들이 WindowServer 프로세스에도 장치를 만든다.
 inline constexpr const char *kWindowServerAllowedKey = "VVMetalWindowServer";
+// 컨텍스트 하나가 매핑할 수 있는 호스트 창(바이트): 앱의 몫과 WindowServer의 몫(vv::render::windowQuota). 번들은 Mesa가 쓸 자리를
+// 남기려고 이 값보다 적게 매핑한다(WI-29.006, METAL-ANALYSIS MA-132).
+inline constexpr const char *kWindowQuotaKey = "VVMetalWindowQuota";
+inline constexpr const char *kWindowServerQuotaKey = "VVMetalWindowServerQuota";
 
 // VirtioGpuDevice가 공개 결과를 남기는 속성
 inline constexpr const char *kMetalStateProperty = "VVMetal";

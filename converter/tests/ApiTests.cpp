@@ -81,5 +81,5 @@ VV_TEST(unknown_kernel_lists_available_kernels)
 
 VV_TEST(version_is_reported)
 {
-    VV_CHECK(std::strcmp(vvair2spv_version(), "0.3.0") == 0);
+    VV_CHECK(std::strcmp(vvair2spv_version(), "0.5.0") == 0);
 }

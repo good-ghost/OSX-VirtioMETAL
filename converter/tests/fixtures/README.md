@@ -131,3 +131,22 @@
 | 컴파일러 | Sonoma·Ventura 시험 VM의 `MTLCompilerService`(AIR `air64`, 대상 macOS 14.8·13.7) |
 | 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/<texture|depth|control>.metal` (시험 VM, 2026-12-12) |
 | 파일 이름 | `a14.constant_sampler_fragment`·`a14.half_fragment`·`a14.depth_compare`·`a13.constant_sampler_fragment`는 함수 이름, `control_<이름>.source.bc` → `a13.<이름>.bc` |
+
+## 격자와 인자 정보 fixture (WI-29.010)
+
+`grid.<이름>.bc`는 `grid.metal`의 커널 3개(`grid_values`, `grid_narrow`, `grid_arguments`)입니다. `GridTests.cpp`가 변환해 `grid_<이름>.spv`로 남기고 인자 정보를 확인하면, 리눅스 `converter/run-kernels.sh`와 VM의 `tests/metal/mtlgrid.m`이 `grid_reference.h`의 CPU 기준값과 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/grid.metal` (개발 VM, 2026-12-13) |
+| 파일 이름 | `grid_<이름>.source.bc` → `grid.<이름>.bc` |
+
+## 포인터·연결 함수 fixture (WI-29.010b)
+
+`pointer.<이름>.bc`는 `pointer.metal`의 커널 7개, `linked.<이름>.bc`는 `linked_kernel.metal`의 커널과 `linked_functions.metal`의 visible 함수 2개입니다. `PointerTests.cpp`가 변환해 `pointer_<이름>.spv`·`linked_kernel.spv`로 남기면, 리눅스 `converter/run-kernels.sh`와 VM의 `tests/metal/mtlreach.m`이 `pointer_reference.h`의 CPU 기준값과 비교합니다. `unsupported.uses_level_offset.bc`는 `unsupported.metal`에 더한 커널이고, 전에 지원하지 않던 `uses_offset`은 이제 변환됨을 확인하는 데 씁니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 방법 | `pointer`는 `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib`, 나머지는 같은 장치의 `newLibraryWithSource:` 함수 객체에서 `-bitcodeData`를 파일로 저장 (개발 VM, 2026-12-13) |

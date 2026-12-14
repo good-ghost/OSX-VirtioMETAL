@@ -203,7 +203,7 @@ lldb --batch -o "target create /Library/Developer/KDKs/KDK_15.8.3_24H241.kdk/Sys
 
 ## 4. 여러 macOS 빌드의 시험 VM 준비 (WI-28.011)
 
-지원 빌드(13·14·15·26, [INSTALL.md](INSTALL.md#지원-macos-빌드-0140))마다 시험 VM을 따로 두고 같은 배포 묶음을 설치해 시험합니다. OSX-KVM 기본 구성은 OpenCore를 별도 디스크(`OpenCore.qcow2`, `snapshot=on`)로 붙여 부팅하므로 config.plist를 고쳐도 다음 부팅에 남지 않습니다. 시험 VM은 OpenCore를 macOS 디스크의 EFI 파티션으로 옮겨 그 디스크만으로 부팅합니다(개발 VM과 같은 구성).
+지원 빌드(13·14·15·26, [INSTALL.md](INSTALL.md#지원-macos-빌드))마다 시험 VM을 따로 두고 같은 배포 묶음을 설치해 시험합니다. OSX-KVM 기본 구성은 OpenCore를 별도 디스크(`OpenCore.qcow2`, `snapshot=on`)로 붙여 부팅하므로 config.plist를 고쳐도 다음 부팅에 남지 않습니다. 시험 VM은 OpenCore를 macOS 디스크의 EFI 파티션으로 옮겨 그 디스크만으로 부팅합니다(개발 VM과 같은 구성).
 
 1. 호스트에서 VM 디스크 사본을 만듭니다(되돌릴 방법).
 2. OpenCore 디스크를 붙인 채 부팅해, 게스트에서 두 EFI 파티션을 확인합니다(`diskutil list`. 보통 OpenCore 디스크 `disk0s1`, macOS 디스크 `disk1s1`).
@@ -212,4 +212,39 @@ lldb --batch -o "target create /Library/Developer/KDKs/KDK_15.8.3_24H241.kdk/Sys
 5. 그다음 OpenCore 설정(`opencore-setup.sh`, boot-args, SIP)을 합니다. 복사 전에 고친 설정은 복사가 덮어씁니다.
 6. 배포 묶음의 pkg를 설치합니다. SIP가 켜진 새 VM에서는 pkg가 kext 등록을 미루고 `opencore-setup.sh`가 이어서 등록합니다([NEW-VM-INSTALL.md](NEW-VM-INSTALL.md) §4·§5). Metal 번들은 SIP 0x203에서 `metal-bundle.sh install`로 넣습니다.
 
-빌드별 회귀는 개발 VM의 `build/metal-tools`·`build/metal-kernels`와 시험 셰이더 소스(`converter/tests/fixtures/*.metal`, `tests/metal/kernels/*.metal`)를 VM에 옮겨 같은 명령으로 돌립니다(METAL-ANALYSIS MA-125). 시험 VM에는 컴파일러가 없고, `otool`·`python3` 같은 개발 도구를 부르면 명령줄 도구 설치 창이 뜹니다.
+빌드별 회귀는 §4.1의 스크립트로 돌립니다. 허용 빌드 밖에서 WindowServer 합성을 시험할 때는 그 VM의 디스크 사본을 만든 뒤 debug 번들을 설치하고 `sudo metal-ws.sh on --test`로 켭니다(시험 표시 `/private/var/tmp/vvmetal-ws-test`를 만듦, release 번들에서는 거절). 끌 때는 `sudo metal-ws.sh off`(표시도 지움)와 release 번들로 되돌립니다(WI-29.001). 시험 VM에는 컴파일러가 없고, `otool`·`python3` 같은 개발 도구를 부르면 명령줄 도구 설치 창이 뜹니다.
+
+### 4.1 새 macOS 빌드 점검과 빌드별 회귀 (WI-29.014)
+
+새 macOS 빌드를 지원 목록에 더하기 전, 또는 지원 중인 빌드에서 회귀를 볼 때 같은 스크립트를 씁니다. 한 번 실행하면 인터페이스 비교, 시험 셰이더 재변환, 회귀를 모두 하고 기준과 다른 것만 알려 줍니다. VM의 원격 로그인이 켜져 있어야 합니다.
+
+1. 개발 VM에서 회귀 묶음을 만들고 호스트 저장소의 `build/`로 복사합니다. 묶음에는 시험 도구, 시험 셰이더 소스, 비교 기준이 되는 개발 VM의 인터페이스 덤프가 들어갑니다.
+
+```bash
+tests/metal/regkit.sh
+```
+
+2. 호스트(Linux)에서 변환기 라이브러리를 만듭니다(`converter/build.sh`. `llvm-config-19`·`spirv-val`이 있는 환경).
+3. 호스트에서 점검합니다. 변환 도구가 컨테이너 안에 있으면 `--linux-run`으로 그 컨테이너를 여는 명령을 줍니다.
+
+```bash
+scripts/host/vv-new-build.sh --app --linux-run "distrobox enter <컨테이너> --" <사용자>@<VM 주소>
+```
+
+`--app`은 허용 목록으로 연 앱도 시험합니다(VM에 암호 없는 `sudo` 필요, 시험 앱만 잠깐 더했다가 뺌). 결과는 `build/new-build/<빌드 번호>/`에 남고, 종료 코드는 0(모두 같음), 1(다른 것이 있음), 2(실행하지 못함)입니다. `--check <결과 폴더>`는 VM 없이 비교만 다시 합니다.
+
+| 출력 | 뜻 | 할 일 |
+| ---- | -- | ---- |
+| `확인할 것: _limits 배치` | `_MTLDevice`의 한도 구조체가 기준과 다름. 13(`22H730`)에서는 정상 | 새 빌드면 `bundle/src/VVMetalLimits.m`이 받는 배치인지 확인 |
+| `확인할 것: … 필수 메서드` | 번들 객체가 따르는 프로토콜에 필수 메서드가 늘어남. 26(`25G342`)에서는 정상 | `iface-compare.txt`의 이름을 번들 소스와 대조 |
+| `다름: 함수 객체에 bitcodeData가 없음`, `다름: _MTLDevice가 구현하지 않은 …` | 번들이 기대는 인터페이스가 없음 | 번들을 고치기 전에는 지원 목록에 더하지 않음 |
+| `다름: 변환 또는 spirv-val 실패` | 그 빌드 컴파일러의 AIR 형식이 다름(MA-123·124의 예) | `convert.txt`의 이유를 보고 변환기를 고침 |
+| `다름: <시험 이름>` | 회귀 결과가 `tests/metal/regress-baseline.txt`와 다름 | `logs/<시험 이름>.txt` 확인 |
+
+**목록에 없는 새 빌드**는 다음 순서로 합니다.
+
+1. 드라이버 없이 3번을 돌립니다. 장치가 없으므로 인터페이스 비교만 하고 종료 코드 1로 끝납니다.
+2. 인터페이스에 문제가 없으면 VM 디스크 사본을 만들고 pkg와 **디버그** 번들을 설치합니다. `metal-bundle.sh install`은 목록에 없는 빌드를 거절하므로, VM에 옮긴 사본의 `TARGET_BUILDS`에만 새 빌드를 더합니다.
+3. `--assume-build 24H241`을 더해 3번을 다시 돌립니다. 디버그 번들만 이 값을 따르고, 시험 프로세스에만 적용됩니다.
+4. 다른 것이 없으면 사용자 확인을 거쳐 `scripts/macos-target.sh`의 `VV_METAL_BUILDS`와 그 파일 머리말에 적힌 곳들을 함께 고칩니다(빌드 스크립트가 서로 같은지 검사). release 번들로 3번을 `--assume-build` 없이 다시 돌려 종료 코드 0을 확인합니다.
+5. WindowServer 합성 허용(`VV_METAL_WS_BUILDS`)은 별도의 켬 조건 시험을 통과한 빌드만 더합니다(§4 마지막 문단, REQUIREMENT Q-30).

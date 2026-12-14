@@ -5,6 +5,7 @@
 #import "VVMetalBuffer.h"
 #import "VVMetalCommandQueue.h"
 #import "VVMetalRecording.h"
+#import "VVMetalWindowUse.h"
 
 #include <os/log.h>
 #include <stdatomic.h>
@@ -143,6 +144,11 @@ void VVMetalCount(VVMetalCounter counter)
     }
 }
 
+uint64_t VVMetalCounterValue(VVMetalCounter counter)
+{
+    return counter < VVMetalCounterCount ? gCounters[counter] : 0;
+}
+
 
 void VVMetalStatsLog(const char *reason)
 {
@@ -159,6 +165,7 @@ void VVMetalStatsLog(const char *reason)
            VVMetalLiveCommandBufferCount(), VVMetalLiveRecordingCount());
     if (VVMetalMeasuring()) {
         logTiming(reason);
+        VVMetalWindowUseLog(reason, 0);
     }
 }
 

@@ -14,6 +14,14 @@ namespace vv::render {
 inline constexpr uint32_t kRingsPerContext = 64;
 inline constexpr uint32_t kNoContext = UINT32_MAX;
 
+// 컨텍스트 하나가 매핑할 수 있는 호스트 창의 합(바이트). 하나가 창을 독차지해 다른 프로세스가 매핑하지 못하는 것을 막는다.
+// 보통은 창의 절반이다. WindowServer는 화면 크기 임시 버퍼와 쉬는 버퍼가 겹쳐 절반으로는 모자라므로(METAL-ANALYSIS MA-131)
+// 4분의 3까지 쓴다. 나머지 4분의 1은 허용 앱 몫으로 남는다(Q-33 결정 D, WI-29.006).
+constexpr uint64_t windowQuota(uint64_t windowBytes, bool windowServer)
+{
+    return windowServer ? windowBytes / 4 * 3 : windowBytes / 2;
+}
+
 enum class ContextState {
     Free,
     Creating,  // 자리를 잡았다. 장치에 만드는 중
@@ -37,12 +45,14 @@ public:
     // 장치에 알리는 번호. 0은 쓰지 않는다.
     static constexpr uint32_t deviceId(uint32_t index) { return index + 1; }
 
-    uint32_t reserve()
+    // windowServer: WindowServer의 컨텍스트면 호스트 창을 더 많이 쓸 수 있다(windowQuota).
+    uint32_t reserve(bool windowServer = false)
     {
         for (uint32_t i = 0; i < Capacity; ++i) {
             if (mContexts[i].state == ContextState::Free) {
                 mContexts[i] = Context{};
                 mContexts[i].state = ContextState::Creating;
+                mContexts[i].windowServer = windowServer;
                 return i;
             }
         }
@@ -72,6 +82,7 @@ public:
     }
 
     bool isActive(uint32_t index) const { return isState(index, ContextState::Active) && !mContexts[index].lost; }
+    bool isWindowServer(uint32_t index) const { return index < Capacity && mContexts[index].windowServer; }
     bool isLost(uint32_t index) const { return index < Capacity && mContexts[index].lost; }
     bool hasRoom(uint32_t index) const { return isActive(index) && mContexts[index].inFlight < MaxInFlight; }
     uint32_t inFlight(uint32_t index) const { return index < Capacity ? mContexts[index].inFlight : 0; }
@@ -186,6 +197,7 @@ private:
     struct Context {
         ContextState state = ContextState::Free;
         bool lost = false;
+        bool windowServer = false;
         uint32_t inFlight = 0;
         Timeline rings[kRingsPerContext] = {};
     };

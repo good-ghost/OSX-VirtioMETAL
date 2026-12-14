@@ -6,7 +6,7 @@ An experimental driver for macOS guests on QEMU `virtio-vga-gl` (Venus). **It is
 
 | Item | Requirement |
 | ---- | ----------- |
-| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` or 26.7.3 `25G342`. No Metal device is created on other builds. WindowServer compositing (experimental) can be turned on only on `24H241`, and on 13 and 14 the driver runs with polling |
+| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` or 26.7.3 `25G342`. No Metal device is created on other builds. WindowServer compositing (experimental) can be turned on only on `22H730`, `23J631` and `24H241`, and on 13 and 14 the driver runs with polling. Keep system sleep off (INSTALL §8) |
 | Host | QEMU `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on` (or an equivalent GL display) |
 | Boot loader | OpenCore |
 | Signing | None. Not signed or notarized by Apple |
@@ -71,7 +71,7 @@ The Metal bundle must go into `/Library/GPUBundles`, which SIP protects. So **SI
    ```bash
    sudo ./metal-bundle.sh install
    ```
-4. Check: `./metal-bundle.sh status`. The device is visible only to allowed processes (environment variable `VVMETAL_ENABLE=1`, METAL §3).
+4. Check: `./metal-bundle.sh status`. The device is visible only to allowed processes (started with the environment variable `VVMETAL_ENABLE=1`, or apps allowed with `metal-apps.sh`, METAL §3).
 
 WindowServer compositing (experimental, off by default) is turned on and off in the VirtioVGA pane of System Settings. Turning it on **turns off AMFI (code signature checks for the whole system).** Read METAL §8 and the pane's explanation of the risks and how to revert first.
 

@@ -11,8 +11,11 @@ NS_ASSUME_NONNULL_BEGIN
 // 명령 버퍼가 처음 쓸 때 CPU 내용을 올리고 GPU가 썼으면 완료 뒤 CPU로 되돌린다.
 @protocol VVMetalCopiedSurface <NSObject>
 // 이 기록에서 처음 쓰일 때 부른다. CPU 내용을 임시 버퍼에 담고 이미지로 복사하는 명령을 기록한다. 돌려준 상태(임시 버퍼)는
-// 기록이 붙잡았다가 되돌릴 때 넘겨준다. 실패하면 nil.
+// 기록이 붙잡았다가 되돌릴 때 넘겨준다. 올릴 것이 없으면 임시 버퍼 없이 NSNull을 돌려준다(WI-29.006). 실패하면 nil.
 - (nullable id)vvRecordUploadInto:(VVMetalRecording *)recording;
+// 이 기록이 이미지에 처음 쓸 때 부른다. 되돌릴 때 쓸 상태를 돌려준다: 올리기가 임시 버퍼를 남겼으면 그것, 아니면 새로 빌린
+// 것. 실패하면 nil이고, 이때 vvBeginWrite를 부르지 않는다.
+- (nullable id)vvDownloadStateFromUpload:(id)state;
 // 이 기록이 이미지에 처음 쓸 때(인코딩 시점) 부른다. 되돌리기 전까지 이 이미지는 IOSurface보다 새롭다(WI-20.001).
 - (void)vvBeginWrite;
 // 기록을 끝낼 때(GPU가 이 이미지에 썼으면) 이미지 → 임시 버퍼 복사를 기록한다.

@@ -4,7 +4,7 @@ English | [한국어](README.md)
 
 A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to macOS guests running on OSX-KVM (QEMU/KVM). It is based on [VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA) 0.9.3 (a virtio-gpu 2D framebuffer driver and guest Vulkan).
 
-> **Status: testing (2026-12-12, 0.14.0).** On test VMs (SIP 0x203) running macOS 13, 14, 15 or 26 (per-build differences in [docs/INSTALL.en.md](docs/INSTALL.en.md#supported-macos-builds-0140)), allowed processes run Metal compute kernels. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
+> **Status: testing (2026-12-14, 0.15.0).** On test VMs (SIP 0x203) running macOS 13, 14, 15 or 26 (per-build differences in [docs/INSTALL.en.md](docs/INSTALL.en.md#supported-macos-builds)), allowed processes run Metal compute kernels and basic rendering. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
 
 ## Goals and stages
 
@@ -18,6 +18,7 @@ A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to 
 | P26 → `v0.12.0` | Red rectangle during boot removed (the first screen opens black), performance measurement and improvements (buffer memory reuse, skipping uploads of unchanged IOSurfaces), shader feature survey, distribution bundle | Done (2026-12-10, `v0.12.0`): mode switch GPU average 26.6 → 1.6 ms, no binary release |
 | P27 → `v0.13.0` | Atomics and SIMD-group functions (SIMD width 32), a Metal allow list for apps opened from Finder (`metal-apps.sh`), depth textures, gradient sampling and 8/16-bit writes, tools on a boot with the driver off, the boot flicker moved to just before login, a new macOS build survey | Done (2026-12-11, `v0.13.0`): no binary release. Support for macOS 13, 14 and 26 is in the next phase (P28) |
 | P28 → `v0.14.0` | Support for macOS 13.7.8, 14.8.9 and 26.7.3 (polling interrupts on 13 and 14, AIR v28 and 13/14 shader forms), a supported build list and the builds allowed for the compositing switch (15.8.3 only), a fix to keeping the boot screen, pkg install on a new VM with SIP on, fewer unsubmitted command buffers on mode switches with the switch on | Done (2026-12-12, `v0.14.0`): no binary release |
+| P29 → `v0.15.0` | 13.7.8 and 14.8.9 added to the builds allowed for WindowServer compositing, memory mapping failures and screen stalls with compositing on fixed, compatibility of allowed apps (uneven grids, reflection, shared events, array and cube textures, MPSGraph, the API validation layer), `display-modes.sh` to show HiDPI and 1:1 resolutions together, a script for checking new macOS builds | Done (2026-12-14, `v0.15.0`): no binary release. 26.7.3 is not allowed because WindowServer crashes with compositing on |
 
 The structure has three parts. The kernel (kext) publishes an `IOAccelerator` service for Metal, a user-space Metal bundle implements the Metal API on top of Venus Vulkan, and a converter turns Metal shaders (AIR/metallib) into SPIR-V. Metal is enabled only with the boot-arg `vvideo_metal=1` (off by default).
 
@@ -29,7 +30,7 @@ The structure has three parts. The kernel (kext) publishes an `IOAccelerator` se
 
 ## Target environment
 
-- macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` and 26.7.3 `25G342` (x86_64, from 0.14.0; per-build differences in [INSTALL](docs/INSTALL.en.md#supported-macos-builds-0140)), OpenCore, SIP `csr-active-config` 0x201
+- macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` and 26.7.3 `25G342` (x86_64, from 0.14.0; per-build differences in [INSTALL](docs/INSTALL.en.md#supported-macos-builds)), OpenCore, SIP `csr-active-config` 0x201 (0x203 on test VMs where the Metal bundle is installed)
 - QEMU 10.0.13, virglrenderer 1.1.0, `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, GTK display (`gl=on`)
 - Example host VM configuration: [docs/OSX-KVM/](docs/OSX-KVM/)
 
@@ -49,10 +50,10 @@ For the guest Vulkan (Mesa) build, follow [docs/VULKAN.en.md](docs/VULKAN.en.md)
 
 | Document | Content |
 | -------- | ------- |
-| [docs/METAL.en.md](docs/METAL.en.md) | Metal compute guide: what works, turning it on, limitations, diagnostics, rollback |
-| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.18 (Metal: §2.7, §5.10) |
+| [docs/METAL.en.md](docs/METAL.en.md) | Metal guide: what works, turning it on, limitations, diagnostics, rollback |
+| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.24 (Metal: §2.7, §5.10) |
 | [docs/METAL-DESIGN.en.md](docs/METAL-DESIGN.en.md) | Metal driver design (K2 default, M6 decision) |
-| [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P25 Metal) |
+| [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P29 Metal) |
 | [docs/VENUS-DESIGN.en.md](docs/VENUS-DESIGN.en.md) | Venus transport design |
 | [docs/VULKAN.en.md](docs/VULKAN.en.md) | Guest Vulkan usage and limitations |
 | [docs/INSTALL.en.md](docs/INSTALL.en.md) | Development install and replacement, settings, rollback |
@@ -86,7 +87,7 @@ The public repository does not include the Apple private interface analysis reco
 - **This is testing-stage software.** The kernel driver and the Metal bundle affect the VM's display and boot. Use a test VM, and make a copy of the VM disk on the host before installing or changing settings ([docs/INSTALL.en.md](docs/INSTALL.en.md) §7).
 - **It lowers security settings.** Installing the Metal bundle needs SIP 0x203 (file system protection off), and turning on WindowServer compositing (experimental) turns off AMFI (system-wide code signing checks). By default neither is used ([docs/METAL.en.md](docs/METAL.en.md) §8).
 - **The binaries are unsigned.** The kext, bundle, settings pane and agent have no Apple developer signature or notarization.
-- **It uses private interfaces.** For interoperability, the Metal driver uses macOS interfaces that are not public. The analysis is limited to public symbols, SDK headers, run-time observation and Objective-C runtime metadata; no disassembled code is used (REQUIREMENT NFR-020, docs/METAL-ANALYSIS.en.md). Only macOS build `24H241` is supported; on other builds no Metal device is created.
+- **It uses private interfaces.** For interoperability, the Metal driver uses macOS interfaces that are not public. The analysis is limited to public symbols, SDK headers, run-time observation and Objective-C runtime metadata; no disassembled code is used (REQUIREMENT NFR-020, docs/METAL-ANALYSIS.en.md). A Metal device is created only on the macOS builds that were checked ([INSTALL](docs/INSTALL.en.md#supported-macos-builds)), not on other builds.
 - It is provided **without warranty** under the MIT license. You use it at your own risk.
 - Please report security problems as described in [SECURITY.en.md](SECURITY.en.md), not in public issues.
 

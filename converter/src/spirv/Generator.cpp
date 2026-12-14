@@ -70,6 +70,8 @@ struct PointerBase {
     StorageClass storage = StorageClass::StorageBuffer;
     uint32_t variable = 0;
     std::string name;  // 오류 메시지용(인자 이름)
+    // 비어 있지 않으면 여러 기준 메모리 가운데 하나다(WI-29.010b): 어느 것인지는 PointerValue.selector(mBases 번호)가 실행 중에 정한다.
+    std::vector<uint32_t> choices;
 };
 
 // 바이트 오프셋. 상수면 바로 계산하고, 아니면 SPIR-V uint 값의 id다.
@@ -82,6 +84,7 @@ struct Offset {
 struct PointerValue {
     uint32_t base = 0;  // mBases 번호
     Offset offset;
+    uint32_t selector = 0;  // 기준 메모리가 여럿인 포인터: 고른 mBases 번호를 담은 uint 값의 id
 };
 
 // 입구 블록에서 읽을 인자 값. compute 내장 변수는 uvec3에서 꺼내고(direct = false, variable 0이면 threadgroup 크기 spec 상수),
@@ -94,6 +97,7 @@ struct PendingLoad {
     // quad 내장 인자(WI-27.003): 읽은 uint에서 값을 만든다. 0 없음, 1 & 3(quad 안 번호), 2 >> 2(quad 번호),
     // 3 threadgroup 크기 곱 >> 2(quad 수, variable 0)
     uint32_t derive = 0;
+    bool grid = false;  // gridArgument로 구한다(WI-29.010)
 };
 
 class Generator {
@@ -106,9 +110,11 @@ public:
 
     std::vector<uint32_t> run();
     uint32_t bufferMask() const { return mBufferMask; }
+    uint32_t optionalBufferMask() const { return mOptionalBufferMask; }
     uint32_t threadgroupMask() const { return mThreadgroupMask; }
     const std::vector<std::string> &varyings() const { return mVaryings; }
     const std::vector<Binding> &bindings() const { return mBindings; }
+    bool usesGridConstants() const { return mGridConstants != 0; }
     uint32_t vertexInputMask() const { return mVertexInputMask; }
     uint32_t renderTargetMask() const { return mRenderTargetMask; }
 
@@ -142,18 +148,80 @@ private:
     uint32_t pointerType(StorageClass storage, uint32_t pointee);
     uint32_t builtinInput(BuiltIn builtIn);
     uint32_t workgroupSize();
+    // 격자(WI-29.010): dispatch가 정한 threadgroup 크기, push constant의 uvec3(0이면 대신할 값), thread_position_in_grid
+    uint32_t nominalSize();
+    uint32_t gridConstant(uint32_t member, uint32_t fallback);
+    uint32_t loadBuiltin(BuiltIn builtIn);
+    uint32_t gridArgument(ir::ArgumentRole role);
     void decorate(uint32_t target, Decoration decoration, std::initializer_list<uint32_t> extra = {});
     // 메모리(WI-12.006)
     PointerValue pointerOf(const ir::ValueRef &ref);
+    // 포인터 추적(WI-29.010b, METAL-DESIGN §5.10): 포인터는 "뿌리(인자·전역·지역 변수) + 바이트 오프셋"이다. phi·select·구조체·
+    // 지역 변수를 거친 포인터도 뿌리가 하나면 오프셋만 값으로 다룬다.
+    struct PointerRoots {
+        std::set<std::pair<ir::ValueKind, uint32_t>> roots;
+        bool maybeNull = false;
+        bool opaque = false;       // 메모리에서 읽은 포인터 등 추적할 수 없는 것이 섞임
+        std::string opaqueReason;
+    };
+    struct LocalSlot {
+        uint32_t alloca = 0;
+        std::optional<uint64_t> offset;  // 모르면 비움(변수 첨자)
+    };
+    struct LocalStore {
+        LocalSlot slot;
+        ir::ValueRef value;
+    };
+    struct LocalCopy {
+        LocalSlot to;
+        LocalSlot from;
+        uint64_t size = 0;
+    };
+    ir::ValueRef resolve(ir::ValueRef ref) const;
+    bool containsPointer(ir::TypeId type) const;
+    bool isPointer(ir::TypeId type) const { return irType(type).kind == ir::TypeKind::Pointer; }
+    std::optional<LocalSlot> localSlot(ir::ValueRef ref, uint32_t depth = 0) const;
+    std::optional<ir::ValueRef> onlyStoreTo(const ir::ValueRef &address, uint32_t depth) const;
+    void collectLocalPointers();
+    void collectLocalPointersOnce();
+    struct RootVisit {
+        std::set<uint32_t> instructions;
+        std::set<std::pair<uint32_t, std::optional<uint64_t>>> slots;
+    };
+    void collectRoots(ir::ValueRef ref, RootVisit &visit, PointerRoots &out) const;
+    void collectSlotRoots(const LocalSlot &slot, RootVisit &visit, PointerRoots &out) const;
+    PointerRoots rootsOf(const ir::ValueRef &ref);
+    std::optional<std::pair<ir::ValueKind, uint32_t>> singleRoot(const ir::ValueRef &ref, const std::string &context);
+    std::optional<uint32_t> baseOfRoot(const std::pair<ir::ValueKind, uint32_t> &root);
+    uint32_t pointerOffset(const ir::ValueRef &ref, bool forPhi);
+    uint32_t pointerSelector(const ir::ValueRef &ref, bool forPhi);
+    std::optional<uint32_t> baseOfRoots(const PointerRoots &roots, const std::string &context);
+    void findSharedLocals();
+    void reservePhiOffsets();
+    void emitPointerInstruction(const ir::Instruction &instruction, uint32_t index);
+    void emitPointerCompare(const ir::Instruction &instruction, uint32_t result);
+    bool emitPointerStore(const ir::Instruction &instruction);
+    void emitMemorySet(const ir::Instruction &instruction);
+    void emitMemoryCopy(const ir::Instruction &instruction);
+    uint64_t constantLength(const ir::ValueRef &ref, const std::string &call) const;
+    uint32_t constantGlobalBase(uint32_t constantIndex);
+    void flattenConstant(uint32_t constantIndex, uint64_t offset, std::vector<uint8_t> &bytes) const;
+    uint32_t knownAlignment(const PointerValue &pointer, uint32_t alignment) const;
+    std::vector<std::pair<ir::TypeId, uint64_t>> partsOf(ir::TypeId typeId) const;
+    void storeValue(const PointerValue &pointer, uint32_t stored, ir::TypeId valueType, uint32_t alignment);
+    void storeNarrow(const PointerValue &pointer, uint32_t stored, ir::TypeId valueType, uint32_t alignment);
     uint32_t offsetId(const Offset &offset);
     Offset addOffsets(const Offset &a, const Offset &b);
     Offset scaledIndex(const ir::ValueRef &index, uint64_t scale);
     void emitGetElementPtr(const ir::Instruction &instruction, uint32_t index);
     uint32_t wordPointer(const PointerValue &pointer, uint32_t wordIndex);
+    uint32_t loadWord(const PointerValue &pointer, uint32_t wordIndex);
+    void storeWord(const PointerValue &pointer, uint32_t wordIndex, uint32_t word);
+    uint32_t choiceHelper(uint32_t base, bool store);
+    void loadInto(const PointerValue &pointer, ir::TypeId typeId, uint32_t alignment, uint32_t result);
+    void loadNarrow(const PointerValue &pointer, ir::TypeId typeId, uint32_t alignment, uint32_t result);
     uint32_t wordIndexAt(const PointerValue &pointer, uint32_t extraWords);
     void emitLoad(const ir::Instruction &instruction, uint32_t result);
-    void emitNarrowLoad(const ir::Instruction &instruction, uint32_t result);
-    void emitNarrowStore(const ir::Instruction &instruction);
     void emitStore(const ir::Instruction &instruction);
     void emitCall(const ir::Instruction &instruction, uint32_t index);
     bool emitAtomic(const ir::Instruction &instruction, uint32_t result);
@@ -203,16 +271,32 @@ private:
     bool isReadSampler(const ir::ValueRef &ref) const;
     bool constantBool(const ir::ValueRef &ref, const std::string &call) const;
     uint32_t toUint32(const ir::ValueRef &ref);
-    void emitSample(const ir::Instruction &in, uint32_t index, Dim dim, bool arrayed);
-    void emitTextureRead(const ir::Instruction &in, uint32_t index);
+    // 텍스처 호출 이름에 있는 종류(WI-29.010b): texture_1d·1d_array·2d·2d_array·3d·cube, depth_2d·2d_array·cube
+    struct TextureKind {
+        Dim dim = Dim::Dim2D;
+        bool arrayed = false;
+        bool depth = false;
+    };
+    static std::optional<TextureKind> textureKindOf(const std::string &callee, const std::string &verb);
+    const TextureVariable &textureOfKind(const ir::ValueRef &ref, const std::string &call, const TextureKind &kind);
+    bool emitTexture(const ir::Instruction &in, uint32_t index);
+    ir::TypeId vectorOf(ir::TypeId element, uint32_t count);
+    uint32_t withLayer(uint32_t coordinate, uint32_t components, uint32_t layer, ir::TypeId element);
+    uint32_t shiftByTexels(const TextureVariable &texture, uint32_t coordinate, const ir::ValueRef &offset, const ir::ValueRef &sampler);
+    void emitSample(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
+    void emitGather(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
+    void emitTextureRead(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
     void emitSampleGrad(const ir::Instruction &in, uint32_t index);
     void emitDepthSample(const ir::Instruction &in, uint32_t index, bool compare, bool arrayed);
     void emitDepthRead(const ir::Instruction &in, uint32_t index);
     uint32_t sampledImage(const TextureVariable &texture, const ir::ValueRef &samplerRef, const std::string &call);
-    void emitTextureWrite(const ir::Instruction &in);
-    void emitTextureQuery(const ir::Instruction &in, uint32_t result, const std::string &what);
+    void emitTextureWrite(const ir::Instruction &in, const TextureKind &kind);
+    void emitTextureQuery(const ir::Instruction &in, uint32_t result, const std::string &what, const TextureKind &kind);
     bool emitMath(const ir::Instruction &in, uint32_t result, const std::string &name);
     bool emitIntegerMath(const ir::Instruction &in, uint32_t result, const std::string &name);
+    bool emitIntegerBits(const ir::Instruction &in, uint32_t result, const std::string &name);
+    bool emitSinCos(const ir::Instruction &in, uint32_t result, const std::string &name);
+    uint32_t ext(ir::TypeId typeId, GlslOp glslOp, std::initializer_list<uint32_t> operands, uint32_t into = 0);
     bool emitPack(const ir::Instruction &in, uint32_t result);
     uint32_t wordCountOf(ir::TypeId type, const std::string &context);
     std::string typeName(ir::TypeId type) const;
@@ -245,6 +329,7 @@ private:
     std::map<uint32_t, uint32_t> mGlobalBase;  // threadgroup 전역 변수의 상수 번호 → mBases 번호(WI-27.002)
     std::map<std::pair<uint32_t, bool>, uint32_t> mAtomicFloatHelpers;  // (mBases 번호, 빼기) → 보조 함수 id
     uint32_t mAtomicHelperType = 0;
+    uint32_t mChoiceStoreType = 0;
     std::map<BuiltIn, uint32_t> mSubgroupBuiltins;  // SIMD 내장 변수(Input uint, WI-27.003)  // 보조 함수 형식 uint(uint, uint). 같은 형식은 한 번만 선언할 수 있다
     std::vector<uint8_t> mEmitted;   // 블록을 내보내는지(입구에서 도달 가능한지)
     uint32_t mCurrentBlock = 0;
@@ -265,18 +350,34 @@ private:
     std::map<uint32_t, uint32_t> mArgumentBase;       // 인자 번호 → mBases 번호(버퍼·threadgroup 인자)
     std::vector<uint32_t> mArgumentValues;            // 인자 번호 → 값 id(내장 변수 인자)
     std::map<uint32_t, PointerValue> mPointers;       // 명령 번호 → 포인터(getelementptr 결과)
+    std::map<uint32_t, PointerRoots> mRoots;          // 명령 번호 → 뿌리(포인터 추적)
+    std::map<std::vector<uint32_t>, uint32_t> mChoiceBases;           // 기준 메모리 목록 → 그 가운데 하나를 뜻하는 mBases 번호
+    std::map<std::pair<uint32_t, bool>, uint32_t> mChoiceHelpers;      // (그 번호, 쓰기인지) → 보조 함수 id
+    std::set<uint32_t> mSharedLocals;                 // 보조 함수도 봐야 해서 Private 변수로 만들 alloca
+    std::map<uint32_t, uint32_t> mPhiSelectors;       // mPhiOffsets와 같은 열쇠, 고른 기준 메모리
+    std::map<uint32_t, uint32_t> mPhiOffsets;         // 포인터 명령 번호 → phi가 쓸 오프셋 id(뒤에서 정해지는 값이라 미리 정함)
+    std::vector<LocalStore> mLocalStores;             // 지역 변수에 넣은 포인터
+    std::vector<LocalCopy> mLocalCopies;              // 지역 변수끼리의 memcpy
+    std::map<ir::TypeId, uint32_t> mMulExtendedTypes;  // 곱의 {아래, 위} 구조체 형식
+    bool mDepthOutput = false;                        // 조각 함수의 [[depth]] 출력
     std::vector<uint32_t> mInterface;                 // 진입점 interface의 전역 변수(SPIR-V 1.4부터 모두 나열)
     std::map<BuiltIn, uint32_t> mBuiltinInputs;       // 내장 변수 Input 변수
     std::vector<PendingLoad> mPendingArgumentLoads;  // 입구 블록에서 읽음
     std::map<uint64_t, uint32_t> mUintConstants;
     std::map<std::pair<StorageClass, uint32_t>, uint32_t> mPointerTypes;
     uint32_t mWorkgroupSize = 0;
+    uint32_t mNominalSpec[3] = {0, 0, 0};  // SpecId 3~5
+    uint32_t mNominalSize = 0;             // 입구 블록에서 구한 uvec3
+    uint32_t mGridConstants = 0;           // push constant 변수
     uint32_t mBufferStruct = 0;  // { uint words[]; } Block
+    uint32_t mOptionalBufferMask = 0;  // 다른 메모리와 골라 쓰는 [[buffer(n)]](비워 둘 수 있음, WI-29.010b)
     uint32_t mBufferMask = 0;       // 선언한 [[buffer(n)]] 번호(비트 n)
     uint32_t mThreadgroupMask = 0;  // 선언한 [[threadgroup(n)]] 번호(비트 n)
     // 생성 중에 형식 표를 늘리면 다른 형식 참조가 무효가 될 수 있어, 쓰는 uint 형식을 처음에 한 번 등록한다.
     ir::TypeId mUint = 0;
     ir::TypeId mUint2 = 0;
+    ir::TypeId mUshort = 0;
+    ir::TypeId mUchar = 0;
     ir::TypeId mUint3 = 0;
 };
 
@@ -824,6 +925,21 @@ void Generator::emitConversion(const ir::Instruction &in, uint32_t result)
 void Generator::emitInstruction(const ir::Instruction &in, uint32_t index)
 {
     const uint32_t result = mResults.at(index);
+    if (isPointer(in.type) && in.opcode != ir::Opcode::Call) {
+        emitPointerInstruction(in, index);
+        return;
+    }
+    if (in.opcode == ir::Opcode::InsertValue && containsPointer(in.type)) {
+        return;  // 포인터를 담은 구조체(텍스처·샘플러 묶음 등)는 값이 없다. 꺼낼 때 넣은 값을 바로 쓴다(resolve)
+    }
+    if (in.opcode == ir::Opcode::ExtractValue && containsPointer(operandType(in.operands.at(0)))) {
+        const ir::ValueRef found = resolve({ir::ValueKind::Instruction, index});
+        if (found == ir::ValueRef{ir::ValueKind::Instruction, index}) {
+            unsupported("extractvalue from a structure with pointers");
+        }
+        op(Op::CopyObject, {type(in.type), result, value(found)});
+        return;
+    }
     switch (in.opcode) {
     case ir::Opcode::Add: case ir::Opcode::Sub: case ir::Opcode::Mul: case ir::Opcode::UDiv: case ir::Opcode::SDiv:
     case ir::Opcode::URem: case ir::Opcode::SRem: case ir::Opcode::Shl: case ir::Opcode::LShr: case ir::Opcode::AShr:
@@ -836,33 +952,21 @@ void Generator::emitInstruction(const ir::Instruction &in, uint32_t index)
         break;
     case ir::Opcode::Freeze:
         // Metal 컴파일러가 shuffle 레인 번호 계산 뒤에 남긴다(WI-27.003). 우리 값에는 poison이 없어 그대로 넘긴다.
-        if (irType(in.type).kind == ir::TypeKind::Pointer) {
-            mPointers[index] = pointerOf(in.operands.at(0));
-            break;
-        }
         op(Op::CopyObject, {type(in.type), result, value(in.operands.at(0))});
         break;
     case ir::Opcode::ICmp:
     case ir::Opcode::FCmp:
+        if (isPointer(operandType(in.operands.at(0)))) {
+            emitPointerCompare(in, result);
+            break;
+        }
         emitCompare(in, result);
         break;
     case ir::Opcode::Select:
-        if (irType(in.type).kind == ir::TypeKind::Pointer) {
-            unsupported("select of pointers");
-        }
         op(Op::Select, {type(in.type), result, value(in.operands.at(0)), value(in.operands.at(1)), value(in.operands.at(2))});
         break;
     case ir::Opcode::ZExt: case ir::Opcode::SExt: case ir::Opcode::Trunc: case ir::Opcode::FPToUI: case ir::Opcode::FPToSI:
     case ir::Opcode::UIToFP: case ir::Opcode::SIToFP: case ir::Opcode::FPExt: case ir::Opcode::FPTrunc: case ir::Opcode::BitCast:
-        if (in.opcode == ir::Opcode::BitCast && irType(in.type).kind == ir::TypeKind::Pointer) {
-            // 같은 주소 공간의 포인터 bitcast(불투명 포인터에서는 아무 일도 하지 않음, QuartzCore 정점 함수, WI-16.003):
-            // 기준 메모리와 오프셋을 그대로 넘긴다.
-            if (irType(operandType(in.operands.at(0))).addressSpace != irType(in.type).addressSpace) {
-                unsupported("bitcast between pointer address spaces");
-            }
-            mPointers[index] = pointerOf(in.operands[0]);
-            break;
-        }
         emitConversion(in, result);
         break;
     case ir::Opcode::ExtractElement: {
@@ -929,9 +1033,6 @@ void Generator::emitInstruction(const ir::Instruction &in, uint32_t index)
         op(Op::Return, {});
         break;
     case ir::Opcode::Phi: {
-        if (irType(in.type).kind == ir::TypeKind::Pointer) {
-            unsupported("phi of pointers");
-        }
         // 도달할 수 없는 블록에서 오는 값은 뺀다(그 블록은 내보내지 않음).
         std::vector<uint32_t> operands = {type(in.type), result};
         for (size_t i = 0; i < in.operands.size(); ++i) {
@@ -958,11 +1059,8 @@ void Generator::emitInstruction(const ir::Instruction &in, uint32_t index)
         emitStore(in);
         break;
     case ir::Opcode::GetElementPtr:
-        emitGetElementPtr(in, index);
-        break;
     case ir::Opcode::Alloca:
-        mPointers[index] = {mAllocaBase.at(index), {}};  // 변수는 setupLocalVariables가 만들었다
-        break;
+        unsupported("instruction '" + in.opcodeName + "' without a pointer result");  // 포인터 결과는 위에서 처리했다
     case ir::Opcode::Call:
         emitCall(in, index);
         break;
@@ -1095,6 +1193,78 @@ uint32_t Generator::workgroupSize()
     return mWorkgroupSize;
 }
 
+uint32_t Generator::loadBuiltin(BuiltIn builtIn)
+{
+    const uint32_t loaded = mWriter.newId();
+    op(Op::Load, {type(mUint3), loaded, builtinInput(builtIn)});
+    return loaded;
+}
+
+// SpecId 3~5가 0이면 실제 크기(SpecId 0~2)와 같다. 드라이버가 spec 상수로 접는다.
+uint32_t Generator::nominalSize()
+{
+    if (mNominalSize != 0) {
+        return mNominalSize;
+    }
+    const uint32_t uintType = type(mUint), boolType = scalarType(ir::TypeKind::Bool, 1);
+    uint32_t parts[3];
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        const uint32_t actual = mWriter.newId(), isZero = mWriter.newId();
+        op(Op::CompositeExtract, {uintType, actual, workgroupSize(), axis});
+        op(Op::IEqual, {boolType, isZero, mNominalSpec[axis], uintId(0)});
+        parts[axis] = mWriter.newId();
+        op(Op::Select, {uintType, parts[axis], isZero, actual, mNominalSpec[axis]});
+    }
+    mNominalSize = mWriter.newId();
+    op(Op::CompositeConstruct, {type(mUint3), mNominalSize, parts[0], parts[1], parts[2]});
+    return mNominalSize;
+}
+
+// push constant의 uvec3. x가 0이면(나누어떨어지는 격자, 간접 dispatch) fallback을 쓴다.
+uint32_t Generator::gridConstant(uint32_t member, uint32_t fallback)
+{
+    const uint32_t uintType = type(mUint), vectorType = type(mUint3), boolType = scalarType(ir::TypeKind::Bool, 1);
+    const uint32_t pointer = mWriter.newId(), loaded = mWriter.newId();
+    op(Op::AccessChain, {pointerType(StorageClass::PushConstant, vectorType), pointer, mGridConstants, uintId(member)});
+    op(Op::Load, {vectorType, loaded, pointer});
+    const uint32_t x = mWriter.newId(), isZero = mWriter.newId();
+    op(Op::CompositeExtract, {uintType, x, loaded, 0});
+    op(Op::IEqual, {boolType, isZero, x, uintId(0)});
+    uint32_t parts[3];
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        const uint32_t given = mWriter.newId(), other = mWriter.newId();
+        op(Op::CompositeExtract, {uintType, given, loaded, axis});
+        op(Op::CompositeExtract, {uintType, other, fallback, axis});
+        parts[axis] = mWriter.newId();
+        op(Op::Select, {uintType, parts[axis], isZero, other, given});
+    }
+    const uint32_t result = mWriter.newId();
+    op(Op::CompositeConstruct, {vectorType, result, parts[0], parts[1], parts[2]});
+    return result;
+}
+
+// 격자에 관한 uvec3 인자의 값. 격자를 나눈 조각에서도 맞도록 WorkgroupId(조각의 시작 포함)와 dispatch가 정한 크기로 구한다.
+// GlobalInvocationId는 조각의 크기로 계산되므로 쓰지 않는다.
+uint32_t Generator::gridArgument(ir::ArgumentRole role)
+{
+    const uint32_t vectorType = type(mUint3);
+    const auto binary = [&](Op operation, uint32_t a, uint32_t b) {
+        const uint32_t result = mWriter.newId();
+        op(operation, {vectorType, result, a, b});
+        return result;
+    };
+    switch (role) {
+    case ir::ArgumentRole::ThreadPositionInGrid:
+        return binary(Op::IAdd, binary(Op::IMul, loadBuiltin(BuiltIn::WorkgroupId), nominalSize()), loadBuiltin(BuiltIn::LocalInvocationId));
+    case ir::ArgumentRole::ThreadgroupsPerGrid:
+        return gridConstant(1, loadBuiltin(BuiltIn::NumWorkgroups));
+    case ir::ArgumentRole::ThreadsPerGrid:
+        return gridConstant(0, binary(Op::IMul, loadBuiltin(BuiltIn::NumWorkgroups), nominalSize()));
+    default:
+        return nominalSize();  // DispatchThreadsPerThreadgroup
+    }
+}
+
 // 인자마다 SPIR-V 전역 변수를 만든다. 대응은 METAL-DESIGN §5.3 표.
 void Generator::setupArguments()
 {
@@ -1107,9 +1277,25 @@ void Generator::setupArguments()
     mArgumentValues.assign(mFunction.arguments.size(), 0);
     std::set<uint32_t> bindings;
     std::set<uint32_t> threadgroupSlots;
+    std::set<uint32_t> referenced;  // 명령이 쓰는 인자
+    for (uint32_t block : mStructure.order) {
+        for (uint32_t index : mFunction.blocks[block].instructions) {
+            for (const ir::ValueRef &operand : mFunction.instructions.at(index).operands) {
+                if (operand.kind == ir::ValueKind::Argument) {
+                    referenced.insert(operand.index);
+                }
+            }
+        }
+    }
     for (uint32_t i = 0; i < mFunction.arguments.size(); ++i) {
         const ir::Argument &arg = mFunction.arguments[i];
         const std::string label = std::string(graphics() ? "argument '" : "kernel argument '") + arg.name + "'";
+        // 쓰지 않는 인자(air.arg_unused)는 선언하지 않는다: Metal처럼 앱이 묶지 않아도 된다(MPSGraph 행렬 곱의 편향, WI-29.010b, MA-137).
+        const bool resource = arg.role == ir::ArgumentRole::Buffer || arg.role == ir::ArgumentRole::Texture ||
+                              arg.role == ir::ArgumentRole::Sampler || arg.role == ir::ArgumentRole::Other;
+        if (resource && arg.unused && referenced.count(i) == 0) {
+            continue;
+        }
         switch (arg.role) {
         case ir::ArgumentRole::Buffer: {
             if (irType(arg.type).kind != ir::TypeKind::Pointer || !arg.locationIndex) {
@@ -1177,17 +1363,46 @@ void Generator::setupArguments()
             break;
         }
         case ir::ArgumentRole::ThreadPositionInGrid:
+        case ir::ArgumentRole::ThreadgroupsPerGrid:
+        case ir::ArgumentRole::ThreadsPerGrid:
+        case ir::ArgumentRole::DispatchThreadsPerThreadgroup: {
+            if (graphics()) {
+                unsupported(label + " (" + ir::roleName(arg.role) + " outside a kernel)");
+            }
+            for (uint32_t axis = 0; axis < 3 && mNominalSpec[axis] == 0; ++axis) {
+                mNominalSpec[axis] = mWriter.newId();
+                mWriter.emit(Section::TypesConstantsGlobals, Op::SpecConstant, {wordType(), mNominalSpec[axis], 0});
+                decorate(mNominalSpec[axis], Decoration::SpecId, {kNominalSizeSpecIdX + axis});
+            }
+            if (arg.role != ir::ArgumentRole::ThreadPositionInGrid && arg.role != ir::ArgumentRole::DispatchThreadsPerThreadgroup &&
+                mGridConstants == 0) {
+                const uint32_t block = mWriter.newId(), vectorType = type(mUint3);
+                mWriter.emit(Section::TypesConstantsGlobals, Op::TypeStruct, {block, vectorType, vectorType});
+                decorate(block, Decoration::Block);
+                constexpr uint32_t kVectorStride = 16;  // std430의 uvec3 정렬
+                for (uint32_t member = 0; member < kGridConstantsBytes / kVectorStride; ++member) {
+                    mWriter.emit(Section::Annotations, Op::MemberDecorate,
+                                 {block, member, static_cast<uint32_t>(Decoration::Offset), member * kVectorStride});
+                }
+                mGridConstants = mWriter.newId();
+                mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
+                             {pointerType(StorageClass::PushConstant, block), mGridConstants,
+                              static_cast<uint32_t>(StorageClass::PushConstant)});
+                mInterface.push_back(mGridConstants);
+            }
+            PendingLoad load{i, 0, false, false};
+            load.grid = true;
+            mPendingArgumentLoads.push_back(load);
+            break;
+        }
         case ir::ArgumentRole::ThreadPositionInThreadgroup:
         case ir::ArgumentRole::ThreadgroupPositionInGrid:
-        case ir::ArgumentRole::ThreadgroupsPerGrid:
         case ir::ArgumentRole::ThreadsPerThreadgroup: {
             if (graphics()) {
                 unsupported(label + " (" + ir::roleName(arg.role) + " outside a kernel)");
             }
-            const BuiltIn builtIn = arg.role == ir::ArgumentRole::ThreadPositionInGrid          ? BuiltIn::GlobalInvocationId
-                                    : arg.role == ir::ArgumentRole::ThreadPositionInThreadgroup ? BuiltIn::LocalInvocationId
-                                    : arg.role == ir::ArgumentRole::ThreadgroupsPerGrid         ? BuiltIn::NumWorkgroups
-                                                                                                : BuiltIn::WorkgroupId;
+            const BuiltIn builtIn =
+                arg.role == ir::ArgumentRole::ThreadPositionInThreadgroup ? BuiltIn::LocalInvocationId : BuiltIn::WorkgroupId;
             // threads_per_threadgroup은 변수 없이 spec 상수에서 꺼낸다
             const uint32_t variable = arg.role == ir::ArgumentRole::ThreadsPerThreadgroup ? 0 : builtinInput(builtIn);
             mPendingArgumentLoads.push_back({i, variable, false, false});
@@ -1268,7 +1483,7 @@ void Generator::setupArguments()
 // 내장 변수 인자의 값: uvec3에서 인자 형식(uint, uint2, uint3)에 맞게 꺼낸다.
 void Generator::emitArgumentLoads()
 {
-    for (const auto &[index, variable, direct, narrow, derive] : mPendingArgumentLoads) {
+    for (const auto &[index, variable, direct, narrow, derive, grid] : mPendingArgumentLoads) {
         const ir::Argument &arg = mFunction.arguments.at(index);
         if (direct) {
             uint32_t loaded = mWriter.newId();
@@ -1308,6 +1523,8 @@ void Generator::emitArgumentLoads()
         if (variable != 0) {
             vector = mWriter.newId();
             op(Op::Load, {uvec3Type, vector, variable});
+        } else if (grid) {
+            vector = gridArgument(arg.role);
         }
         const ir::Type &t = irType(arg.type);
         const uint32_t result = mWriter.newId();
@@ -1341,25 +1558,30 @@ void Generator::emitArgumentLoads()
 
 // ---------------------------------------------------------------- 메모리 (WI-12.006)
 
-PointerValue Generator::pointerOf(const ir::ValueRef &ref)
+PointerValue Generator::pointerOf(const ir::ValueRef &original)
 {
+    const ir::ValueRef ref = resolve(original);
     if (ref.kind == ir::ValueKind::Argument) {
         const auto found = mArgumentBase.find(ref.index);
         if (found == mArgumentBase.end()) {
             unsupported("pointer argument '" + mFunction.arguments.at(ref.index).name + "' without a buffer");
         }
-        return {found->second, {}};
+        return {found->second, {}, 0};
     }
     if (ref.kind == ir::ValueKind::Instruction) {
         const auto found = mPointers.find(ref.index);
         if (found != mPointers.end()) {
             return found->second;
         }
+        singleRoot(ref, "pointer");  // 이유가 있으면 여기서 알린다
         unsupported("pointer from '" + mFunction.instructions.at(ref.index).opcodeName + "'");
     }
-    if (ref.kind == ir::ValueKind::Constant && mModule.constants.at(ref.index).kind == ir::ConstantKind::Global &&
-        mModule.constants.at(ref.index).addressSpace == 3 && !graphics()) {
-        return {threadgroupGlobalBase(ref.index), {}};
+    if (ref.kind == ir::ValueKind::Constant && mModule.constants.at(ref.index).kind == ir::ConstantKind::Global) {
+        const ir::Constant &global = mModule.constants.at(ref.index);
+        const uint32_t root = global.baseGlobal == ir::Constant::kItself ? ref.index : global.baseGlobal;
+        if (const std::optional<uint32_t> base = baseOfRoot({ir::ValueKind::Constant, root})) {
+            return {*base, {true, global.intBits, 0}, 0};
+        }
     }
     unsupported("constant pointer");
 }
@@ -1508,6 +1730,726 @@ uint32_t Generator::wordIndexAt(const PointerValue &pointer, uint32_t extraWords
     return next;
 }
 
+// ---------------------------------------------------------------- 포인터 추적 (WI-29.010b, METAL-DESIGN §5.10)
+//
+// SPIR-V(Logical 주소 지정)에는 포인터 값이 없어 포인터를 "뿌리 + uint 바이트 오프셋"으로 나눈다. 뿌리는 컴파일할 때 정해져야 한다.
+// null은 어떤 실제 오프셋과도 겹치지 않는 값이다(버퍼는 4 GiB보다 훨씬 작다).
+constexpr uint32_t kNullOffset = 0xFFFFFFFCu;
+constexpr uint64_t kMaxInlineCopyWords = 1024;
+constexpr uint64_t kMaxValueParts = 256;  // 값 하나로 읽고 쓰는 배열의 원소 수
+constexpr uint32_t kMaxSlotDepth = 8;  // 지역 변수에 넣은 지역 변수 주소를 거슬러 가는 깊이
+
+bool Generator::containsPointer(ir::TypeId typeId) const
+{
+    const ir::Type &t = irType(typeId);
+    switch (t.kind) {
+    case ir::TypeKind::Pointer:
+        return true;
+    case ir::TypeKind::Array:
+        return containsPointer(t.element);
+    case ir::TypeKind::Struct:
+        return std::any_of(t.fields.begin(), t.fields.end(), [&](ir::TypeId field) { return containsPointer(field); });
+    default:
+        return false;
+    }
+}
+
+// extractvalue를 거슬러 insertvalue가 넣은 값을 찾는다. 찾지 못하면 받은 것을 그대로 준다.
+ir::ValueRef Generator::resolve(ir::ValueRef ref) const
+{
+    while (ref.kind == ir::ValueKind::Instruction && mFunction.instructions.at(ref.index).opcode == ir::Opcode::ExtractValue) {
+        ir::ValueRef source = ref;
+        std::vector<uint32_t> path;
+        bool found = false;
+        while (source.kind == ir::ValueKind::Instruction) {
+            const ir::Instruction &in = mFunction.instructions.at(source.index);
+            if (in.opcode == ir::Opcode::ExtractValue) {
+                path.insert(path.begin(), in.indices.begin(), in.indices.end());
+                source = in.operands.at(0);
+                continue;
+            }
+            if (in.opcode != ir::Opcode::InsertValue) {
+                break;
+            }
+            const size_t shared = std::min(in.indices.size(), path.size());
+            if (!std::equal(in.indices.begin(), in.indices.begin() + static_cast<std::ptrdiff_t>(shared), path.begin())) {
+                source = in.operands.at(0);  // 다른 자리에 넣은 것
+                continue;
+            }
+            if (in.indices.size() > path.size()) {
+                break;  // 찾는 값의 일부만 넣었다
+            }
+            path.erase(path.begin(), path.begin() + static_cast<std::ptrdiff_t>(in.indices.size()));
+            source = in.operands.at(1);
+            if (path.empty()) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return ref;
+        }
+        ref = source;
+    }
+    return ref;
+}
+
+// 지역 변수(alloca) 안의 자리. 주소가 지역 변수에서 getelementptr·bitcast만 거쳤을 때만 안다.
+std::optional<Generator::LocalSlot> Generator::localSlot(ir::ValueRef ref, uint32_t depth) const
+{
+    uint64_t offset = 0;
+    bool known = true;
+    for (;;) {
+        ref = resolve(ref);
+        if (ref.kind != ir::ValueKind::Instruction) {
+            return std::nullopt;
+        }
+        const ir::Instruction &in = mFunction.instructions.at(ref.index);
+        if (in.opcode == ir::Opcode::Alloca) {
+            return LocalSlot{ref.index, known ? std::optional<uint64_t>(offset) : std::nullopt};
+        }
+        if (in.opcode == ir::Opcode::GetElementPtr) {
+            ir::TypeId current = in.sourceElementType;
+            for (size_t i = 1; i < in.operands.size() && known; ++i) {
+                const ir::Constant *index =
+                    in.operands[i].kind == ir::ValueKind::Constant ? &mModule.constants.at(in.operands[i].index) : nullptr;
+                if (index == nullptr || index->kind != ir::ConstantKind::Int) {
+                    known = false;
+                    break;
+                }
+                if (i > 1 && irType(current).kind == ir::TypeKind::Struct) {
+                    const std::optional<ir::Layout> layout = ir::layoutOf(mModule, current);
+                    if (!layout || index->intBits >= layout->fieldOffsets.size()) {
+                        return std::nullopt;
+                    }
+                    offset += layout->fieldOffsets[index->intBits];
+                    current = irType(current).fields[index->intBits];
+                    continue;
+                }
+                if (i > 1) {
+                    current = irType(current).element;
+                }
+                const std::optional<ir::Layout> layout = ir::layoutOf(mModule, current);
+                if (!layout) {
+                    return std::nullopt;
+                }
+                offset += index->intBits * layout->size;
+            }
+            ref = in.operands.at(0);
+        } else if (in.opcode == ir::Opcode::BitCast || in.opcode == ir::Opcode::Freeze) {
+            ref = in.operands.at(0);
+        } else if (in.opcode == ir::Opcode::Load && isPointer(in.type) && depth < kMaxSlotDepth) {
+            // 지역 변수의 주소를 다시 지역 변수에 넣은 것(array_ref 등, MA-137): 그 자리에 넣은 값이 하나뿐이면 그 값이다
+            const std::optional<ir::ValueRef> stored = onlyStoreTo(in.operands.at(0), depth + 1);
+            if (!stored) {
+                return std::nullopt;
+            }
+            ref = *stored;
+        } else {
+            return std::nullopt;
+        }
+    }
+}
+
+std::optional<ir::ValueRef> Generator::onlyStoreTo(const ir::ValueRef &address, uint32_t depth) const
+{
+    const std::optional<LocalSlot> slot = localSlot(address, depth);
+    if (!slot || !slot->offset) {
+        return std::nullopt;
+    }
+    std::optional<ir::ValueRef> only;
+    for (const LocalStore &store : mLocalStores) {
+        if (store.slot.alloca != slot->alloca || (store.slot.offset && *store.slot.offset != *slot->offset)) {
+            continue;
+        }
+        if (only || !store.slot.offset) {
+            return std::nullopt;
+        }
+        only = store.value;
+    }
+    for (const LocalCopy &copy : mLocalCopies) {
+        if (copy.to.alloca == slot->alloca) {
+            return std::nullopt;
+        }
+    }
+    return only;
+}
+
+// 지역 변수에 포인터를 넣는 곳과 지역 변수끼리의 복사를 모은다. 저장 주소 자체가 지역 변수에서 읽은 포인터일 수 있어(onlyStoreTo),
+// 모은 목록이 더 바뀌지 않을 때까지 되풀이한다. 끝내 자리를 모르는 포인터 저장은 emitPointerStore가 거절한다.
+void Generator::collectLocalPointers()
+{
+    for (uint32_t pass = 0; pass <= kMaxSlotDepth; ++pass) {
+        const size_t stores = mLocalStores.size(), copies = mLocalCopies.size();
+        collectLocalPointersOnce();
+        if (mLocalStores.size() == stores && mLocalCopies.size() == copies) {
+            return;
+        }
+    }
+    unsupported("local variables that hold pointers to each other");
+}
+
+void Generator::collectLocalPointersOnce()
+{
+    std::vector<LocalStore> stores;
+    std::vector<LocalCopy> copies;
+    for (uint32_t block : mStructure.order) {
+        for (uint32_t index : mFunction.blocks[block].instructions) {
+            const ir::Instruction &in = mFunction.instructions.at(index);
+            if (in.opcode == ir::Opcode::Store && isPointer(operandType(in.operands.at(0)))) {
+                if (const std::optional<LocalSlot> slot = localSlot(in.operands.at(1))) {
+                    stores.push_back({*slot, in.operands[0]});
+                }
+            } else if (in.opcode == ir::Opcode::Call && in.callee.rfind("llvm.memcpy.", 0) == 0 && in.operands.size() >= 3) {
+                const std::optional<LocalSlot> to = localSlot(in.operands[0]), from = localSlot(in.operands[1]);
+                if (to && from && in.operands[2].kind == ir::ValueKind::Constant) {
+                    copies.push_back({*to, *from, mModule.constants.at(in.operands[2].index).intBits});
+                }
+            }
+        }
+    }
+    mLocalStores = std::move(stores);
+    mLocalCopies = std::move(copies);
+}
+
+void Generator::collectRoots(ir::ValueRef ref, RootVisit &visit, PointerRoots &out) const
+{
+    ref = resolve(ref);
+    const auto opaque = [&](const std::string &reason) {
+        out.opaque = true;
+        out.opaqueReason = reason;
+    };
+    if (ref.kind == ir::ValueKind::Argument) {
+        out.roots.insert({ref.kind, ref.index});
+        return;
+    }
+    if (ref.kind == ir::ValueKind::Constant) {
+        const ir::Constant &c = mModule.constants.at(ref.index);
+        if (c.kind == ir::ConstantKind::Global) {
+            out.roots.insert({ref.kind, c.baseGlobal == ir::Constant::kItself ? ref.index : c.baseGlobal});
+        } else if (c.kind == ir::ConstantKind::Null) {
+            out.maybeNull = true;
+        } else if (c.kind != ir::ConstantKind::Undef && c.kind != ir::ConstantKind::Poison) {
+            opaque("constant pointer");
+        }
+        return;
+    }
+    if (ref.kind != ir::ValueKind::Instruction || !visit.instructions.insert(ref.index).second) {
+        return;
+    }
+    const ir::Instruction &in = mFunction.instructions.at(ref.index);
+    switch (in.opcode) {
+    case ir::Opcode::Alloca:
+        out.roots.insert({ref.kind, ref.index});
+        break;
+    case ir::Opcode::GetElementPtr:
+    case ir::Opcode::BitCast:
+    case ir::Opcode::Freeze:
+        collectRoots(in.operands.at(0), visit, out);
+        break;
+    case ir::Opcode::Select:
+        collectRoots(in.operands.at(1), visit, out);
+        collectRoots(in.operands.at(2), visit, out);
+        break;
+    case ir::Opcode::Phi:
+        for (size_t i = 0; i < in.operands.size(); ++i) {
+            if (mEmitted.at(in.blocks.at(i)) != 0) {
+                collectRoots(in.operands[i], visit, out);
+            }
+        }
+        break;
+    case ir::Opcode::Load:
+        if (const std::optional<LocalSlot> slot = localSlot(in.operands.at(0))) {
+            collectSlotRoots(*slot, visit, out);
+        } else {
+            opaque("pointer read from memory");
+        }
+        break;
+    case ir::Opcode::Call:
+        if (in.callee.rfind("air.get_null_texture_", 0) == 0 || in.callee.rfind("air.get_null_depth_", 0) == 0) {
+            out.maybeNull = true;  // 묶지 않은 텍스처를 나타내는 값(MPSNDArray, MA-137)
+        } else {
+            opaque("pointer from a call to " + in.callee);
+        }
+        break;
+    default:
+        opaque("pointer from '" + in.opcodeName + "'");
+    }
+}
+
+// 지역 변수의 한 자리에 들어갈 수 있는 포인터들(자리를 모르는 쓰기는 어느 자리로도 본다).
+void Generator::collectSlotRoots(const LocalSlot &slot, RootVisit &visit, PointerRoots &out) const
+{
+    if (!visit.slots.insert({slot.alloca, slot.offset}).second) {
+        return;
+    }
+    for (const LocalStore &store : mLocalStores) {
+        if (store.slot.alloca == slot.alloca && (!slot.offset || !store.slot.offset || *slot.offset == *store.slot.offset)) {
+            collectRoots(store.value, visit, out);
+        }
+    }
+    for (const LocalCopy &copy : mLocalCopies) {
+        if (copy.to.alloca != slot.alloca) {
+            continue;
+        }
+        if (!slot.offset || !copy.to.offset || !copy.from.offset) {
+            collectSlotRoots({copy.from.alloca, std::nullopt}, visit, out);
+        } else if (*slot.offset >= *copy.to.offset && *slot.offset - *copy.to.offset < copy.size) {
+            collectSlotRoots({copy.from.alloca, *slot.offset - *copy.to.offset + *copy.from.offset}, visit, out);
+        }
+    }
+}
+
+Generator::PointerRoots Generator::rootsOf(const ir::ValueRef &original)
+{
+    const ir::ValueRef ref = resolve(original);
+    if (ref.kind == ir::ValueKind::Instruction) {
+        const auto found = mRoots.find(ref.index);
+        if (found != mRoots.end()) {
+            return found->second;
+        }
+    }
+    PointerRoots roots;
+    RootVisit visit;
+    collectRoots(ref, visit, roots);
+    if (ref.kind == ir::ValueKind::Instruction) {
+        mRoots[ref.index] = roots;
+    }
+    return roots;
+}
+
+// 포인터가 가리킬 수 있는 하나뿐인 뿌리. null뿐이면 비운다.
+std::optional<std::pair<ir::ValueKind, uint32_t>> Generator::singleRoot(const ir::ValueRef &ref, const std::string &context)
+{
+    const PointerRoots roots = rootsOf(ref);
+    if (roots.opaque) {
+        unsupported(context + " (" + roots.opaqueReason + ")");
+    }
+    if (roots.roots.size() > 1) {
+        unsupported(context + " (a pointer that may refer to " + std::to_string(roots.roots.size()) + " different resources)");
+    }
+    if (roots.roots.empty()) {
+        return std::nullopt;
+    }
+    return *roots.roots.begin();
+}
+
+// 뿌리의 기준 메모리(mBases 번호). 텍스처·샘플러처럼 메모리가 아니면 비운다.
+std::optional<uint32_t> Generator::baseOfRoot(const std::pair<ir::ValueKind, uint32_t> &root)
+{
+    if (root.first == ir::ValueKind::Argument) {
+        const auto found = mArgumentBase.find(root.second);
+        return found == mArgumentBase.end() ? std::nullopt : std::optional<uint32_t>(found->second);
+    }
+    if (root.first == ir::ValueKind::Instruction) {
+        return mAllocaBase.at(root.second);
+    }
+    const ir::Constant &global = mModule.constants.at(root.second);
+    constexpr uint32_t kConstantAddressSpace = 2, kThreadgroupAddressSpace = 3;
+    if (global.addressSpace == kThreadgroupAddressSpace && !graphics()) {
+        return threadgroupGlobalBase(root.second);
+    }
+    const bool sampler = std::find(mModule.samplerStates.begin(), mModule.samplerStates.end(), root.second) != mModule.samplerStates.end();
+    if (global.addressSpace == kConstantAddressSpace && !global.elements.empty() && !sampler) {
+        return constantGlobalBase(root.second);
+    }
+    return std::nullopt;
+}
+
+// 포인터의 오프셋 값. forPhi면 명령을 내보내지 않고 미리 정한 id를 준다(phi는 블록 맨 앞에 모여 있어야 한다).
+uint32_t Generator::pointerOffset(const ir::ValueRef &original, bool forPhi)
+{
+    const ir::ValueRef ref = resolve(original);
+    if (rootsOf(ref).roots.empty()) {
+        return uintId(kNullOffset);
+    }
+    if (forPhi && ref.kind == ir::ValueKind::Instruction && mFunction.instructions.at(ref.index).opcode != ir::Opcode::Alloca) {
+        return mPhiOffsets.at(ref.index);
+    }
+    return offsetId(pointerOf(ref).offset);
+}
+
+// 기준 메모리 번호(mBases)를 담은 값. 뿌리가 하나인 포인터는 상수다.
+uint32_t Generator::pointerSelector(const ir::ValueRef &original, bool forPhi)
+{
+    const ir::ValueRef ref = resolve(original);
+    const PointerRoots roots = rootsOf(ref);
+    const std::optional<uint32_t> base = baseOfRoots(roots, "pointer");
+    if (!base || mBases.at(*base).choices.empty()) {
+        return uintId(base.value_or(0));  // null은 읽거나 쓰지 않으므로 아무 번호나 된다
+    }
+    return forPhi && ref.kind == ir::ValueKind::Instruction ? mPhiSelectors.at(ref.index) : pointerOf(ref).selector;
+}
+
+// 뿌리들의 기준 메모리. 여럿이면 그 목록을 뜻하는 기준을 만들어 쓴다. null뿐이거나 텍스처·샘플러면 비운다.
+std::optional<uint32_t> Generator::baseOfRoots(const PointerRoots &roots, const std::string &context)
+{
+    if (roots.opaque) {
+        unsupported(context + " (" + roots.opaqueReason + ")");
+    }
+    std::vector<uint32_t> bases;
+    for (const auto &root : roots.roots) {
+        if (const std::optional<uint32_t> base = baseOfRoot(root)) {
+            bases.push_back(*base);
+        }
+    }
+    if (bases.empty()) {
+        return std::nullopt;
+    }
+    if (bases.size() != roots.roots.size()) {
+        unsupported(context + " (a pointer that may refer to memory or to a texture)");
+    }
+    if (bases.size() == 1) {
+        return bases[0];
+    }
+    for (const auto &root : roots.roots) {
+        if (root.first == ir::ValueKind::Argument && mFunction.arguments.at(root.second).addressSpace != 3) {
+            mOptionalBufferMask |= 1u << mFunction.arguments[root.second].locationIndex.value_or(0);
+        }
+    }
+    std::sort(bases.begin(), bases.end());
+    const auto found = mChoiceBases.find(bases);
+    if (found != mChoiceBases.end()) {
+        return found->second;
+    }
+    PointerBase several;
+    several.name = "one of " + std::to_string(bases.size()) + " resources";
+    several.choices = bases;
+    mBases.push_back(several);
+    const uint32_t index = static_cast<uint32_t>(mBases.size() - 1);
+    mChoiceBases[bases] = index;
+    return index;
+}
+
+// 다른 메모리와 함께 고르는 지역 변수를 찾는다. 읽고 쓰는 보조 함수(choiceHelper)가 볼 수 있게 Private 변수로 만든다.
+void Generator::findSharedLocals()
+{
+    for (uint32_t block : mStructure.order) {
+        for (uint32_t index : mFunction.blocks[block].instructions) {
+            const ir::Instruction &in = mFunction.instructions.at(index);
+            if (!isPointer(in.type) || in.opcode == ir::Opcode::Call) {
+                continue;
+            }
+            const PointerRoots roots = rootsOf({ir::ValueKind::Instruction, index});
+            for (const auto &root : roots.roots) {
+                if (roots.roots.size() > 1 && root.first == ir::ValueKind::Instruction) {
+                    mSharedLocals.insert(root.second);
+                }
+            }
+        }
+    }
+}
+
+void Generator::reservePhiOffsets()
+{
+    for (uint32_t block : mStructure.order) {
+        for (uint32_t index : mFunction.blocks[block].instructions) {
+            const ir::Instruction &phi = mFunction.instructions.at(index);
+            if (phi.opcode != ir::Opcode::Phi || !isPointer(phi.type)) {
+                continue;
+            }
+            mPhiOffsets.emplace(index, mWriter.newId());
+            mPhiSelectors.emplace(index, mWriter.newId());
+            for (const ir::ValueRef &operand : phi.operands) {
+                const ir::ValueRef ref = resolve(operand);
+                if (ref.kind == ir::ValueKind::Instruction && mPhiOffsets.count(ref.index) == 0) {
+                    mPhiOffsets.emplace(ref.index, mWriter.newId());
+                    mPhiSelectors.emplace(ref.index, mWriter.newId());
+                }
+            }
+        }
+    }
+}
+
+// 결과가 포인터인 명령: 오프셋을 계산해 mPointers에 둔다. 텍스처·샘플러와 null은 쓰는 곳에서 뿌리만 보므로 할 일이 없다.
+void Generator::emitPointerInstruction(const ir::Instruction &in, uint32_t index)
+{
+    const ir::ValueRef self = {ir::ValueKind::Instruction, index};
+    const std::string context = "pointer '" + in.opcodeName + "'";
+    const PointerRoots roots = rootsOf(self);
+    const std::optional<uint32_t> base = baseOfRoots(roots, context);
+    if (!base) {
+        if (!roots.roots.empty() && roots.roots.begin()->first == ir::ValueKind::Argument && in.opcode == ir::Opcode::GetElementPtr) {
+            pointerOf(in.operands.at(0));  // 버퍼가 아닌 인자에 대한 주소 계산은 이유와 함께 거절한다
+        }
+        return;
+    }
+    const bool several = !mBases.at(*base).choices.empty();
+    switch (in.opcode) {
+    case ir::Opcode::Alloca:
+        mPointers[index] = {*base, {}, 0};  // 변수는 setupLocalVariables가 만들었다
+        break;
+    case ir::Opcode::GetElementPtr:
+        emitGetElementPtr(in, index);
+        break;
+    case ir::Opcode::BitCast:
+        // 같은 주소 공간의 포인터 bitcast(불투명 포인터에서는 아무 일도 하지 않음, QuartzCore 정점 함수, WI-16.003)
+        if (irType(operandType(in.operands.at(0))).addressSpace != irType(in.type).addressSpace) {
+            unsupported("bitcast between pointer address spaces");
+        }
+        mPointers[index] = pointerOf(in.operands[0]);
+        break;
+    case ir::Opcode::Freeze:
+        mPointers[index] = pointerOf(in.operands.at(0));
+        break;
+    case ir::Opcode::ExtractValue:
+        mPointers[index] = pointerOf(self);
+        break;
+    case ir::Opcode::Select: {
+        const uint32_t ifTrue = pointerOffset(in.operands.at(1), false), ifFalse = pointerOffset(in.operands.at(2), false);
+        const uint32_t chosen = mWriter.newId();
+        const uint32_t condition = value(in.operands.at(0));
+        op(Op::Select, {wordType(), chosen, condition, ifTrue, ifFalse});
+        mPointers[index] = {*base, {false, 0, chosen}, 0};
+        if (several) {
+            const uint32_t selector = mWriter.newId();
+            op(Op::Select, {wordType(), selector, condition, pointerSelector(in.operands[1], false), pointerSelector(in.operands[2], false)});
+            mPointers[index].selector = selector;
+        }
+        break;
+    }
+    case ir::Opcode::Load: {
+        // 지역 변수에 넣어 둔 포인터: 첫 워드가 오프셋, 둘째 워드가 기준 메모리다(emitPointerStore)
+        const PointerValue slot = pointerOf(in.operands.at(0));
+        mPointers[index] = {*base, {false, 0, loadWord(slot, wordIndexAt(slot, 0))}, several ? loadWord(slot, wordIndexAt(slot, 1)) : 0};
+        break;
+    }
+    case ir::Opcode::Phi: {
+        const uint32_t merged = mPhiOffsets.at(index), selector = several ? mPhiSelectors.at(index) : 0;
+        std::vector<uint32_t> operands = {wordType(), merged}, selectors = {wordType(), selector};
+        for (size_t i = 0; i < in.operands.size(); ++i) {
+            const uint32_t from = in.blocks.at(i);
+            if (mEmitted.at(from) != 0) {
+                operands.push_back(pointerOffset(in.operands[i], true));
+                operands.push_back(mLabels.at(from));
+                if (several) {
+                    selectors.push_back(pointerSelector(in.operands[i], true));
+                    selectors.push_back(mLabels.at(from));
+                }
+            }
+        }
+        mWriter.emitWords(Section::Functions, Op::Phi, operands);
+        if (several) {
+            mWriter.emitWords(Section::Functions, Op::Phi, selectors);
+        }
+        mPointers[index] = {*base, {false, 0, merged}, selector};
+        return;
+    }
+    default:
+        unsupported(context);
+    }
+    const auto reserved = mPhiOffsets.find(index);
+    if (reserved != mPhiOffsets.end()) {
+        op(Op::CopyObject, {wordType(), reserved->second, offsetId(mPointers.at(index).offset)});
+        op(Op::CopyObject, {wordType(), mPhiSelectors.at(index), several ? mPointers.at(index).selector : uintId(*base)});
+    }
+}
+
+void Generator::emitPointerCompare(const ir::Instruction &in, uint32_t result)
+{
+    const bool equal = in.predicate == ir::Predicate::IcmpEq;
+    static const std::map<ir::Predicate, Op> kOrdered = {{ir::Predicate::IcmpUlt, Op::ULessThan}, {ir::Predicate::IcmpUle, Op::ULessThanEqual},
+                                                         {ir::Predicate::IcmpUgt, Op::UGreaterThan}, {ir::Predicate::IcmpUge, Op::UGreaterThanEqual}};
+    const auto ordered = kOrdered.find(in.predicate);
+    if (!equal && in.predicate != ir::Predicate::IcmpNe && ordered == kOrdered.end()) {
+        unsupported("signed comparison of pointers");
+    }
+    const ir::ValueRef &a = in.operands.at(0), &b = in.operands.at(1);
+    const PointerRoots rootsA = rootsOf(a), rootsB = rootsOf(b);
+    if (rootsA.roots.size() > 1 || rootsB.roots.size() > 1) {
+        // 여러 메모리 가운데 하나: 오프셋이 같고 (둘 다 null이 아닐 수 있으면) 고른 메모리도 같아야 한다
+        if (ordered != kOrdered.end()) {
+            unsupported("ordered comparison of pointers that may refer to different memory");
+        }
+        const uint32_t boolType = type(in.type), sameOffset = mWriter.newId();
+        op(Op::IEqual, {boolType, sameOffset, pointerOffset(a, false), pointerOffset(b, false)});
+        uint32_t same = sameOffset;
+        if (!rootsA.roots.empty() && !rootsB.roots.empty()) {
+            const uint32_t sameMemory = mWriter.newId();
+            op(Op::IEqual, {boolType, sameMemory, pointerSelector(a, false), pointerSelector(b, false)});
+            same = mWriter.newId();
+            op(Op::LogicalAnd, {boolType, same, sameOffset, sameMemory});
+        }
+        op(equal ? Op::CopyObject : Op::LogicalNot, {boolType, result, same});
+        return;
+    }
+    const auto rootA = singleRoot(a, "pointer comparison"), rootB = singleRoot(b, "pointer comparison");
+    const auto known = [&](bool same) { op(Op::CopyObject, {type(in.type), result, boolConstant(in.type, same == equal)}); };
+    if (rootA && rootB && *rootA != *rootB) {
+        if (ordered != kOrdered.end()) {
+            unsupported("ordered comparison of pointers to different memory");
+        }
+        known(false);
+        return;
+    }
+    const auto root = rootA ? rootA : rootB;
+    if (ordered != kOrdered.end()) {
+        // 같은 메모리 안의 앞뒤 비교(`p < end`)만 뜻이 있다
+        if (!rootA || !rootB || !baseOfRoot(*root)) {
+            unsupported("ordered comparison with a null or resource pointer");
+        }
+        const uint32_t left = pointerOffset(a, false), right = pointerOffset(b, false);
+        op(ordered->second, {type(in.type), result, left, right});
+        return;
+    }
+    if (!root || !baseOfRoot(*root)) {
+        known(!root || (rootA && rootB));  // 둘 다 null, 또는 묶인 텍스처·샘플러(null이 아님)
+        return;
+    }
+    const uint32_t left = pointerOffset(a, false), right = pointerOffset(b, false);
+    op(equal ? Op::IEqual : Op::INotEqual, {type(in.type), result, left, right});
+}
+
+// 포인터를 지역 변수에 넣는다: 8바이트 자리에 오프셋과 기준 메모리 번호를 둔다. 뿌리 후보는 읽는 쪽이 정적으로 안다(collectSlotRoots).
+bool Generator::emitPointerStore(const ir::Instruction &in)
+{
+    const std::string context = "store of " + typeName(operandType(in.operands.at(0)));
+    if (!localSlot(in.operands.at(1))) {
+        unsupported(context + " outside a local variable");
+    }
+    const PointerRoots roots = rootsOf(in.operands[0]);
+    const std::optional<uint32_t> base = baseOfRoots(roots, context);
+    if (!base && !roots.roots.empty()) {
+        return true;  // 텍스처·샘플러
+    }
+    const uint32_t offset = pointerOffset(in.operands[0], false), selector = pointerSelector(in.operands[0], false);
+    const PointerValue slot = pointerOf(in.operands[1]);
+    storeWord(slot, wordIndexAt(slot, 0), offset);
+    storeWord(slot, wordIndexAt(slot, 1), selector);
+    return true;
+}
+
+uint64_t Generator::constantLength(const ir::ValueRef &ref, const std::string &call) const
+{
+    if (ref.kind != ir::ValueKind::Constant || mModule.constants.at(ref.index).kind != ir::ConstantKind::Int) {
+        unsupported(call + " with a variable length");
+    }
+    const uint64_t length = mModule.constants[ref.index].intBits;
+    if (length % kWordBytes != 0 || length / kWordBytes > kMaxInlineCopyWords) {
+        unsupported(call + " of " + std::to_string(length) + " bytes");
+    }
+    return length / kWordBytes;
+}
+
+// @llvm.memset(포인터, i8 값, 길이, volatile): 길이가 상수인 워드 단위만
+void Generator::emitMemorySet(const ir::Instruction &in)
+{
+    const uint64_t words = constantLength(in.operands.at(2), in.callee);
+    const ir::ValueRef &byte = in.operands.at(1);
+    if (byte.kind != ir::ValueKind::Constant || mModule.constants.at(byte.index).kind != ir::ConstantKind::Int) {
+        unsupported(in.callee + " with a variable value");
+    }
+    constexpr uint64_t kEveryByte = 0x01010101u;
+    const uint32_t filled = uintId((mModule.constants[byte.index].intBits & 0xFFu) * kEveryByte);
+    const PointerValue to = pointerOf(in.operands.at(0));
+    if (!to.offset.isConstant) {
+        unsupported(in.callee + " at a variable offset");  // 워드 정렬을 알 수 없다
+    }
+    for (uint32_t k = 0; k < words; ++k) {
+        storeWord(to, wordIndexAt(to, k), filled);
+    }
+}
+
+// @llvm.memcpy(대상, 원본, 길이, volatile)
+void Generator::emitMemoryCopy(const ir::Instruction &in)
+{
+    const uint64_t words = constantLength(in.operands.at(2), in.callee);
+    if (words == 0) {
+        return;
+    }
+    const PointerValue to = pointerOf(in.operands.at(0)), from = pointerOf(in.operands.at(1));
+    if (!to.offset.isConstant || !from.offset.isConstant) {
+        unsupported(in.callee + " at a variable offset");
+    }
+    std::vector<uint32_t> loaded;  // 겹칠 수 있으므로(memmove) 모두 읽은 뒤에 쓴다
+    for (uint32_t k = 0; k < words; ++k) {
+        loaded.push_back(loadWord(from, wordIndexAt(from, k)));
+    }
+    for (uint32_t k = 0; k < words; ++k) {
+        storeWord(to, wordIndexAt(to, k), loaded[k]);
+    }
+}
+
+void Generator::flattenConstant(uint32_t constantIndex, uint64_t offset, std::vector<uint8_t> &bytes) const
+{
+    const ir::Constant &c = mModule.constants.at(constantIndex);
+    const ir::Type &t = irType(c.type);
+    const std::optional<ir::Layout> layout = ir::layoutOf(mModule, c.type);
+    if (!layout || offset + layout->size > bytes.size()) {
+        unsupported("constant of " + typeName(c.type) + " in a constant variable");
+    }
+    uint64_t bits = 0;
+    switch (c.kind) {
+    case ir::ConstantKind::ZeroAggregate:
+    case ir::ConstantKind::Null:
+    case ir::ConstantKind::Undef:
+    case ir::ConstantKind::Poison:
+        return;  // 처음부터 0이다
+    case ir::ConstantKind::Int:
+        bits = c.intBits;
+        break;
+    case ir::ConstantKind::Float:
+        if (t.bits == 64) {
+            std::memcpy(&bits, &c.floatValue, sizeof bits);
+        } else if (t.bits == 32) {
+            const float narrowed = static_cast<float>(c.floatValue);
+            std::memcpy(&bits, &narrowed, sizeof narrowed);
+        } else {
+            bits = halfBits(c.floatValue);
+        }
+        break;
+    case ir::ConstantKind::Aggregate: {
+        const std::optional<ir::Layout> element = t.kind == ir::TypeKind::Struct ? std::nullopt : ir::layoutOf(mModule, t.element);
+        for (size_t k = 0; k < c.elements.size(); ++k) {
+            flattenConstant(c.elements[k], offset + (element ? k * element->size : layout->fieldOffsets.at(k)), bytes);
+        }
+        return;
+    }
+    default:
+        unsupported("constant variable with a pointer or an unknown constant");
+    }
+    for (uint64_t k = 0; k < layout->size; ++k) {
+        bytes[offset + k] = static_cast<uint8_t>(bits >> (8 * k));
+    }
+}
+
+// 셰이더 안의 상수 배열(`constant float2 corners[4] = {...}`, 주소 공간 2의 전역 변수)은 초기값이 있는 Private 워드 배열로 만든다.
+uint32_t Generator::constantGlobalBase(uint32_t constantIndex)
+{
+    const auto found = mGlobalBase.find(constantIndex);
+    if (found != mGlobalBase.end()) {
+        return found->second;
+    }
+    const ir::Constant global = mModule.constants.at(constantIndex);
+    const std::optional<ir::Layout> layout = ir::layoutOf(mModule, global.valueType);
+    const uint64_t words = layout ? (layout->size + kWordBytes - 1) / kWordBytes : 0;
+    if (words == 0 || words > kMaxLocalWords) {
+        unsupported("constant variable '" + global.text + "' of " + typeName(global.valueType));
+    }
+    std::vector<uint8_t> bytes(words * kWordBytes, 0);
+    flattenConstant(global.elements.at(0), 0, bytes);
+    const uint32_t arrayType = mWriter.newId();
+    mWriter.emit(Section::TypesConstantsGlobals, Op::TypeArray, {arrayType, wordType(), uintConstant32(static_cast<uint32_t>(words))});
+    std::vector<uint32_t> composite = {arrayType, mWriter.newId()};
+    for (uint64_t w = 0; w < words; ++w) {
+        uint32_t word = 0;
+        std::memcpy(&word, bytes.data() + w * kWordBytes, sizeof word);
+        composite.push_back(uintId(word));
+    }
+    mWriter.emitWords(Section::TypesConstantsGlobals, Op::ConstantComposite, composite);
+    PointerBase base;
+    base.storage = StorageClass::Private;
+    base.variable = mWriter.newId();
+    base.name = global.text;
+    mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
+                 {pointerType(StorageClass::Private, arrayType), base.variable, static_cast<uint32_t>(StorageClass::Private), composite[1]});
+    mInterface.push_back(base.variable);
+    mBases.push_back(base);
+    const uint32_t index = static_cast<uint32_t>(mBases.size() - 1);
+    mGlobalBase[constantIndex] = index;
+    return index;
+}
+
 // alloca(주소 공간 0, 원소 수 상수)마다 워드 배열 Function 변수를 만든다(WI-17.002). 읽기·쓰기·getelementptr는 버퍼·threadgroup과
 // 같은 기준 메모리 + 바이트 오프셋으로 다룬다. 변수 선언은 입구 블록 맨 앞에 둔다(run).
 void Generator::setupLocalVariables()
@@ -1537,11 +2479,18 @@ void Generator::setupLocalVariables()
             const uint32_t arrayType = mWriter.newId();
             mWriter.emit(Section::TypesConstantsGlobals, Op::TypeArray, {arrayType, wordType(), uintConstant32(static_cast<uint32_t>(words))});
             PointerBase base;
-            base.storage = StorageClass::Function;
             base.variable = mWriter.newId();
             base.name = "local";
-            mLocalVariables.push_back(base.variable);
-            mLocalVariableTypes[base.variable] = pointerType(StorageClass::Function, arrayType);
+            if (mSharedLocals.count(index) != 0) {
+                base.storage = StorageClass::Private;
+                mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
+                             {pointerType(StorageClass::Private, arrayType), base.variable, static_cast<uint32_t>(StorageClass::Private)});
+                mInterface.push_back(base.variable);
+            } else {
+                base.storage = StorageClass::Function;
+                mLocalVariables.push_back(base.variable);
+                mLocalVariableTypes[base.variable] = pointerType(StorageClass::Function, arrayType);
+            }
             mBases.push_back(base);
             mAllocaBase[index] = static_cast<uint32_t>(mBases.size() - 1);
         }
@@ -1581,9 +2530,101 @@ uint32_t Generator::threadgroupGlobalBase(uint32_t constantIndex)
     return index;
 }
 
+uint32_t Generator::loadWord(const PointerValue &pointer, uint32_t wordIndex)
+{
+    const uint32_t word = mWriter.newId();
+    if (mBases.at(pointer.base).choices.empty()) {
+        op(Op::Load, {wordType(), word, wordPointer(pointer, wordIndex)});
+    } else {
+        op(Op::FunctionCall, {wordType(), word, choiceHelper(pointer.base, false), pointer.selector, wordIndex});
+    }
+    return word;
+}
+
+void Generator::storeWord(const PointerValue &pointer, uint32_t wordIndex, uint32_t word)
+{
+    if (mBases.at(pointer.base).choices.empty()) {
+        op(Op::Store, {wordPointer(pointer, wordIndex), word});
+    } else {
+        op(Op::FunctionCall, {scalarType(ir::TypeKind::Void, 0), mWriter.newId(), choiceHelper(pointer.base, true), pointer.selector, wordIndex, word});
+    }
+}
+
+// 기준 메모리를 실행 중에 고르는 읽기·쓰기. Vulkan 논리 주소 지정에서는 포인터를 값으로 고를 수 없어 번호로 갈라지는 함수를 둔다
+// (진입 함수의 블록 구조를 바꾸지 않으려고 함수로 뺀 것은 atomicFloatHelper와 같다).
+//   uint load(uint selector, uint word) { switch (selector) { case b: return base_b[word]; ... } return 0; }
+//   void store(uint selector, uint word, uint value)
+uint32_t Generator::choiceHelper(uint32_t baseIndex, bool store)
+{
+    const auto key = std::make_pair(baseIndex, store);
+    const auto found = mChoiceHelpers.find(key);
+    if (found != mChoiceHelpers.end()) {
+        return found->second;
+    }
+    const std::vector<uint32_t> choices = mBases.at(baseIndex).choices;
+    const uint32_t uintType = wordType(), resultType = store ? scalarType(ir::TypeKind::Void, 0) : uintType;
+    uint32_t &functionType = store ? mChoiceStoreType : mAtomicHelperType;  // 읽기는 uint(uint, uint)로 원자 연산 보조 함수와 같다
+    if (functionType == 0) {
+        functionType = mWriter.newId();
+        std::vector<uint32_t> operands = {functionType, resultType, uintType, uintType};
+        if (store) {
+            operands.push_back(uintType);
+        }
+        mWriter.emitWords(Section::TypesConstantsGlobals, Op::TypeFunction, operands);
+    }
+    const auto emit = [&](Op opcode, std::initializer_list<uint32_t> operands) { mWriter.emit(Section::HelperFunctions, opcode, operands); };
+    const uint32_t function = mWriter.newId(), selector = mWriter.newId(), word = mWriter.newId(), stored = mWriter.newId(), merge = mWriter.newId();
+    emit(Op::Function, {resultType, function, kFunctionControlNone, functionType});
+    emit(Op::FunctionParameter, {uintType, selector});
+    emit(Op::FunctionParameter, {uintType, word});
+    if (store) {
+        emit(Op::FunctionParameter, {uintType, stored});
+    }
+    emit(Op::Label, {mWriter.newId()});
+    constexpr uint32_t kSelectionControlNone = 0;
+    emit(Op::SelectionMerge, {merge, kSelectionControlNone});
+    std::vector<uint32_t> targets = {selector, merge}, labels;
+    for (uint32_t choice : choices) {
+        labels.push_back(mWriter.newId());
+        targets.push_back(choice);
+        targets.push_back(labels.back());
+    }
+    mWriter.emitWords(Section::HelperFunctions, Op::Switch, targets);
+    for (size_t k = 0; k < choices.size(); ++k) {
+        const PointerBase &base = mBases.at(choices[k]);
+        const uint32_t pointer = mWriter.newId();
+        emit(Op::Label, {labels[k]});
+        if (base.storage == StorageClass::StorageBuffer) {
+            emit(Op::AccessChain, {pointerType(StorageClass::StorageBuffer, uintType), pointer, base.variable, uintId(0), word});
+        } else {
+            emit(Op::AccessChain, {pointerType(base.storage, uintType), pointer, base.variable, word});
+        }
+        if (store) {
+            emit(Op::Store, {pointer, stored});
+            emit(Op::Return, {});
+        } else {
+            const uint32_t loaded = mWriter.newId();
+            emit(Op::Load, {uintType, loaded, pointer});
+            emit(Op::ReturnValue, {loaded});
+        }
+    }
+    emit(Op::Label, {merge});
+    if (store) {
+        emit(Op::Return, {});
+    } else {
+        emit(Op::ReturnValue, {uintId(0)});
+    }
+    emit(Op::FunctionEnd, {});
+    mChoiceHelpers[key] = function;
+    return function;
+}
+
 uint32_t Generator::wordPointer(const PointerValue &pointer, uint32_t wordIndex)
 {
     const PointerBase &base = mBases.at(pointer.base);
+    if (!base.choices.empty()) {
+        unsupported("atomic or 8- and 16-bit store through a pointer that may refer to " + std::to_string(base.choices.size()) + " different resources");
+    }
     const uint32_t result = mWriter.newId();
     if (base.storage == StorageClass::StorageBuffer) {
         op(Op::AccessChain, {pointerType(StorageClass::StorageBuffer, wordType()), result, base.variable, uintId(0), wordIndex});
@@ -1597,16 +2638,15 @@ uint32_t Generator::wordPointer(const PointerValue &pointer, uint32_t wordIndex)
 // 8·16비트 원소(스칼라·벡터 4개까지)의 읽기: 원소마다 담긴 워드를 읽어 오른쪽으로 밀고 좁힌다(WI-15.005, SkyLight의
 // bool 플래그와 ushort2). 원소는 자기 크기로 정렬되어 있어(AIR datalayout) 워드 경계를 넘지 않는다. 쓰기는 같은 워드의
 // 다른 바이트와 겹칠 수 있어(다른 스레드) 아직 받지 않는다.
-void Generator::emitNarrowLoad(const ir::Instruction &in, uint32_t result)
+void Generator::loadNarrow(const PointerValue &pointer, ir::TypeId typeId, uint32_t alignment, uint32_t result)
 {
-    const ir::Type &t = irType(in.type);
-    const ir::Type &scalar = scalarOf(in.type);
+    const ir::Type t = irType(typeId);
+    const ir::Type scalar = scalarOf(typeId);
     const uint32_t elementBytes = scalar.bits / 8;
     const uint32_t count = t.kind == ir::TypeKind::Vector ? static_cast<uint32_t>(t.count) : 1;
-    if (in.alignment % elementBytes != 0) {
-        unsupported("load of " + typeName(in.type) + " with alignment " + std::to_string(in.alignment));
+    if (alignment % elementBytes != 0) {
+        unsupported("load of " + typeName(typeId) + " with alignment " + std::to_string(alignment));
     }
-    const PointerValue pointer = pointerOf(in.operands.at(0));
     const uint32_t narrowInt = scalarType(ir::TypeKind::Int, scalar.bits);
     std::vector<uint32_t> elements;
     for (uint32_t k = 0; k < count; ++k) {
@@ -1624,52 +2664,127 @@ void Generator::emitNarrowLoad(const ir::Instruction &in, uint32_t result)
             shift = mWriter.newId();
             op(Op::ShiftLeftLogical, {wordType(), shift, byte, uintId(3)});
         }
-        const uint32_t word = mWriter.newId();
-        op(Op::Load, {wordType(), word, wordPointer({pointer.base, offset}, wordIndex)});
+        const uint32_t word = loadWord({pointer.base, offset, pointer.selector}, wordIndex);
         const uint32_t shifted = mWriter.newId();
         op(Op::ShiftRightLogical, {wordType(), shifted, word, shift});
         uint32_t element = mWriter.newId();
         op(Op::UConvert, {narrowInt, element, shifted});  // 아래 비트만 남긴다
         if (scalar.kind == ir::TypeKind::Float) {
             const uint32_t real = mWriter.newId();
-            op(Op::Bitcast, {type(t.kind == ir::TypeKind::Vector ? t.element : in.type), real, element});
+            op(Op::Bitcast, {type(t.kind == ir::TypeKind::Vector ? t.element : typeId), real, element});
             element = real;
         }
         elements.push_back(element);
     }
     if (count == 1) {
-        op(Op::CopyObject, {type(in.type), result, elements[0]});
+        op(Op::CopyObject, {type(typeId), result, elements[0]});
         return;
     }
-    std::vector<uint32_t> composite = {type(in.type), result};
+    std::vector<uint32_t> composite = {type(typeId), result};
     composite.insert(composite.end(), elements.begin(), elements.end());
     mWriter.emitWords(Section::Functions, Op::CompositeConstruct, composite);
 }
 
+// 배열·구조체의 부분: (형식, 바이트 오프셋). 배열·구조체가 아니면 비어 있다.
+std::vector<std::pair<ir::TypeId, uint64_t>> Generator::partsOf(ir::TypeId typeId) const
+{
+    const ir::Type &t = irType(typeId);
+    std::vector<std::pair<ir::TypeId, uint64_t>> parts;
+    if (t.kind == ir::TypeKind::Array) {
+        const std::optional<ir::Layout> element = ir::layoutOf(mModule, t.element);
+        if (!element || t.count > kMaxValueParts) {
+            unsupported("value of " + typeName(typeId));
+        }
+        for (uint64_t k = 0; k < t.count; ++k) {
+            parts.push_back({t.element, k * element->size});
+        }
+    } else if (t.kind == ir::TypeKind::Struct) {
+        const std::optional<ir::Layout> layout = ir::layoutOf(mModule, typeId);
+        if (!layout || containsPointer(typeId)) {
+            unsupported("value of " + typeName(typeId));
+        }
+        for (size_t k = 0; k < t.fields.size(); ++k) {
+            parts.push_back({t.fields[k], layout->fieldOffsets[k]});
+        }
+    }
+    return parts;
+}
+
+// 시작이 alignment로 정렬된 메모리에서 offset 떨어진 곳의 정렬
+static uint32_t alignmentAt(uint32_t alignment, uint64_t offset)
+{
+    while (alignment > 1 && offset % alignment != 0) {
+        alignment /= 2;
+    }
+    return alignment;
+}
+
+// 명령이 적은 정렬보다 잘 알 수 있으면 그 값: 우리가 만든 변수(지역·threadgroup·상수)는 워드 배열이라 오프셋이 상수면 정렬을 안다.
+uint32_t Generator::knownAlignment(const PointerValue &pointer, uint32_t alignment) const
+{
+    constexpr uint32_t kVariableAlignment = 16;
+    const PointerBase &base = mBases.at(pointer.base);
+    const uint32_t declared = std::max(alignment, 1u);
+    if (!pointer.offset.isConstant || !base.choices.empty() || base.storage == StorageClass::StorageBuffer) {
+        return declared;
+    }
+    return std::max(declared, alignmentAt(kVariableAlignment, pointer.offset.constant));
+}
+
 void Generator::emitLoad(const ir::Instruction &in, uint32_t result)
 {
-    const ir::Type &loadedType = irType(in.type);
-    const ir::Type &loadedScalar = scalarOf(in.type);
+    loadInto(pointerOf(in.operands.at(0)), in.type, in.alignment, result);
+}
+
+void Generator::loadInto(const PointerValue &pointer, ir::TypeId typeId, uint32_t alignment, uint32_t result)
+{
+    if (const auto parts = partsOf(typeId); !parts.empty()) {
+        std::vector<uint32_t> composite = {type(typeId), result};
+        for (const auto &[part, offset] : parts) {
+            const uint32_t loaded = mWriter.newId();
+            loadInto({pointer.base, addOffsets(pointer.offset, {true, offset, 0}), pointer.selector}, part, alignmentAt(alignment, offset), loaded);
+            composite.push_back(loaded);
+        }
+        mWriter.emitWords(Section::Functions, Op::CompositeConstruct, composite);
+        return;
+    }
+    const ir::Type &loadedType = irType(typeId);
+    const ir::Type &loadedScalar = scalarOf(typeId);
     if ((loadedScalar.bits == 8 || loadedScalar.bits == 16) &&
         (loadedScalar.kind == ir::TypeKind::Int || loadedScalar.kind == ir::TypeKind::Float) &&
         (loadedType.kind != ir::TypeKind::Vector || loadedType.count <= 4)) {
-        emitNarrowLoad(in, result);
+        loadNarrow(pointer, typeId, alignment, result);
         return;
     }
     // 형식을 먼저 본다(좁은 형식은 정렬도 작으므로, 정렬보다 형식이 원인을 더 잘 알려 준다).
-    const uint32_t words = wordCountOf(in.type, "load");
-    if (in.alignment % kWordBytes != 0) {
-        unsupported("load of " + typeName(in.type) + " with alignment " + std::to_string(in.alignment));
-    }
-    const PointerValue pointer = pointerOf(in.operands.at(0));
+    const uint32_t words = wordCountOf(typeId, "load");
+    const uint32_t unit = knownAlignment(pointer, alignment);
     std::vector<uint32_t> loaded;
     for (uint32_t k = 0; k < words; ++k) {
-        const uint32_t word = mWriter.newId();
-        op(Op::Load, {wordType(), word, wordPointer(pointer, wordIndexAt(pointer, k))});
+        if (unit % kWordBytes == 0) {
+            loaded.push_back(loadWord(pointer, wordIndexAt(pointer, k)));
+            continue;
+        }
+        // 워드로 정렬되지 않은 값(packed 구조체, 바이트 배열로 다룬 구조체): 바이트·반워드로 읽어 모은다(WI-29.010b)
+        const ir::TypeId narrow = unit == 2 ? mUshort : mUchar;
+        uint32_t word = 0;
+        for (uint32_t byte = 0; byte < kWordBytes; byte += unit) {
+            const uint32_t part = mWriter.newId(), wide = mWriter.newId();
+            loadNarrow({pointer.base, addOffsets(pointer.offset, {true, k * kWordBytes + byte, 0}), pointer.selector}, narrow, unit, part);
+            op(Op::UConvert, {wordType(), wide, part});
+            if (byte == 0) {
+                word = wide;
+                continue;
+            }
+            const uint32_t shifted = mWriter.newId(), merged = mWriter.newId();
+            op(Op::ShiftLeftLogical, {wordType(), shifted, wide, uintId(byte * 8)});
+            op(Op::BitwiseOr, {wordType(), merged, word, shifted});
+            word = merged;
+        }
         loaded.push_back(word);
     }
-    const ir::Type &t = irType(in.type);
-    const uint32_t resultType = type(in.type);
+    const ir::Type &t = irType(typeId);
+    const uint32_t resultType = type(typeId);
     if (t.kind == ir::TypeKind::Vector) {
         const ir::Type &element = irType(t.element);
         std::vector<uint32_t> composite = {resultType, result};
@@ -1699,21 +2814,18 @@ void Generator::emitLoad(const ir::Instruction &in, uint32_t result)
 //   - 원소 전체가 4바이트 배수이고 4바이트로 정렬돼 있으면(uchar4, half2, half4 등) 워드 단위로 묶어 그대로 쓴다.
 //   - 아니면 원소마다 워드에서 자기 바이트만 바꾼다: 장치·threadgroup 메모리는 원자 and(자기 바이트 지우기)와 원자 or(값 넣기),
 //     지역 변수(스레드 혼자 씀)는 읽고 고쳐 쓰기. 같은 원소를 두 스레드가 쓰는 경우의 결과는 Metal에서도 정해지지 않는다.
-void Generator::emitNarrowStore(const ir::Instruction &in)
+void Generator::storeNarrow(const PointerValue &pointer, uint32_t stored, ir::TypeId valueType, uint32_t alignment)
 {
-    const ir::TypeId valueType = operandType(in.operands.at(0));
     const ir::Type &t = irType(valueType);
     const ir::Type &scalar = scalarOf(valueType);
     const uint32_t elementBytes = scalar.bits / 8;
     const uint32_t count = t.kind == ir::TypeKind::Vector ? static_cast<uint32_t>(t.count) : 1;
-    if (in.alignment % elementBytes != 0) {
-        unsupported("store of " + typeName(valueType) + " with alignment " + std::to_string(in.alignment));
+    if (alignment % elementBytes != 0) {
+        unsupported("store of " + typeName(valueType) + " with alignment " + std::to_string(alignment));
     }
-    const PointerValue pointer = pointerOf(in.operands.at(1));
-    const uint32_t stored = value(in.operands.at(0));
     const uint32_t totalBytes = elementBytes * count;
     const uint32_t uintType = wordType();
-    if (totalBytes % kWordBytes == 0 && in.alignment % kWordBytes == 0) {
+    if (totalBytes % kWordBytes == 0 && alignment % kWordBytes == 0) {
         const uint32_t words = totalBytes / kWordBytes;
         ir::TypeId packedType = mUint;
         if (words > 1) {
@@ -1731,7 +2843,7 @@ void Generator::emitNarrowStore(const ir::Instruction &in)
                 part = mWriter.newId();
                 op(Op::CompositeExtract, {uintType, part, packed, k});
             }
-            op(Op::Store, {wordPointer(pointer, wordIndexAt(pointer, k)), part});
+            storeWord(pointer, wordIndexAt(pointer, k), part);
         }
         return;
     }
@@ -1771,8 +2883,8 @@ void Generator::emitNarrowStore(const ir::Instruction &in)
         op(Op::ShiftLeftLogical, {uintType, placedMask, elementMask, shift});
         const uint32_t keep = mWriter.newId();
         op(Op::Not, {uintType, keep, placedMask});
-        const uint32_t target = wordPointer({pointer.base, offset}, wordIndex);
-        if (base.storage == StorageClass::Function) {
+        const uint32_t target = wordPointer({pointer.base, offset, 0}, wordIndex);
+        if (base.storage == StorageClass::Function || base.storage == StorageClass::Private) {
             const uint32_t word = mWriter.newId();
             op(Op::Load, {uintType, word, target});
             const uint32_t cleared = mWriter.newId();
@@ -1792,22 +2904,35 @@ void Generator::emitNarrowStore(const ir::Instruction &in)
 void Generator::emitStore(const ir::Instruction &in)
 {
     const ir::TypeId valueType = operandType(in.operands.at(0));
+    if (isPointer(valueType) && emitPointerStore(in)) {
+        return;
+    }
+    storeValue(pointerOf(in.operands.at(1)), value(in.operands.at(0)), valueType, in.alignment);
+}
+
+void Generator::storeValue(const PointerValue &pointer, uint32_t stored, ir::TypeId valueType, uint32_t alignment)
+{
+    if (const auto parts = partsOf(valueType); !parts.empty()) {
+        for (uint32_t k = 0; k < parts.size(); ++k) {
+            const uint32_t part = mWriter.newId();
+            op(Op::CompositeExtract, {type(parts[k].first), part, stored, k});
+            storeValue({pointer.base, addOffsets(pointer.offset, {true, parts[k].second, 0}), pointer.selector}, part, parts[k].first,
+                       alignmentAt(alignment, parts[k].second));
+        }
+        return;
+    }
     {
         const ir::Type &storedType = irType(valueType);
         const ir::Type &storedScalar = scalarOf(valueType);
         if ((storedScalar.bits == 8 || storedScalar.bits == 16) &&
             (storedScalar.kind == ir::TypeKind::Int || storedScalar.kind == ir::TypeKind::Float) &&
             (storedType.kind != ir::TypeKind::Vector || storedType.count <= 4)) {
-            emitNarrowStore(in);
+            storeNarrow(pointer, stored, valueType, alignment);
             return;
         }
     }
     const uint32_t words = wordCountOf(valueType, "store");
-    if (in.alignment % kWordBytes != 0) {
-        unsupported("store of " + typeName(valueType) + " with alignment " + std::to_string(in.alignment));
-    }
-    const PointerValue pointer = pointerOf(in.operands.at(1));
-    const uint32_t stored = value(in.operands.at(0));
+    const uint32_t unit = knownAlignment(pointer, alignment);
     const ir::Type &t = irType(valueType);
     std::vector<uint32_t> parts;
     if (t.kind == ir::TypeKind::Vector) {
@@ -1839,7 +2964,17 @@ void Generator::emitStore(const ir::Instruction &in)
         parts.push_back(stored);
     }
     for (uint32_t k = 0; k < words; ++k) {
-        op(Op::Store, {wordPointer(pointer, wordIndexAt(pointer, k)), parts[k]});
+        if (unit % kWordBytes == 0) {
+            storeWord(pointer, wordIndexAt(pointer, k), parts[k]);
+            continue;
+        }
+        const ir::TypeId narrow = unit == 2 ? mUshort : mUchar;
+        for (uint32_t byte = 0; byte < kWordBytes; byte += unit) {
+            const uint32_t shifted = mWriter.newId(), part = mWriter.newId();
+            op(Op::ShiftRightLogical, {wordType(), shifted, parts[k], uintId(byte * 8)});
+            op(Op::UConvert, {type(narrow), part, shifted});
+            storeNarrow({pointer.base, addOffsets(pointer.offset, {true, k * kWordBytes + byte, 0}), pointer.selector}, part, narrow, unit);
+        }
     }
 }
 
@@ -2030,6 +3165,13 @@ void Generator::setupOutputs()
             require(t.kind == ir::TypeKind::Float && t.bits == 32, "expected float");
             variable = interfaceVariable(StorageClass::Output, types[k]);
             decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(BuiltIn::PointSize)});
+            break;
+        case ir::OutputRole::Depth:
+            require(!vertex, "depth output outside a fragment function");
+            require(t.kind == ir::TypeKind::Float && t.bits == 32, "expected float");
+            variable = interfaceVariable(StorageClass::Output, types[k]);
+            decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(BuiltIn::FragDepth)});
+            mDepthOutput = true;
             break;
         case ir::OutputRole::VertexOutput:
             require(vertex, "vertex output outside a vertex function");
@@ -2320,8 +3462,12 @@ uint32_t Generator::constantSampler(uint32_t constantIndex)
     return variable;
 }
 
-const Generator::TextureVariable &Generator::textureOf(const ir::ValueRef &ref, const char *call)
+const Generator::TextureVariable &Generator::textureOf(const ir::ValueRef &original, const char *call)
 {
+    ir::ValueRef ref = original;
+    if (const auto root = singleRoot(original, std::string(call) + " texture")) {
+        ref = {root->first, root->second};
+    }
     if (ref.kind == ir::ValueKind::Argument) {
         const auto found = mTextures.find(ref.index);
         if (found != mTextures.end()) {
@@ -2331,8 +3477,12 @@ const Generator::TextureVariable &Generator::textureOf(const ir::ValueRef &ref, 
     unsupported(std::string(call) + " with a texture operand that is not a texture argument");
 }
 
-uint32_t Generator::loadSampler(const ir::ValueRef &ref, const char *call)
+uint32_t Generator::loadSampler(const ir::ValueRef &original, const char *call)
 {
+    ir::ValueRef ref = original;
+    if (const auto root = singleRoot(original, std::string(call) + " sampler")) {
+        ref = {root->first, root->second};
+    }
     uint32_t variable = 0;
     if (ref.kind == ir::ValueKind::Argument && mSamplers.count(ref.index) != 0) {
         variable = mSamplers.at(ref.index);
@@ -2448,6 +3598,18 @@ uint32_t Generator::texelResult(const TextureVariable &texture, ir::TypeId pairT
     return narrowed;
 }
 
+ir::TypeId Generator::vectorOf(ir::TypeId element, uint32_t count)
+{
+    if (count == 1) {
+        return element;
+    }
+    ir::Type v;
+    v.kind = ir::TypeKind::Vector;
+    v.element = element;
+    v.count = count;
+    return mModule.internType(v);
+}
+
 // 정수 좌표·LOD(i16 또는 i32 스칼라·벡터)를 uint(32비트) 값으로
 uint32_t Generator::toUint32(const ir::ValueRef &ref)
 {
@@ -2461,59 +3623,182 @@ uint32_t Generator::toUint32(const ir::ValueRef &ref)
     if (scalar.bits == 32) {
         return source;
     }
-    ir::TypeId wide = mUint;
-    if (t.kind == ir::TypeKind::Vector) {
-        if (t.count != 2) {
-            unsupported("texture coordinate of type " + typeName(typeId));
-        }
-        wide = mUint2;
-    }
+    const uint32_t count = t.kind == ir::TypeKind::Vector ? static_cast<uint32_t>(t.count) : 1;
     const uint32_t widened = mWriter.newId();
-    op(Op::UConvert, {type(wide), widened, source});
+    op(Op::UConvert, {type(vectorOf(mUint, count)), widened, source});
     return widened;
 }
 
-// @air.sample_texture_{1d,1d_array,2d}.<T>: (텍스처, 샘플러, 좌표, [배열 번호,] i1, 오프셋, i1 level, bias 또는 level,
-// min_lod_clamp, i32) → {T, i8} (MA-62). 조각 단계가 아니면 Metal처럼 LOD 0으로 읽는다.
-void Generator::emitSample(const ir::Instruction &in, uint32_t index, Dim dim, bool arrayed)
+// 좌표 뒤에 배열 번호를 붙인다(Vulkan은 배열 번호를 좌표의 마지막 성분으로 받는다).
+uint32_t Generator::withLayer(uint32_t coordinate, uint32_t components, uint32_t layer, ir::TypeId element)
 {
-    const std::string call = in.callee;
-    const size_t expected = arrayed ? 10 : 9;
-    if (in.operands.size() != expected) {
-        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    const uint32_t packed = mWriter.newId();
+    std::vector<uint32_t> operands = {type(vectorOf(element, components + 1)), packed};
+    if (components == 1) {
+        operands.push_back(coordinate);
+    } else {
+        for (uint32_t k = 0; k < components; ++k) {
+            const uint32_t part = mWriter.newId();
+            op(Op::CompositeExtract, {type(element), part, coordinate, k});
+            operands.push_back(part);
+        }
     }
-    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
-    if (texture.storage || texture.dim != dim || texture.arrayed != arrayed) {
+    operands.push_back(layer);
+    mWriter.emitWords(Section::Functions, Op::CompositeConstruct, operands);
+    return packed;
+}
+
+// "air.<verb>_<종류>" 또는 "air.<verb>_<종류>.<형식>"의 종류. 아는 종류가 아니면 비운다.
+std::optional<Generator::TextureKind> Generator::textureKindOf(const std::string &callee, const std::string &verb)
+{
+    const std::string prefix = "air." + verb + "_";
+    if (callee.rfind(prefix, 0) != 0) {
+        return std::nullopt;
+    }
+    const std::string name = callee.substr(prefix.size(), callee.find('.', prefix.size()) - prefix.size());
+    static const std::map<std::string, TextureKind> kKinds = {
+        {"texture_1d", {Dim::Dim1D, false, false}}, {"texture_1d_array", {Dim::Dim1D, true, false}},
+        {"texture_2d", {Dim::Dim2D, false, false}}, {"texture_2d_array", {Dim::Dim2D, true, false}},
+        {"texture_3d", {Dim::Dim3D, false, false}}, {"texture_cube", {Dim::Cube, false, false}},
+        {"depth_2d", {Dim::Dim2D, false, true}},    {"depth_2d_array", {Dim::Dim2D, true, true}},
+    };
+    const auto found = kKinds.find(name);
+    return found == kKinds.end() ? std::nullopt : std::optional<TextureKind>(found->second);
+}
+
+const Generator::TextureVariable &Generator::textureOfKind(const ir::ValueRef &ref, const std::string &call, const TextureKind &kind)
+{
+    const TextureVariable &texture = textureOf(ref, call.c_str());
+    if (texture.dim != kind.dim || texture.arrayed != kind.arrayed || texture.depth != kind.depth) {
         unsupported(call + " on a texture of another kind");
     }
-    const size_t offsetAt = arrayed ? 5 : 4;
-    const ir::ValueRef &offset = in.operands[offsetAt];
-    const bool level = constantBool(in.operands[offsetAt + 1], call);
-    const ir::ValueRef &amount = in.operands[offsetAt + 2];
-    const ir::ValueRef &minLod = in.operands[offsetAt + 3];
+    return texture;
+}
 
-    const uint32_t image = mWriter.newId();
-    op(Op::Load, {texture.imageType, image, texture.variable});
-    const uint32_t sampler = loadSampler(in.operands[1], call.c_str());
-    auto sampledType = mSampledImageTypes.find(texture.imageType);
-    if (sampledType == mSampledImageTypes.end()) {
-        const uint32_t id = mWriter.newId();
-        mWriter.emit(Section::TypesConstantsGlobals, Op::TypeSampledImage, {id, texture.imageType});
-        sampledType = mSampledImageTypes.emplace(texture.imageType, id).first;
-    }
-    const uint32_t combined = mWriter.newId();
-    op(Op::SampledImage, {sampledType->second, combined, image, sampler});
+static uint32_t coordinateCount(Dim dim)
+{
+    return dim == Dim::Dim1D ? 1 : dim == Dim::Dim2D ? 2 : 3;
+}
 
-    uint32_t coordinate = value(in.operands[2]);
-    if (arrayed) {
-        // 1D 배열: (x, 배열 번호). Vulkan은 배열 번호를 실수 좌표로 받아 가장 가까운 정수로 고른다.
-        const uint32_t layer = mWriter.newId();
-        op(Op::ConvertUToF, {type(mFloat), layer, value(in.operands[3])});
-        const uint32_t packed = mWriter.newId();
-        op(Op::CompositeConstruct, {type(mFloat2), packed, coordinate, layer});
-        coordinate = packed;
+// 텍스처 호출을 나눈다. 처리하면 true.
+bool Generator::emitTexture(const ir::Instruction &in, uint32_t index)
+{
+    const uint32_t result = mResults.at(index);
+    if (const auto kind = textureKindOf(in.callee, "sample"); kind && !kind->depth) {
+        emitSample(in, index, *kind);
+        return true;
     }
+    if (const auto kind = textureKindOf(in.callee, "gather")) {
+        emitGather(in, index, *kind);
+        return true;
+    }
+    if (const auto kind = textureKindOf(in.callee, "read"); kind && !kind->depth) {
+        emitTextureRead(in, index, *kind);
+        return true;
+    }
+    if (const auto kind = textureKindOf(in.callee, "write")) {
+        emitTextureWrite(in, *kind);
+        return true;
+    }
+    for (const char *query : {"get_width", "get_height", "get_depth", "get_array_size", "get_num_mip_levels"}) {
+        if (const auto kind = textureKindOf(in.callee, query)) {
+            emitTextureQuery(in, result, query, *kind);
+            return true;
+        }
+    }
+    if (textureKindOf(in.callee, "is_null")) {
+        // 묶지 않은 텍스처가 있으면 번들이 그 명령을 오류로 끝내므로(VVMetalComputeEncoder·RenderEncoder) 인자는 늘 묶여 있다.
+        const auto root = singleRoot(in.operands.at(0), in.callee);
+        if (root && rootsOf(in.operands[0]).maybeNull) {
+            unsupported(in.callee + " of a texture that may be null");
+        }
+        op(Op::CopyObject, {type(in.type), result, boolConstant(in.type, !root)});
+        return true;
+    }
+    if (in.callee.rfind("air.is_uniform.", 0) == 0) {
+        // 값이 모든 스레드에서 같은지 컴파일러가 아는지 묻는 힌트(MPSNDArray). "모름"은 늘 맞는 답이다.
+        op(Op::CopyObject, {type(in.type), result, boolConstant(in.type, false)});
+        return true;
+    }
+    if (textureKindOf(in.callee, "fence")) {
+        // read_write 텍스처에 쓴 값을 같은 스레드가 다시 읽기 전에 부른다
+        op(Op::MemoryBarrier, {uintId(static_cast<uint32_t>(Scope::Device)), uintId(kSemanticsAcquireRelease | kSemanticsImageMemory)});
+        return true;
+    }
+    return false;
+}
+
+// 상수가 아닌 텍셀 오프셋을 좌표로 옮긴다(WI-29.010b). Vulkan의 표본 명령은 상수 오프셋만 받는다(VUID-RuntimeSpirv-Offset-10213).
+// LOD 0에서만 쓴다: 정규 좌표에서 오프셋 d는 d / 텍스처 크기와 같다. 픽셀 좌표 샘플러면 d를 그대로 더해야 하는데, 인자로 받은
+// 샘플러는 변환할 때 알 수 없으므로 binding에 "정규 좌표 샘플러여야 함"을 남겨 번들이 묶을 때 확인하게 한다.
+uint32_t Generator::shiftByTexels(const TextureVariable &texture, uint32_t coordinate, const ir::ValueRef &offset, const ir::ValueRef &samplerRef)
+{
+    constexpr uint64_t kPixelCoordinates = 1u << 15;  // constexpr sampler 값의 픽셀 좌표 비트(MA-62)
+    const uint32_t components = coordinateCount(texture.dim);
+    const ir::TypeId floats = vectorOf(mFloat, components);
+    uint32_t shift = mWriter.newId();
+    op(Op::ConvertSToF, {type(floats), shift, value(offset)});
+    const auto root = singleRoot(samplerRef, "sampler");
+    bool pixels = false;
+    for (Binding &binding : mBindings) {
+        if (root && root->first == ir::ValueKind::Argument && binding.kind == BindingKind::Sampler &&
+            binding.index == mFunction.arguments.at(root->second).locationIndex) {
+            binding.requiresNormalizedCoordinates = true;
+        } else if (root && root->first == ir::ValueKind::Constant && binding.kind == BindingKind::ConstantSampler &&
+                   mModule.samplerStates.at(binding.index) == root->second) {
+            pixels = (binding.samplerState[0] & kPixelCoordinates) != 0;
+        }
+    }
+    if (!pixels) {
+        mCapabilities.insert(Capability::ImageQuery);
+        const uint32_t image = mWriter.newId(), size = mWriter.newId(), sizeFloat = mWriter.newId(), scaled = mWriter.newId();
+        const uint32_t total = components + (texture.arrayed ? 1 : 0);
+        op(Op::Load, {texture.imageType, image, texture.variable});
+        op(Op::ImageQuerySizeLod, {type(vectorOf(mUint, total)), size, image, uintId(0)});
+        uint32_t extent = size;
+        if (texture.arrayed) {
+            extent = mWriter.newId();
+            std::vector<uint32_t> shuffle = {type(vectorOf(mUint, components)), extent, size, size};
+            for (uint32_t k = 0; k < components; ++k) {
+                shuffle.push_back(k);
+            }
+            mWriter.emitWords(Section::Functions, components == 1 ? Op::CompositeExtract : Op::VectorShuffle,
+                              components == 1 ? std::vector<uint32_t>{type(mUint), extent, size, 0} : shuffle);
+        }
+        op(Op::ConvertUToF, {type(floats), sizeFloat, extent});
+        op(Op::FDiv, {type(floats), scaled, shift, sizeFloat});
+        shift = scaled;
+    }
+    const uint32_t moved = mWriter.newId();
+    op(Op::FAdd, {type(floats), moved, coordinate, shift});
+    return moved;
+}
+
+// @air.sample_texture_<종류>.<T>: (텍스처, 샘플러, 좌표, [배열 번호,] i1, 오프셋, i1 level, bias 또는 level, min_lod_clamp, i32)
+// → {T, i8} (MA-62). 큐브는 "i1, 오프셋"이 없다(WI-29.010b). 조각 단계가 아니면 Metal처럼 LOD 0으로 읽는다.
+void Generator::emitSample(const ir::Instruction &in, uint32_t index, const TextureKind &kind)
+{
+    const std::string call = in.callee;
+    const bool hasOffset = kind.dim != Dim::Cube;
+    if (in.operands.size() != 7u + (kind.arrayed ? 1 : 0) + (hasOffset ? 2 : 0)) {
+        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
+    if (texture.storage) {
+        unsupported(call + " on a texture of another kind");
+    }
+    size_t next = 2;
+    const ir::ValueRef &position = in.operands[next++];
+    const ir::ValueRef layer = kind.arrayed ? in.operands[next++] : ir::ValueRef{};
+    const ir::ValueRef offset = hasOffset ? in.operands[next + 1] : ir::ValueRef{};
+    next += hasOffset ? 2 : 0;
+    const bool level = constantBool(in.operands[next], call);
+    const ir::ValueRef &amount = in.operands[next + 1];
+    const ir::ValueRef &minLod = in.operands[next + 2];
     const bool implicit = mFunction.stage == ir::Stage::Fragment && !level;
+
+    const uint32_t combined = sampledImage(texture, in.operands[1], call);
+    uint32_t coordinate = value(position);
     uint32_t mask = 0;
     std::vector<uint32_t> imageOperands;
     if (implicit && !isZeroConstant(amount)) {
@@ -2524,14 +3809,20 @@ void Generator::emitSample(const ir::Instruction &in, uint32_t index, Dim dim, b
         mask |= kImageOperandLod;
         imageOperands.push_back(level ? value(amount) : splatConstant(mFloat, 0, 0.0));
     }
-    if (!isZeroConstant(offset)) {
-        // 상수가 아닌 오프셋은 받지 않는다: SPIR-V Offset 피연산자는 Vulkan에서 gather 명령에만 쓸 수 있고
-        // (VUID-RuntimeSpirv-Offset-10213, WI-17.003에서 spirv-val로 확인), 좌표로 흉내 내면 mip 단계 선택이 달라진다.
-        if (offset.kind != ir::ValueKind::Constant) {
-            unsupported(call + " with a non-constant offset");
+    if (hasOffset && !isZeroConstant(offset)) {
+        if (offset.kind == ir::ValueKind::Constant) {
+            mask |= kImageOperandConstOffset;
+            imageOperands.push_back(value(offset));
+        } else if (!implicit && (!level || isZeroConstant(amount)) && isZeroConstant(minLod)) {
+            coordinate = shiftByTexels(texture, coordinate, offset, in.operands[1]);
+        } else {
+            unsupported(call + " with a non-constant offset");  // mip 단계 선택이 달라진다(WI-17.003)
         }
-        mask |= kImageOperandConstOffset;
-        imageOperands.push_back(value(offset));
+    }
+    if (kind.arrayed) {
+        const uint32_t layerFloat = mWriter.newId();
+        op(Op::ConvertUToF, {type(mFloat), layerFloat, toUint32(layer)});
+        coordinate = withLayer(coordinate, coordinateCount(kind.dim), layerFloat, mFloat);
     }
     if (!isZeroConstant(minLod)) {
         mask |= kImageOperandMinLod;
@@ -2546,6 +3837,50 @@ void Generator::emitSample(const ir::Instruction &in, uint32_t index, Dim dim, b
     }
     mWriter.emitWords(Section::Functions, implicit ? Op::ImageSampleImplicitLod : Op::ImageSampleExplicitLod, operands);
     mPairValues[index] = texelResult(texture, in.type, sampled, call);
+}
+
+// 네 텍셀 모으기(WI-29.010b, 시스템 셰이더 IR로 확인):
+//   @air.gather_texture_2d[_array].<T>(텍스처, 샘플러, 좌표, [배열 번호,] i1, 오프셋, 성분, i32)
+//   @air.gather_depth_2d[_array].<T>(텍스처, 샘플러, i32, 좌표, [배열 번호,] i1, 오프셋, i32)
+// 네 값의 순서는 Metal과 Vulkan이 같다(왼쪽 아래부터 시계 반대 방향).
+void Generator::emitGather(const ir::Instruction &in, uint32_t index, const TextureKind &kind)
+{
+    const std::string call = in.callee;
+    if (kind.dim != Dim::Dim2D || in.operands.size() != 7u + (kind.arrayed ? 1 : 0)) {
+        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
+    if (texture.storage) {
+        unsupported(call + " on a texture of another kind");
+    }
+    const uint32_t combined = sampledImage(texture, in.operands[1], call);
+    size_t next = kind.depth ? 3 : 2;
+    uint32_t coordinate = value(in.operands[next++]);
+    if (kind.arrayed) {
+        const uint32_t layer = mWriter.newId();
+        op(Op::ConvertUToF, {type(mFloat), layer, toUint32(in.operands[next++])});
+        coordinate = withLayer(coordinate, 2, layer, mFloat);
+    }
+    const ir::ValueRef &offset = in.operands[next + 1];
+    uint32_t component = uintId(0);
+    if (!kind.depth) {
+        const ir::ValueRef &chosen = in.operands[next + 2];
+        if (chosen.kind != ir::ValueKind::Constant) {
+            unsupported(call + " with a non-constant component");
+        }
+        component = uintId(mModule.constants.at(chosen.index).intBits);
+    }
+    const uint32_t gathered = mWriter.newId();
+    std::vector<uint32_t> operands = {texelVectorType(texture.texel), gathered, combined, coordinate, component};
+    if (!isZeroConstant(offset)) {
+        if (offset.kind != ir::ValueKind::Constant) {
+            unsupported(call + " with a non-constant offset");
+        }
+        operands.push_back(kImageOperandConstOffset);
+        operands.push_back(value(offset));
+    }
+    mWriter.emitWords(Section::Functions, Op::ImageGather, operands);
+    mPairValues[index] = texelResult(texture, in.type, gathered, call);
 }
 
 // 텍스처와 샘플러를 묶은 값(OpSampledImage)
@@ -2741,54 +4076,64 @@ void Generator::emitDepthRead(const ir::Instruction &original, uint32_t index)
     mPairValues[index] = depthValue;
 }
 
-// @air.read_texture_2d[.i16].<T>(텍스처, 좌표, LOD, i32 접근) → {T, i8}. 표본·읽기 텍스처는 OpImageFetch,
-// 읽기·쓰기 텍스처는 OpImageRead(LOD 0만). v28: (텍스처, 읽기 샘플러, 좌표, 오프셋, LOD, 접근) (WI-28.008)
-void Generator::emitTextureRead(const ir::Instruction &original, uint32_t index)
+// @air.read_texture_<종류>[.i16].<T>(텍스처, 좌표, [배열 번호,] LOD, i32 접근) → {T, i8}. 표본·읽기 텍스처는 OpImageFetch,
+// 읽기·쓰기 텍스처는 OpImageRead(LOD 0만). v28: 텍스처 뒤에 읽기 샘플러, 좌표(와 배열 번호) 뒤에 오프셋 (WI-28.008)
+void Generator::emitTextureRead(const ir::Instruction &original, uint32_t index, const TextureKind &kind)
 {
-    ir::Instruction in = original;
-    in.operands = readOperands(original, 4, 1, 3);
-    const std::string call = in.callee;
-    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
-    if (texture.dim != Dim::Dim2D || texture.arrayed) {
-        unsupported(call + " on a texture of another kind");
+    const std::string call = original.callee;
+    if (kind.dim == Dim::Cube) {
+        unsupported("call to " + call);  // OpImageFetch는 큐브를 받지 않는다
     }
+    ir::Instruction in = original;
+    const size_t extra = kind.arrayed ? 1 : 0;
+    in.operands = readOperands(original, 4 + extra, 1, 3 + extra);
+    const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
     const uint32_t image = mWriter.newId();
     op(Op::Load, {texture.imageType, image, texture.variable});
-    const uint32_t coordinate = toUint32(in.operands[1]);
+    uint32_t coordinate = toUint32(in.operands[1]);
+    if (kind.arrayed) {
+        coordinate = withLayer(coordinate, coordinateCount(kind.dim), toUint32(in.operands[2]), mUint);
+    }
+    const ir::ValueRef &lod = in.operands[2 + extra];
     const uint32_t read = mWriter.newId();
     if (texture.storage) {
-        if (!isZeroConstant(in.operands[2])) {
+        if (!isZeroConstant(lod)) {
             unsupported(call + " with a LOD on a read_write texture");
         }
         op(Op::ImageRead, {texelVectorType(texture.texel), read, image, coordinate});
     } else {
-        op(Op::ImageFetch, {texelVectorType(texture.texel), read, image, coordinate, kImageOperandLod, toUint32(in.operands[2])});
+        op(Op::ImageFetch, {texelVectorType(texture.texel), read, image, coordinate, kImageOperandLod, toUint32(lod)});
     }
     mPairValues[index] = texelResult(texture, in.type, read, call);
 }
 
-// @air.write_texture_2d[.i16].<T>(텍스처, 좌표, 값, LOD, i32 접근)
-void Generator::emitTextureWrite(const ir::Instruction &in)
+// @air.write_texture_<종류>[.i16].<T>(텍스처, 좌표, [배열 번호,] 값, LOD, i32 접근)
+void Generator::emitTextureWrite(const ir::Instruction &in, const TextureKind &kind)
 {
     const std::string call = in.callee;
-    if (in.operands.size() != 5) {
+    const size_t extra = kind.arrayed ? 1 : 0;
+    if (kind.dim == Dim::Cube || kind.depth) {
+        unsupported("call to " + call);
+    }
+    if (in.operands.size() != 5 + extra) {
         unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
     }
-    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
-    if (!texture.storage || texture.dim != Dim::Dim2D || texture.arrayed) {
-        unsupported(call + " on a texture that is not a writable 2D texture");
+    const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
+    if (!texture.storage) {
+        unsupported(call + " on a texture that is not writable");
     }
-    if (!isZeroConstant(in.operands[3])) {
+    if (!isZeroConstant(in.operands[3 + extra])) {
         unsupported(call + " with a LOD other than 0");
     }
-    const ir::TypeId valueType = operandType(in.operands[2]);
+    const ir::ValueRef &written = in.operands[2 + extra];
+    const ir::TypeId valueType = operandType(written);
     const ir::Type &t = irType(valueType);
     const ir::Type &scalar = scalarOf(valueType);
     const ir::TypeKind expected = texture.texel == TexelKind::Float ? ir::TypeKind::Float : ir::TypeKind::Int;
     if (t.kind != ir::TypeKind::Vector || t.count != 4 || scalar.kind != expected || (scalar.bits != 32 && scalar.bits != 16)) {
         unsupported(call + " writing " + typeName(valueType), "only 4-element float, half, int and short values");
     }
-    uint32_t texel = value(in.operands[2]);
+    uint32_t texel = value(written);
     if (scalar.bits != 32) {
         const uint32_t widened = mWriter.newId();
         const Op widen = texture.texel == TexelKind::Float ? Op::FConvert : texture.texel == TexelKind::Int ? Op::SConvert : Op::UConvert;
@@ -2802,21 +4147,22 @@ void Generator::emitTextureWrite(const ir::Instruction &in)
     }
     const uint32_t image = mWriter.newId();
     op(Op::Load, {texture.imageType, image, texture.variable});
-    op(Op::ImageWrite, {image, toUint32(in.operands[1]), texel});
+    uint32_t coordinate = toUint32(in.operands[1]);
+    if (kind.arrayed) {
+        coordinate = withLayer(coordinate, coordinateCount(kind.dim), toUint32(in.operands[2]), mUint);
+    }
+    op(Op::ImageWrite, {image, coordinate, texel});
 }
 
-// @air.get_width·get_height_texture_2d(텍스처, LOD), @air.get_num_mip_levels_texture_2d(텍스처)
-void Generator::emitTextureQuery(const ir::Instruction &in, uint32_t result, const std::string &what)
+// @air.get_width·get_height·get_depth_<종류>(텍스처, LOD), @air.get_array_size·get_num_mip_levels_<종류>(텍스처)
+void Generator::emitTextureQuery(const ir::Instruction &in, uint32_t result, const std::string &what, const TextureKind &kind)
 {
     const std::string call = in.callee;
-    const bool levels = what == "get_num_mip_levels";
-    if (in.operands.size() != (levels ? 1u : 2u)) {
+    const bool levels = what == "get_num_mip_levels", layers = what == "get_array_size";
+    if (in.operands.size() != (levels || layers ? 1u : 2u)) {
         unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
     }
-    const TextureVariable &texture = textureOf(in.operands[0], call.c_str());
-    if (texture.dim != Dim::Dim2D || texture.arrayed) {
-        unsupported(call + " on a texture of another kind");
-    }
+    const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
     mCapabilities.insert(Capability::ImageQuery);
     const uint32_t image = mWriter.newId();
     op(Op::Load, {texture.imageType, image, texture.variable});
@@ -2827,22 +4173,43 @@ void Generator::emitTextureQuery(const ir::Instruction &in, uint32_t result, con
         op(Op::ImageQueryLevels, {type(in.type), result, image});
         return;
     }
+    const uint32_t sides = kind.dim == Dim::Cube ? 2 : coordinateCount(kind.dim);  // 큐브의 크기는 면의 폭·높이
+    const uint32_t total = sides + (kind.arrayed ? 1 : 0);
+    const uint32_t chosen = layers ? sides : what == "get_width" ? 0 : what == "get_height" ? 1 : 2;
+    if (chosen >= total || (layers && !kind.arrayed)) {
+        unsupported("call to " + call);
+    }
     const uint32_t size = mWriter.newId();
+    const uint32_t sizeType = type(vectorOf(mUint, total));
     if (texture.storage) {
-        if (!isZeroConstant(in.operands[1])) {
+        if (!layers && !isZeroConstant(in.operands[1])) {
             unsupported(call + " with a LOD on a read_write texture");
         }
-        op(Op::ImageQuerySize, {type(mUint2), size, image});
+        op(Op::ImageQuerySize, {sizeType, size, image});
     } else {
-        op(Op::ImageQuerySizeLod, {type(mUint2), size, image, toUint32(in.operands[1])});
+        op(Op::ImageQuerySizeLod, {sizeType, size, image, layers ? uintId(0) : toUint32(in.operands[1])});
     }
-    op(Op::CompositeExtract, {type(in.type), result, size, what == "get_width" ? 0u : 1u});
+    if (total == 1) {
+        op(Op::CopyObject, {type(in.type), result, size});
+    } else {
+        op(Op::CompositeExtract, {type(in.type), result, size, chosen});
+    }
 }
 
 // 정수 수학(@air.<이름>.<u|s>.<형식>, WI-16.003): min·max·clamp·abs → GLSL.std.450의 U·S 변형. 부호는 이름의 u·s가 정한다
 // (SPIR-V 형식은 늘 부호 없음이고 GLSL.std.450의 S 명령은 값을 부호 있는 수로 본다).
 bool Generator::emitIntegerMath(const ir::Instruction &in, uint32_t result, const std::string &name)
 {
+    // LLVM 공통 함수(@llvm.umin.i32 등, WI-29.010b)는 부호가 이름 앞 글자에 있다.
+    static const std::map<std::string, GlslOp> kGeneric = {{"umin", GlslOp::UMin}, {"umax", GlslOp::UMax}, {"smin", GlslOp::SMin}, {"smax", GlslOp::SMax}};
+    if (const auto generic = kGeneric.find(name); generic != kGeneric.end() && in.operands.size() == 2) {
+        ext(in.type, generic->second, {value(in.operands[0]), value(in.operands[1])}, result);
+        return true;
+    }
+    if (name == "abs" && in.callee.rfind("llvm.", 0) == 0 && in.operands.size() == 2) {
+        ext(in.type, GlslOp::SAbs, {value(in.operands[0])}, result);  // 두 번째는 최솟값이 poison인지의 표시
+        return true;
+    }
     const std::string prefix = "air." + name + ".";
     if (in.callee.rfind(prefix, 0) != 0 || in.callee.size() < prefix.size() + 2 || in.callee[prefix.size() + 1] != '.') {
         return false;
@@ -2883,6 +4250,113 @@ bool Generator::emitIntegerMath(const ir::Instruction &in, uint32_t result, cons
     }
     mWriter.emitWords(Section::Functions, Op::ExtInst, operands);
     return true;
+}
+
+// GLSL.std.450 명령 하나
+uint32_t Generator::ext(ir::TypeId typeId, GlslOp glslOp, std::initializer_list<uint32_t> arguments, uint32_t into)
+{
+    const uint32_t id = into != 0 ? into : mWriter.newId();
+    std::vector<uint32_t> operands = {type(typeId), id, glsl(), static_cast<uint32_t>(glslOp)};
+    operands.insert(operands.end(), arguments.begin(), arguments.end());
+    mWriter.emitWords(Section::Functions, Op::ExtInst, operands);
+    return id;
+}
+
+// 비트 세기·뒤집기, 차의 절댓값, 곱의 윗부분(WI-29.010b). SPIR-V의 비트 명령은 32비트만 받으므로 좁은 정수는 넓혀 계산한다.
+//   air.clz·ctz·popcount·reverse_bits.<형식>, llvm.ctlz·cttz·ctpop·bitreverse.<형식>, air.abs_diff·mul_hi.<u|s>.<형식>
+bool Generator::emitIntegerBits(const ir::Instruction &in, uint32_t result, const std::string &name)
+{
+    const ir::Type &t = irType(in.type);
+    const uint32_t bits = scalarOf(in.type).bits;
+    if (scalarOf(in.type).kind != ir::TypeKind::Int || bits > 32 || in.operands.empty()) {
+        return false;
+    }
+    const bool isSigned = in.callee.find(".s.") != std::string::npos;
+    if (name == "abs_diff" && in.operands.size() == 2) {
+        const uint32_t a = value(in.operands[0]), b = value(in.operands[1]);
+        const uint32_t high = ext(in.type, isSigned ? GlslOp::SMax : GlslOp::UMax, {a, b});
+        const uint32_t low = ext(in.type, isSigned ? GlslOp::SMin : GlslOp::UMin, {a, b});
+        op(Op::ISub, {type(in.type), result, high, low});
+        return true;
+    }
+    if (name == "mul_hi" && in.operands.size() == 2 && bits == 32) {
+        uint32_t &pair = mMulExtendedTypes[in.type];
+        if (pair == 0) {
+            const uint32_t part = type(in.type);
+            pair = mWriter.newId();
+            mWriter.emit(Section::TypesConstantsGlobals, Op::TypeStruct, {pair, part, part});
+        }
+        const uint32_t product = mWriter.newId();
+        op(isSigned ? Op::SMulExtended : Op::UMulExtended, {pair, product, value(in.operands[0]), value(in.operands[1])});
+        op(Op::CompositeExtract, {type(in.type), result, product, 1});
+        return true;
+    }
+    const bool leading = name == "clz" || name == "ctlz", trailing = name == "ctz" || name == "cttz";
+    const bool count = name == "popcount" || name == "ctpop", reverse = name == "reverse_bits" || name == "bitreverse";
+    if (!leading && !trailing && !count && !reverse) {
+        return false;
+    }
+    const ir::TypeId wide = vectorOf(mUint, t.kind == ir::TypeKind::Vector ? static_cast<uint32_t>(t.count) : 1);
+    uint32_t source = value(in.operands[0]);
+    if (bits < 32) {
+        const uint32_t widened = mWriter.newId();
+        op(Op::UConvert, {type(wide), widened, source});
+        source = widened;
+    }
+    const uint32_t final32 = bits < 32 ? mWriter.newId() : result;
+    if (leading) {
+        // FindUMsb는 0에서 -1이므로 (비트 수 - 1) - 결과가 0에서 비트 수가 된다
+        op(Op::ISub, {type(wide), final32, splatConstant(wide, bits - 1, 0), ext(wide, GlslOp::FindUMsb, {source})});
+    } else if (trailing) {
+        // FindILsb는 0에서 -1(부호 없는 최댓값)이므로 비트 수와의 최솟값이 답이다
+        ext(wide, GlslOp::UMin, {ext(wide, GlslOp::FindILsb, {source}), splatConstant(wide, bits, 0)}, final32);
+    } else if (count) {
+        op(Op::BitCount, {type(wide), final32, source});
+    } else if (bits == 32) {
+        op(Op::BitReverse, {type(wide), final32, source});
+    } else {
+        const uint32_t reversed = mWriter.newId();
+        op(Op::BitReverse, {type(wide), reversed, source});
+        op(Op::ShiftRightLogical, {type(wide), final32, reversed, splatConstant(wide, 32 - bits, 0)});
+    }
+    if (bits < 32) {
+        op(Op::UConvert, {type(in.type), result, final32});
+    }
+    return true;
+}
+
+// 명령 하나로 되지 않는 실수 함수(WI-29.010b): sincos(x, 포인터)는 sin을 돌려주고 cos을 포인터에 쓴다. sinpi·cospi, log10·exp10.
+bool Generator::emitSinCos(const ir::Instruction &in, uint32_t result, const std::string &name)
+{
+    constexpr double kPi = 3.14159265358979323846, kLog10Of2 = 0.30102999566398119521, kLog2Of10 = 3.32192809488736234787;
+    const auto scaled = [&](uint32_t operand, double factor, uint32_t into) {
+        const uint32_t id = into != 0 ? into : mWriter.newId();
+        op(Op::FMul, {type(in.type), id, operand, splatConstant(in.type, 0, factor)});
+        return id;
+    };
+    if (name == "sincos" && in.operands.size() == 2) {
+        const uint32_t x = value(in.operands[0]);
+        ext(in.type, GlslOp::Sin, {x}, result);
+        const std::optional<ir::Layout> layout = ir::layoutOf(mModule, in.type);
+        storeValue(pointerOf(in.operands[1]), ext(in.type, GlslOp::Cos, {x}), in.type, layout ? static_cast<uint32_t>(layout->align) : 1);
+        return true;
+    }
+    if (in.operands.size() != 1) {
+        return false;
+    }
+    if (name == "sinpi" || name == "cospi") {
+        ext(in.type, name == "sinpi" ? GlslOp::Sin : GlslOp::Cos, {scaled(value(in.operands[0]), kPi, 0)}, result);
+        return true;
+    }
+    if (name == "log10") {
+        scaled(ext(in.type, GlslOp::Log2, {value(in.operands[0])}), kLog10Of2, result);
+        return true;
+    }
+    if (name == "exp10") {
+        ext(in.type, GlslOp::Exp2, {scaled(value(in.operands[0]), kLog2Of10, 0)}, result);
+        return true;
+    }
+    return false;
 }
 
 // 묶기·풀기(WI-16.003): @air.unpack.<unorm|snorm><4x8|2x16>.<v4f32|v4f16|v2f32|v2f16>(i32),
@@ -2974,6 +4448,9 @@ bool Generator::emitMath(const ir::Instruction &in, uint32_t result, const std::
         {"pow", GlslOp::Pow, 2},            {"powr", GlslOp::Pow, 2},     {"atan2", GlslOp::Atan2, 2},
         {"step", GlslOp::Step, 2},          {"clamp", GlslOp::FClamp, 3}, {"mix", GlslOp::FMix, 3},
         {"fma", GlslOp::Fma, 3},            {"smoothstep", GlslOp::SmoothStep, 3},
+        {"asin", GlslOp::Asin, 1},          {"acos", GlslOp::Acos, 1},    {"atan", GlslOp::Atan, 1},
+        {"sinh", GlslOp::Sinh, 1},          {"cosh", GlslOp::Cosh, 1},    {"tanh", GlslOp::Tanh, 1},
+        {"asinh", GlslOp::Asinh, 1},        {"acosh", GlslOp::Acosh, 1},  {"atanh", GlslOp::Atanh, 1},
     };
     const ir::Type &resultScalar = scalarOf(in.type);
     const auto requireStage = [&](ir::Stage stage) {
@@ -3022,7 +4499,7 @@ bool Generator::emitMath(const ir::Instruction &in, uint32_t result, const std::
         return emitPack(in, result);
     }
     if (resultScalar.kind == ir::TypeKind::Int) {
-        return emitIntegerMath(in, result, name);
+        return emitIntegerMath(in, result, name) || emitIntegerBits(in, result, name);
     }
     if (resultScalar.kind != ir::TypeKind::Float) {
         return false;
@@ -3051,6 +4528,13 @@ bool Generator::emitMath(const ir::Instruction &in, uint32_t result, const std::
     if (name == "saturate" && in.operands.size() == 1) {
         op(Op::ExtInst, {type(in.type), result, glsl(), static_cast<uint32_t>(GlslOp::FClamp), value(in.operands[0]),
                          splatConstant(in.type, 0, 0.0), splatConstant(in.type, 0, 1.0)});
+        return true;
+    }
+    if (emitSinCos(in, result, name)) {
+        return true;
+    }
+    if (name == "fmod" && in.operands.size() == 2) {
+        op(Op::FRem, {type(in.type), result, value(in.operands[0]), value(in.operands[1])});  // 부호는 나뉘는 수를 따른다
         return true;
     }
     for (const Entry &entry : kTable) {
@@ -3580,7 +5064,8 @@ bool Generator::emitSimd(const ir::Instruction &in, uint32_t result)
 void Generator::emitCall(const ir::Instruction &in, uint32_t index)
 {
     const uint32_t result = mResults.at(index);
-    if (in.callee.rfind("llvm.lifetime.", 0) == 0) {
+    if (in.callee.rfind("llvm.lifetime.", 0) == 0 || in.callee.rfind("llvm.assume", 0) == 0 ||
+        in.callee.rfind("llvm.experimental.noalias", 0) == 0) {
         return;  // 지역 변수의 수명 표시는 SPIR-V에 대응이 없고 의미에 영향이 없다(WI-17.002)
     }
     if (in.callee.rfind("air.convert.", 0) == 0) {
@@ -3610,36 +5095,11 @@ void Generator::emitCall(const ir::Instruction &in, uint32_t index)
         emitDepthRead(in, index);
         return;
     }
-    if (startsWith("air.sample_texture_2d.")) {
-        emitSample(in, index, Dim::Dim2D, false);
+    if (emitTexture(in, index)) {
         return;
     }
-    if (startsWith("air.sample_texture_1d.")) {
-        emitSample(in, index, Dim::Dim1D, false);
-        return;
-    }
-    if (startsWith("air.sample_texture_3d.")) {
-        // 3D 텍스처(QuartzCore 3D LUT, WI-17.003): 인자 배치는 2D와 같다(좌표 float3, 오프셋 int3)
-        emitSample(in, index, Dim::Dim3D, false);
-        return;
-    }
-    if (startsWith("air.sample_texture_1d_array.")) {
-        emitSample(in, index, Dim::Dim1D, true);
-        return;
-    }
-    if (startsWith("air.read_texture_2d.")) {
-        emitTextureRead(in, index);
-        return;
-    }
-    if (startsWith("air.write_texture_2d.")) {
-        emitTextureWrite(in);
-        return;
-    }
-    for (const char *query : {"get_width", "get_height", "get_num_mip_levels"}) {
-        if (in.callee == std::string("air.") + query + "_texture_2d") {
-            emitTextureQuery(in, result, query);
-            return;
-        }
+    if (startsWith("air.get_null_texture_") || startsWith("air.get_null_depth_")) {
+        return;  // 값이 없다. 쓰는 곳이 뿌리 없는 포인터(null)로 본다
     }
     if (in.callee == "air.get_read_sampler") {
         // v28 읽기 형식의 샘플러 포인터(WI-28.008). 값을 만들지 않고, 읽기 호출이 인자로 받을 때 확인하고 뺀다.
@@ -3657,6 +5117,24 @@ void Generator::emitCall(const ir::Instruction &in, uint32_t index)
         mCapabilities.insert(Capability::DemoteToHelperInvocation);
         mDemote = true;
         return;
+    }
+    if (startsWith("llvm.memset.")) {
+        emitMemorySet(in);
+        return;
+    }
+    if (startsWith("llvm.memcpy.") || startsWith("llvm.memmove.")) {
+        emitMemoryCopy(in);
+        return;
+    }
+    if (startsWith("llvm.")) {
+        const std::string name = in.callee.substr(5, in.callee.find('.', 5) - 5);
+        if (emitIntegerMath(in, result, name) || emitIntegerBits(in, result, name)) {
+            return;
+        }
+        static const std::set<std::string> kFloat = {"fabs", "floor", "ceil", "trunc", "sqrt", "fma"};  // AIR 이름과 뜻이 같은 것
+        if (kFloat.count(name) != 0 && emitMath(in, result, name)) {
+            return;
+        }
     }
     if (in.callee.rfind("air.", 0) == 0) {
         std::string name = in.callee.substr(4);
@@ -3712,6 +5190,10 @@ std::vector<uint32_t> Generator::run()
         u32.kind = ir::TypeKind::Int;
         u32.bits = 32;
         mUint = mModule.internType(u32);
+        u32.bits = 16;
+        mUshort = mModule.internType(u32);
+        u32.bits = 8;
+        mUchar = mModule.internType(u32);
         ir::Type v;
         v.kind = ir::TypeKind::Vector;
         v.element = mUint;
@@ -3737,7 +5219,8 @@ std::vector<uint32_t> Generator::run()
     for (size_t i = 0; i < mFunction.instructions.size(); ++i) {
         const ir::TypeKind kind = irType(mFunction.instructions[i].type).kind;
         // 포인터 값은 SPIR-V 값이 없다(기준 메모리 + 바이트 오프셋으로 따로 추적).
-        if (kind != ir::TypeKind::Void && kind != ir::TypeKind::Pointer) {
+        if (kind != ir::TypeKind::Void && kind != ir::TypeKind::Pointer &&
+            !(mFunction.instructions[i].opcode == ir::Opcode::InsertValue && containsPointer(mFunction.instructions[i].type))) {
             mResults[i] = mWriter.newId();
         }
     }
@@ -3752,7 +5235,10 @@ std::vector<uint32_t> Generator::run()
         mVaryings = *mOptions.varyings;
     }
     setupArguments();
+    collectLocalPointers();
+    findSharedLocals();
     setupLocalVariables();
+    reservePhiOffsets();
     if (graphics()) {
         setupOutputs();
     }
@@ -3800,6 +5286,9 @@ std::vector<uint32_t> Generator::run()
                       kDefaultLocalSize});
     } else if (model == ExecutionModel::Fragment) {
         mWriter.emit(Section::ExecutionModes, Op::ExecutionMode, {mainFunction, static_cast<uint32_t>(ExecutionMode::OriginUpperLeft)});
+        if (mDepthOutput) {
+            mWriter.emit(Section::ExecutionModes, Op::ExecutionMode, {mainFunction, static_cast<uint32_t>(ExecutionMode::DepthReplacing)});
+        }
     }
     mWriter.emitWithString(Section::DebugNames, Op::Name, {mainFunction}, mFunction.name);
     return mWriter.finish();
@@ -3821,10 +5310,12 @@ GenerateResult generate(const ir::Module &module, const GenerateOptions &options
         result.words = generator.run();
         result.bufferMask = generator.bufferMask();
         result.threadgroupMask = generator.threadgroupMask();
+        result.optionalBufferMask = generator.optionalBufferMask();
         result.varyings = generator.varyings();
         result.vertexInputMask = generator.vertexInputMask();
         result.renderTargetMask = generator.renderTargetMask();
         result.bindings = generator.bindings();
+        result.usesGridConstants = generator.usesGridConstants();
         result.status = GenerateStatus::Ok;
     } catch (const GenerateError &error) {
         result.status = error.status;

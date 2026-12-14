@@ -174,6 +174,12 @@ static BOOL rangeFits(NSUInteger offset, NSUInteger size, NSUInteger length)
     [_owner encoderEnded];
 }
 
+// 검증 레이어가 묻는다(WI-29.011). 명령 버퍼가 인코더의 주인이고, 끝난 인코더는 nil이다(레이어가 이것으로 인코딩이 끝났는지 본다).
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    return _ended ? nil : (id<MTLCommandBuffer>)_owner;
+}
+
 - (id<MTLDevice>)device
 {
     return _device;
@@ -203,9 +209,11 @@ static BOOL rangeFits(NSUInteger offset, NSUInteger size, NSUInteger length)
 
 #pragma mark 지원하지 않는 명령 (카운터, 간접 명령 버퍼)
 
-- (void)logUnsupported:(const char *)command
+// 무시하면 결과가 틀린 채 성공으로 보이므로 명령 버퍼를 오류로 끝낸다(WI-29.009).
+- (void)failUnsupported:(const char *)command
 {
-    os_log_error(VVMetalLog(), "blit: %{public}s is not supported and was not recorded", command);
+    os_log_error(VVMetalLog(), "blit: %{public}s is not supported", command);
+    [_owner encoderFailed:[NSString stringWithFormat:@"%s is not supported", command]];
 }
 
 // 버퍼는 coherent 메모리라 Managed 동기화가 필요 없다. 텍스처는 아래 synchronizeTexture와 같다.
@@ -586,6 +594,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
         format.aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
         os_log_error(VVMetalLog(), "blit: generateMipmapsForTexture for format %d is not supported (graphics queue %d)", format.format,
                      vulkan.supportsGraphics);
+        [_owner encoderFailed:@"generateMipmapsForTexture is not supported for this pixel format"];
         return;
     }
     if (![target useInRecording:_recording write:YES]) {
@@ -625,7 +634,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
 
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
 {
-    [self logUnsupported:"resetCommandsInBuffer"];
+    [self failUnsupported:"resetCommandsInBuffer"];
 }
 
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
@@ -633,7 +642,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
                       destination:(id<MTLIndirectCommandBuffer>)destination
                  destinationIndex:(NSUInteger)destinationIndex
 {
-    [self logUnsupported:"copyIndirectCommandBuffer"];
+    [self failUnsupported:"copyIndirectCommandBuffer"];
 }
 
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range
@@ -644,7 +653,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier
 {
-    [self logUnsupported:"sampleCountersInBuffer"];
+    [self failUnsupported:"sampleCountersInBuffer"];
 }
 
 - (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -652,7 +661,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
       destinationBuffer:(id<MTLBuffer>)destinationBuffer
       destinationOffset:(NSUInteger)destinationOffset
 {
-    [self logUnsupported:"resolveCounters"];
+    [self failUnsupported:"resolveCounters"];
 }
 
 // macOS 26 SDK에서 추가된 요구 메서드. 대상 macOS 15에서는 불리지 않는다.
@@ -663,7 +672,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions API_AVAILABLE(macos(26.0))
 {
-    [self logUnsupported:"copyFromTensor"];
+    [self failUnsupported:"copyFromTensor"];
 }
 
 // 명령 사이와 명령 버퍼 사이에 항상 장벽을 넣으므로(VVMetalRecording) 추가 장벽이 필요 없다.

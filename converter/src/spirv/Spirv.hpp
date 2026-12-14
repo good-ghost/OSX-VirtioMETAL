@@ -68,6 +68,7 @@ enum class Op : uint16_t {
     ImageSampleDrefImplicitLod = 89,
     ImageSampleDrefExplicitLod = 90,
     ImageFetch = 95,
+    ImageGather = 96,
     ImageRead = 98,
     ImageWrite = 99,
     ImageQuerySizeLod = 103,
@@ -95,6 +96,8 @@ enum class Op : uint16_t {
     SRem = 138,
     FRem = 140,
     Dot = 148,
+    UMulExtended = 151,
+    SMulExtended = 152,
     Any = 154,
     All = 155,
     IsNan = 156,
@@ -133,10 +136,13 @@ enum class Op : uint16_t {
     BitwiseXor = 198,
     BitwiseAnd = 199,
     Not = 200,
+    BitReverse = 204,
+    BitCount = 205,
     DPdx = 207,
     DPdy = 208,
     Fwidth = 209,
     ControlBarrier = 224,
+    MemoryBarrier = 225,
     AtomicLoad = 227,
     AtomicStore = 228,
     AtomicExchange = 229,
@@ -196,6 +202,15 @@ enum class GlslOp : uint32_t {
     Sin = 13,
     Cos = 14,
     Tan = 15,
+    Asin = 16,
+    Acos = 17,
+    Atan = 18,
+    Sinh = 19,
+    Cosh = 20,
+    Tanh = 21,
+    Asinh = 22,
+    Acosh = 23,
+    Atanh = 24,
     Atan2 = 25,
     Pow = 26,
     Exp = 27,
@@ -225,6 +240,8 @@ enum class GlslOp : uint32_t {
     Step = 48,
     SmoothStep = 49,
     Fma = 50,
+    FindILsb = 73,
+    FindUMsb = 75,
 };
 
 // §3.31 Capability
@@ -278,6 +295,7 @@ enum class ExecutionModel : uint32_t {
     GLCompute = 5,
 };
 enum class ExecutionMode : uint32_t {
+    DepthReplacing = 12,  // 조각 함수의 [[depth]] 출력(WI-29.010b)
     OriginUpperLeft = 7,  // Vulkan 조각 셰이더의 필수 모드(Metal [[position]]도 왼쪽 위가 원점)
     LocalSize = 17,
 };
@@ -291,7 +309,9 @@ enum class StorageClass : uint32_t {
     Input = 1,
     Output = 3,
     Workgroup = 4,
+    Private = 6,   // 셰이더 안의 상수 배열(WI-29.010b)
     Function = 7,  // 지역 변수(WI-17.002)
+    PushConstant = 9,  // 격자 크기(WI-29.010)
     StorageBuffer = 12,
 };
 
@@ -321,6 +341,7 @@ enum class BuiltIn : uint32_t {
     FragCoord = 15,
     PointCoord = 16,
     FrontFacing = 17,
+    FragDepth = 22,
     NumWorkgroups = 24,
     WorkgroupSize = 25,
     WorkgroupId = 26,
@@ -350,5 +371,6 @@ inline constexpr uint32_t kSemanticsRelaxed = 0x0;
 inline constexpr uint32_t kSemanticsAcquireRelease = 0x8;
 inline constexpr uint32_t kSemanticsUniformMemory = 0x40;
 inline constexpr uint32_t kSemanticsWorkgroupMemory = 0x100;
+inline constexpr uint32_t kSemanticsImageMemory = 0x800;
 
 }  // namespace vvair2spv::spv

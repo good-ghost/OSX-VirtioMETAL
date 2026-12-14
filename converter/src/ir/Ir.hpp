@@ -50,6 +50,9 @@ struct Constant {
     std::vector<uint32_t> elements;    // Aggregate: 원소 상수 번호, Global: 초기값 상수 번호(있으면 하나)
     std::string text;                  // Unsupported: LLVM 상수 문자열, Global: 전역 변수 이름
     uint32_t addressSpace = 0;         // Global
+    // Global: 상수 식(전역 변수 + intBits 바이트)이면 그 전역 변수의 상수 번호(WI-29.010b)
+    static constexpr uint32_t kItself = 0xFFFFFFFFu;
+    uint32_t baseGlobal = kItself;
     TypeId valueType = 0;              // Global: 전역 변수가 담는 형식(threadgroup 전역 변수의 크기, WI-27.002)
 };
 
@@ -121,6 +124,8 @@ enum class ArgumentRole {
     ThreadgroupPositionInGrid,
     ThreadIndexInThreadgroup,  // air.thread_index_in_threadgroup (WI-16.003)
     ThreadgroupsPerGrid,       // air.threadgroups_per_grid (WI-16.003)
+    ThreadsPerGrid,                // air.threads_per_grid (WI-29.010)
+    DispatchThreadsPerThreadgroup,  // air.dispatch_threads_per_threadgroup: 가장자리에서도 dispatch가 정한 크기 (WI-29.010)
     // SIMD 그룹·quad(WI-27.003): uint 또는 ushort
     ThreadIndexInSimdgroup,        // air.thread_index_in_simdgroup
     SimdgroupIndexInThreadgroup,   // air.simdgroup_index_in_threadgroup
@@ -155,7 +160,20 @@ enum class Access { None, Read, Write, ReadWrite };
 // 텍스처 인자의 접근 한정자(air.sample, air.read, air.write, air.read_write)
 enum class TextureAccess { Sample, Read, Write, ReadWrite };
 
+// 버퍼가 가리키는 구조체의 필드(air.struct_type_info, WI-29.010). 중첩은 parent로 나타낸다.
+struct StructMember {
+    static constexpr uint32_t kTopLevel = 0;
+    std::string name;
+    std::string typeName;      // "float4", "packed_float3", 구조체 이름 등
+    uint32_t offset = 0;       // 바깥 구조체(원소)의 시작부터
+    uint32_t size = 0;         // 배열이면 원소 하나의 간격
+    uint32_t arrayLength = 0;  // 0이면 배열이 아님
+    uint32_t parent = kTopLevel;  // 바깥 필드의 (목록 번호 + 1), 맨 위면 0
+    bool isStruct = false;     // 안쪽 필드가 이어진다
+};
+
 struct Argument {
+    std::vector<StructMember> members;  // 구조체를 가리키는 버퍼 인자
     std::string name;            // air.arg_name
     TypeId type = 0;
     ArgumentRole role = ArgumentRole::Other;
@@ -180,6 +198,7 @@ enum class OutputRole {
     VertexOutput,  // air.vertex_output: varying 이름으로 조각 입력과 이어짐
     RenderTarget,  // air.render_target n, index: 색 첨부 n(index는 이중 소스 혼합 번호)
     PointSize,     // air.point_size (정점, WI-16.003)
+    Depth,         // air.depth (조각, WI-29.010b). 비교 방향(any·greater·less)은 힌트라 쓰지 않는다
     Other,         // 그 밖(깊이, 점 크기 등). attribute에 이름을 남김
 };
 

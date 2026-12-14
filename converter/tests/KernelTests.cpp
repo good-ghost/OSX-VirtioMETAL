@@ -112,7 +112,8 @@ VV_TEST(add_arrays_interface)
     }
     const Inspection i = inspect(words);
     VV_CHECK((i.bindings == std::set<uint32_t>{0, 1, 2, 3}));
-    VV_CHECK(i.builtIns.count(kGlobalId) == 1);
+    // 격자를 조각으로 나눌 수 있게 WorkgroupId와 LocalInvocationId로 구한다(WI-29.010)
+    VV_CHECK(i.builtIns.count(kGlobalId) == 0 && i.builtIns.count(kGroupId) == 1 && i.builtIns.count(kLocalId) == 1);
     VV_CHECK_EQ(count(i, Op::SelectionMerge), 1);
     VV_CHECK(count(i, Op::Load) >= 4);  // count, a[i], b[i], 내장 변수
     VV_CHECK_EQ(count(i, Op::Store), 1);

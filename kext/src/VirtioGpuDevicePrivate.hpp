@@ -31,8 +31,6 @@ static_assert(sizeof(vv::virtio::gpu::RespEdid) <= kCommandBufferBytes - kRespon
 // 렌더 슬롯의 버퍼 (WI-7.005): 앞 한 page는 화면 슬롯과 같은 요청·응답, 그 뒤가 제출 명령 본문이다.
 inline constexpr uint32_t kMaxRenderSubmitBytes = 64 * 1024;
 inline constexpr uint32_t kRenderSlotBytes = kCommandBufferBytes + kMaxRenderSubmitBytes;
-// 컨텍스트 하나가 매핑할 수 있는 창의 몫 (창 크기 / 이 값).
-inline constexpr uint32_t kWindowQuotaDivisor = 2;
 // 3D를 협상했을 때의 controlq 크기. 화면 몫과 렌더 슬롯이 모두 들어간다.
 inline constexpr uint16_t kRenderControlQueueSize = 256;
 

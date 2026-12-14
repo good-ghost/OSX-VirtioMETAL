@@ -74,6 +74,42 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     "$SRC_DIR/mtlblit.m" -o "$OUT_DIR/mtlblit"
 echo "built $OUT_DIR/mtlblit"
 
+# WI-29.004: 자동 배치 MTLHeap(크기 계산, 할당 한도, 해제, 힙 자원의 렌더·복사)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlheap.m" -o "$OUT_DIR/mtlheap"
+echo "built $OUT_DIR/mtlheap"
+
+# WI-29.007: Shared 버퍼(write-combine 매핑)의 CPU 읽기 속도와 스트리밍 복사의 내용 확인 (설치한 번들로 시험)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O2 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlreadback.m" -o "$OUT_DIR/mtlreadback"
+echo "built $OUT_DIR/mtlreadback"
+
+# WI-29.007: 창을 계속 움직이는 부하(켬 조건의 창 이동 측정)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Cocoa \
+    "$SRC_DIR/winmove.m" -o "$OUT_DIR/winmove"
+echo "built $OUT_DIR/winmove"
+
+# WI-29.008: 일반 앱이 쓰는 기능의 호환성 조사(기능마다 프로세스 하나)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal -framework MetalKit -framework CoreImage -framework CoreGraphics \
+    -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
+    "$SRC_DIR/mtlcompat.m" -o "$OUT_DIR/mtlcompat"
+echo "built $OUT_DIR/mtlcompat"
+
+# WI-29.009: 이벤트·fence·간접 명령·깊이 바이어스와 오류 알림
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlevent.m" -o "$OUT_DIR/mtlevent"
+echo "built $OUT_DIR/mtlevent"
+
 # WI-11.008: 번들 상태 카운터(REQ-103)가 작업 수와 맞는지 (설치한 번들로 시험, scripts/metal-stats.sh와 함께)
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \
@@ -245,3 +281,38 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -framework Foundation -framework Metal \
     "$SRC_DIR/mtlifacedump.m" -o "$OUT_DIR/mtlifacedump"
 echo "built $OUT_DIR/mtlifacedump"
+
+# WI-29.002: 선택자를 구현한 클래스·선언한 프로토콜과 형식(새 macOS의 WindowServer가 부르는 선택자 확인)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal -framework QuartzCore \
+    "$SRC_DIR/mtlselfind.m" -o "$OUT_DIR/mtlselfind"
+echo "built $OUT_DIR/mtlselfind"
+
+# WI-29.010: 나누어떨어지지 않는 격자와 파이프라인 인자 정보(reflection)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlgrid.m" -o "$OUT_DIR/mtlgrid"
+echo "built $OUT_DIR/mtlgrid"
+
+# WI-29.010b: 변환기가 새로 받는 셰이더(포인터, 상수 배열, 배열·큐브 텍스처, 모으기, 깊이 출력)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlreach.m" -o "$OUT_DIR/mtlreach"
+echo "built $OUT_DIR/mtlreach"
+
+# WI-29.010b: MPSGraph·MPS 행렬 연산
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
+    "$SRC_DIR/mtlgraph.m" -o "$OUT_DIR/mtlgraph"
+echo "built $OUT_DIR/mtlgraph"
+
+# WI-29.004b: 효과가 있는 창을 하나씩 띄워 WindowServer가 견디는지 보는 도구(자동 회귀에는 넣지 않음)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework AppKit -framework CoreImage -framework QuartzCore \
+    "$SRC_DIR/wslayers.m" -o "$OUT_DIR/wslayers"
+echo "built $OUT_DIR/wslayers"

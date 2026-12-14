@@ -6,6 +6,7 @@
 #import "VVMetalComputeEncoder.h"
 
 #import "VVMetalComputePipeline.h"
+#import "VVMetalGridSplit.h"
 #import "VVMetalPolicy.h"
 #import "VVMetalState.h"
 #import "VVMetalTexture.h"
@@ -347,6 +348,9 @@ static const NSUInteger kMinUploadAlignment = 16;
         if ((_pipeline.bufferMask & (1u << slot)) == 0) {
             continue;
         }
+        if (_buffers[slot] == nil && [_pipeline substituteForBuffer:slot] != nil) {
+            continue;  // 비워 둘 수 있는 인자(WI-29.010b)
+        }
         if (_buffers[slot] == nil) {
             return [NSString stringWithFormat:@"buffer %u is not set", slot];
         }
@@ -363,6 +367,35 @@ static const NSUInteger kMinUploadAlignment = 16;
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+    [self dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup threads:NULL indirect:nil offset:0];
+}
+
+// threadgroup 수를 GPU가 버퍼에서 읽는다(WI-29.009). MTLDispatchThreadgroupsIndirectArguments와 VkDispatchIndirectCommand는 같은 배치다.
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+    static const NSUInteger kIndirectAlignment = 4;
+    _Static_assert(sizeof(MTLDispatchThreadgroupsIndirectArguments) == sizeof(VkDispatchIndirectCommand), "indirect dispatch layout");
+    if (![(id)indirectBuffer isKindOfClass:[VVMetalBuffer class]] || indirectBufferOffset % kIndirectAlignment != 0 ||
+        indirectBufferOffset > indirectBuffer.length ||
+        sizeof(VkDispatchIndirectCommand) > indirectBuffer.length - indirectBufferOffset) {
+        [self fail:[NSString stringWithFormat:@"indirect dispatch buffer missing, unaligned or out of range (offset %lu)",
+                                              (unsigned long)indirectBufferOffset]];
+        return;
+    }
+    // 수는 알 수 없으므로 1로 두고 threadgroup 크기만 확인한다
+    [self dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:threadsPerThreadgroup threads:NULL
+                      indirect:(VVMetalBuffer *)indirectBuffer offset:indirectBufferOffset];
+}
+
+// threads는 나누어떨어지지 않는 격자의 스레드 수(dispatchThreads:, WI-29.010)이고 다른 경우는 NULL이다.
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+                     threads:(const uint32_t *_Nullable)threads
+                    indirect:(nullable VVMetalBuffer *)indirect
+                      offset:(NSUInteger)indirectOffset
 {
     if (![self canRecord:"dispatchThreadgroups"]) {
         return;
@@ -381,10 +414,20 @@ static const NSUInteger kMinUploadAlignment = 16;
     if (threadgroupsPerGrid.width == 0 || threadgroupsPerGrid.height == 0 || threadgroupsPerGrid.depth == 0) {
         return;  // 할 일이 없다
     }
-    VkPipeline pipeline = [_pipeline pipelineForThreadgroupSize:threadsPerThreadgroup threadgroupWords:words];
-    if (pipeline == VK_NULL_HANDLE) {
-        [self fail:@"no Vulkan pipeline for this threadgroup size"];
-        return;
+    const uint32_t size[3] = {(uint32_t)threadsPerThreadgroup.width, (uint32_t)threadsPerThreadgroup.height,
+                              (uint32_t)threadsPerThreadgroup.depth};
+    VVGridPart parts[kVVGridMaxParts] = {
+        {{0, 0, 0},
+         {(uint32_t)threadgroupsPerGrid.width, (uint32_t)threadgroupsPerGrid.height, (uint32_t)threadgroupsPerGrid.depth},
+         {size[0], size[1], size[2]}}};
+    const uint32_t partCount = threads != NULL ? VVSplitGrid(threads, size, parts) : 1;
+    VkPipeline pipelines[kVVGridMaxParts];
+    for (uint32_t i = 0; i < partCount; i++) {
+        pipelines[i] = [_pipeline pipelineForThreadgroupSize:parts[i].size nominalSize:size threadgroupWords:words];
+        if (pipelines[i] == VK_NULL_HANDLE) {
+            [self fail:@"no Vulkan pipeline for this threadgroup size"];
+            return;
+        }
     }
     if (_arena == nil) {
         _arena = [[VVMetalDescriptorArena alloc] initWithVulkan:_vulkan];
@@ -402,7 +445,9 @@ static const NSUInteger kMinUploadAlignment = 16;
         if ((_pipeline.bufferMask & (1u << slot)) == 0) {
             continue;
         }
-        infos[writeCount] = (VkDescriptorBufferInfo){.buffer = _buffers[slot].vkBuffer, .offset = _offsets[slot], .range = VK_WHOLE_SIZE};
+        VVMetalBuffer *buffer = _buffers[slot] ?: [_pipeline substituteForBuffer:slot];
+        infos[writeCount] = (VkDescriptorBufferInfo){
+            .buffer = buffer.vkBuffer, .offset = _buffers[slot] != nil ? _offsets[slot] : 0, .range = VK_WHOLE_SIZE};
         writes[writeCount] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set,
@@ -412,7 +457,7 @@ static const NSUInteger kMinUploadAlignment = 16;
             .pBufferInfo = &infos[writeCount],
         };
         writeCount++;
-        [_recording retainObject:_buffers[slot]];
+        [_recording retainObject:buffer];
     }
     _updateDescriptorSets(_vulkan.device, writeCount, writes, 0, NULL);
 #ifdef VV_DEBUG
@@ -424,10 +469,34 @@ static const NSUInteger kMinUploadAlignment = 16;
         return;
     }
     const VkCommandBuffer commandBuffer = _recording.commandBuffer;
-    _bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     _bindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline.pipelineLayout, 0, 1, &set, 0, NULL);
-    _dispatch(commandBuffer, (uint32_t)threadgroupsPerGrid.width, (uint32_t)threadgroupsPerGrid.height,
-              (uint32_t)threadgroupsPerGrid.depth);
+    if (_pipeline.usesGridConstants) {
+        VVMetalGridConstants constants = {{0}, {0}};
+        for (uint32_t axis = 0; threads != NULL && axis < 3; axis++) {
+            constants.threads[axis] = threads[axis];
+            constants.threadgroups[axis] = (threads[axis] + size[axis] - 1) / size[axis];
+        }
+        ((PFN_vkCmdPushConstants)[_recording deviceProcAddr:"vkCmdPushConstants"])(
+            commandBuffer, _pipeline.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof constants, &constants);
+    }
+    _bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[0]);
+    if (indirect != nil) {
+        [_recording retainObject:indirect];
+        ((PFN_vkCmdDispatchIndirect)[_recording deviceProcAddr:"vkCmdDispatchIndirect"])(commandBuffer, indirect.vkBuffer, indirectOffset);
+    }
+    // 조각들은 한 dispatch이므로 사이에 장벽을 넣지 않는다. 크기가 dispatch의 것과 같은 조각은 처음(위치 0)뿐이다.
+    for (uint32_t i = 0; indirect == nil && i < partCount; i++) {
+        const VVGridPart *part = &parts[i];
+        if (i > 0) {
+            _bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[i]);
+        }
+        if (memcmp(part->size, size, sizeof size) == 0) {
+            _dispatch(commandBuffer, part->groups[0], part->groups[1], part->groups[2]);
+        } else {
+            ((PFN_vkCmdDispatchBase)[_recording deviceProcAddr:"vkCmdDispatchBase"])(commandBuffer, part->base[0], part->base[1], part->base[2],
+                                                                                    part->groups[0], part->groups[1], part->groups[2]);
+        }
+    }
     [_recording retainObject:_pipeline];
     [_recording barrierAfterCommand];
 }
@@ -453,6 +522,9 @@ static const NSUInteger kMinUploadAlignment = 16;
             if (sampler == nil) {
                 return [NSString stringWithFormat:@"sampler %u is not set", b.index];
             }
+            if (b.needsNormalizedCoordinates && sampler.usesPixelCoordinates) {
+                return [NSString stringWithFormat:@"sampler %u uses pixel coordinates with a non-constant texel offset", b.index];
+            }
             [_recording retainObject:sampler];
             infos[i] = (VkDescriptorImageInfo){sampler.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -477,9 +549,7 @@ static const NSUInteger kMinUploadAlignment = 16;
     return nil;
 }
 
-// 격자가 threadgroup 크기로 나누어떨어질 때만 지원한다. 나누어떨어지지 않는 격자(non-uniform threadgroup)는 마지막
-// threadgroup의 스레드 수가 줄어야 하는데, 변환한 셰이더에는 그 정보를 줄 방법이 없다. 이 장치는 그 기능이 있는 GPU
-// family를 지원한다고 답하지 않는다(supportsFamily: NO, METAL-DESIGN §3.2).
+// 격자가 threadgroup 크기로 나누어떨어지지 않으면 안쪽과 가장자리를 크기가 다른 조각으로 나눠 실행한다(WI-29.010, VVMetalGridSplit.h).
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
     if (![self canRecord:"dispatchThreads"]) {
@@ -489,18 +559,21 @@ static const NSUInteger kMinUploadAlignment = 16;
         [self fail:@"dispatchThreads with an empty threadgroup"];
         return;
     }
-    if (threadsPerGrid.width % threadsPerThreadgroup.width != 0 || threadsPerGrid.height % threadsPerThreadgroup.height != 0 ||
-        threadsPerGrid.depth % threadsPerThreadgroup.depth != 0) {
-        [self fail:[NSString stringWithFormat:@"dispatchThreads grid %lux%lux%lu is not a multiple of the threadgroup "
-                                              @"(non-uniform threadgroups are not supported)",
-                                              (unsigned long)threadsPerGrid.width, (unsigned long)threadsPerGrid.height,
-                                              (unsigned long)threadsPerGrid.depth]];
+    if (threadsPerGrid.width > UINT32_MAX || threadsPerGrid.height > UINT32_MAX || threadsPerGrid.depth > UINT32_MAX) {
+        [self fail:@"dispatchThreads grid is too large"];
         return;
     }
-    [self dispatchThreadgroups:MTLSizeMake(threadsPerGrid.width / threadsPerThreadgroup.width,
-                                           threadsPerGrid.height / threadsPerThreadgroup.height,
-                                           threadsPerGrid.depth / threadsPerThreadgroup.depth)
-         threadsPerThreadgroup:threadsPerThreadgroup];
+    const uint32_t threads[3] = {(uint32_t)threadsPerGrid.width, (uint32_t)threadsPerGrid.height, (uint32_t)threadsPerGrid.depth};
+    const MTLSize groups = MTLSizeMake(threadsPerGrid.width / threadsPerThreadgroup.width, threadsPerGrid.height / threadsPerThreadgroup.height,
+                                       threadsPerGrid.depth / threadsPerThreadgroup.depth);
+    const MTLSize rest = MTLSizeMake(threadsPerGrid.width % threadsPerThreadgroup.width, threadsPerGrid.height % threadsPerThreadgroup.height,
+                                     threadsPerGrid.depth % threadsPerThreadgroup.depth);
+    const BOOL uneven = rest.width != 0 || rest.height != 0 || rest.depth != 0;
+    [self dispatchThreadgroups:MTLSizeMake(groups.width + (rest.width != 0), groups.height + (rest.height != 0), groups.depth + (rest.depth != 0))
+         threadsPerThreadgroup:threadsPerThreadgroup
+                       threads:uneven ? threads : NULL
+                      indirect:nil
+                        offset:0];
 }
 
 - (MTLDispatchType)dispatchType
@@ -520,6 +593,12 @@ static const NSUInteger kMinUploadAlignment = 16;
     // 임시 버퍼가 바로 풀에 돌아오게 한다(WI-28.003, METAL-ANALYSIS MA-119). 이 뒤의 기록 메서드는 canRecord에서 막힌다.
     _recording = nil;
     [_owner encoderEnded];
+}
+
+// 검증 레이어가 묻는다(WI-29.011). 명령 버퍼가 인코더의 주인이고, 끝난 인코더는 nil이다(레이어가 이것으로 인코딩이 끝났는지 본다).
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    return _ended ? nil : (id<MTLCommandBuffer>)_owner;
 }
 
 - (id<MTLDevice>)device
@@ -711,13 +790,6 @@ static const NSUInteger kMinUploadAlignment = 16;
 - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
     [self unsupported:"setStageInRegionWithIndirectBuffer"];
-}
-
-- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
-                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
-                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
-{
-    [self unsupported:"dispatchThreadgroupsWithIndirectBuffer"];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange

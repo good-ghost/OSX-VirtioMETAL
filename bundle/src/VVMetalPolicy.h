@@ -21,6 +21,8 @@ BOOL VVMetalObservationRequested(void);
 
 // 이 프로세스를 WindowServer로 허용했는지(WI-14.008). 그렇다면 Venus 연결을 가속기 서비스로 연다.
 BOOL VVMetalAllowedAsWindowServer(void);
+// 이 프로세스가 매핑할 수 있는 호스트 창(바이트). 커널 서비스 속성에서 처음 한 번 읽는다(WI-29.006). 장치를 허용한 뒤에 부른다.
+uint64_t VVMetalWindowQuota(void);
 
 #ifdef VV_DEBUG
 // 디버그 빌드 시험용: VVMETAL_TEST_INIT_FAIL=1이면 -initWithAcceleratorPort:가 실패 경로를 탄다(MU-16).

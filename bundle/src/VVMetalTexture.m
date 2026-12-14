@@ -10,12 +10,15 @@
 //   쓴 내용은 그 명령 버퍼에 보이지 않고, (2) 명령 버퍼 실행 중 CPU가 IOSurface에 쓴 내용은 되돌리기가 덮어쓴다.
 #import "VVMetalTexture.h"
 
+#import <objc/runtime.h>
+
 #import <os/lock.h>
 
 #import "VVMetalBlitEncoder.h"
 #import "VVMetalBuffer.h"
 #import "VVMetalPolicy.h"
 #import "VVMetalStaging.h"
+#import "VVMetalStreamCopy.h"
 #import "VVMetalStats.h"
 #import "VVMetalTrace.h"
 
@@ -402,7 +405,7 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
         for (NSUInteger y = 0; y < region.size.height; y++) {
             uint8_t *line = base + (region.origin.y + y) * _backingRowBytes + region.origin.x * _formatInfo.bytesPerPixel;
             uint8_t *userLine = (uint8_t *)bytes + y * bytesPerRow;
-            memcpy(write ? line : userLine, write ? userLine : line, rowBytes);
+            VVMetalStreamCopy(write ? line : userLine, write ? userLine : line, rowBytes);
         }
         if (write) {
             // NoCopy 흉내 버퍼면 사용자 메모리에 쓴 것을 복사본에도 반영한다
@@ -484,17 +487,17 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
         return [self recordBufferUploadInto:recording];
     }
     PFN_vkCmdCopyBufferToImage copy = (PFN_vkCmdCopyBufferToImage)[recording deviceProcAddr:"vkCmdCopyBufferToImage"];
-    VVMetalStagingLease *lease = [[internalOf(_device) vvStagingPool] leaseWithLength:[self surfaceCopyLength]];
-    if (copy == NULL || lease == nil) {
+    if (copy == NULL) {
         os_log_error(VVMetalLog(), "texture: IOSurface upload not recorded");
         return nil;
     }
     // 앞 명령 버퍼의 쓰기가 아직 IOSurface로 되돌려지지 않았으면 이미지가 더 새롭다. 올리면 앞 결과를 지우므로(MA-77) 이미지를
-    // 그대로 쓴다. 한 장치의 명령 버퍼는 한 Vulkan 큐에 커밋 순서로 제출되므로 GPU에서도 앞 쓰기 뒤에 실행된다. 임시 버퍼는
-    // 이 기록이 쓰면 되돌리기에 쓴다.
+    // 그대로 쓴다. 한 장치의 명령 버퍼는 한 Vulkan 큐에 커밋 순서로 제출되므로 GPU에서도 앞 쓰기 뒤에 실행된다. 올릴 것이
+    // 없으면 임시 버퍼를 빌리지 않는다. 읽기만 하는 기록이 화면 크기 버퍼를 GPU 완료까지 잡아 커널의 창 몫을 채웠다(WI-29.006,
+    // MA-131). 이 기록이 나중에 쓰면 vvDownloadStateFromUpload:이 빌린다.
     if (_pendingWrites > 0) {
         VVMetalCountSurfaceEvent(VVMetalSurfaceSkippedUpload);
-        return lease;
+        return [NSNull null];
     }
     // 앞에서 맞춘 뒤 IOSurface가 바뀌지 않았으면(seed 그대로) 이미지가 이미 같은 내용이다(WI-26.005).
     os_unfair_lock_lock(&_seedLock);
@@ -502,7 +505,12 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
     os_unfair_lock_unlock(&_seedLock);
     if (unchanged) {
         VVMetalCountSurfaceEvent(VVMetalSurfaceUnchangedUpload);
-        return lease;
+        return [NSNull null];
+    }
+    VVMetalStagingLease *lease = [[internalOf(_device) vvStagingPool] leaseWithLength:[self surfaceCopyLength]];
+    if (lease == nil) {
+        os_log_error(VVMetalLog(), "texture: IOSurface upload not recorded");
+        return nil;
     }
     const uint64_t started = VVMetalMeasureNow();
     if (started != 0 && pendingDownloads(_iosurface, 0) > 0) {
@@ -514,7 +522,7 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
         os_log_error(VVMetalLog(), "texture: IOSurfaceLock 0x%x, upload not recorded", locked);
         return nil;
     }
-    memcpy(lease.contents, [self planeBaseAddress], [self surfaceCopyLength]);
+    VVMetalStreamCopy(lease.contents, [self planeBaseAddress], [self surfaceCopyLength]);
     IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
     // 기록한 복사가 GPU에서 실행되면 이미지는 이 seed의 내용이다. 앞선 GPU 쓰기는 없으므로(_pendingWrites 0) 바로 기록한다.
     os_unfair_lock_lock(&_seedLock);
@@ -527,6 +535,18 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
     const VkBufferImageCopy region = [self surfaceCopyRegion];
     copy(recording.commandBuffer, lease.buffer.vkBuffer, _image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     [recording barrierAfterCommand];
+    return lease;
+}
+
+- (id)vvDownloadStateFromUpload:(id)state
+{
+    if (state != [NSNull null]) {
+        return state;
+    }
+    VVMetalStagingLease *lease = [[internalOf(_device) vvStagingPool] leaseWithLength:[self surfaceCopyLength]];
+    if (lease == nil) {
+        os_log_error(VVMetalLog(), "texture: no staging buffer for the IOSurface download");
+    }
     return lease;
 }
 
@@ -582,7 +602,7 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
         [self endWrite];
         return;
     }
-    memcpy([self planeBaseAddress], lease.contents, [self surfaceCopyLength]);
+    VVMetalStreamCopy([self planeBaseAddress], lease.contents, [self surfaceCopyLength]);
 #ifdef VV_DEBUG
     if (_plane == 0) {
         VVMetalTraceDumpSurface(IOSurfaceGetID(_iosurface), [self planeBaseAddress], IOSurfaceGetWidth(_iosurface),
@@ -608,6 +628,7 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
 
 @implementation VVMetalTexture {
     id<MTLDevice> _device;
+    VVMetalHeapAllocation *_heapAllocation;  // 힙이 만든 자원이면 그 자리(해제 때 힙에 돌려줌, WI-29.004)
     VVMetalImage *_image;
     VVMetalTexture *_parent;
     MTLPixelFormat _pixelFormat;
@@ -631,6 +652,32 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
     int _responsibleProcess;
     os_unfair_lock _viewLock;
     NSMutableDictionary<NSNumber *, NSNumber *> *_views;  // 열쇠(종류·level·slice) → VkImageView
+}
+
+// 렌더 패스 서술자는 Metal 검증이 켜져 있으면 텍스처가 내부 프로토콜 MTLTextureImplementation을 따르는지 확인한다(WI-29.011, MA-138).
+// SDK에 없는 프로토콜이라 실행 중에 붙인다. 없는 macOS 버전에서는 아무 일도 하지 않는다.
++ (void)initialize
+{
+    Protocol *implementation = objc_getProtocol("MTLTextureImplementation");
+    if (self == [VVMetalTexture class] && implementation != nil) {
+        class_addProtocol(self, implementation);
+    }
+}
+
+// sparse 텍스처는 없다(검증 레이어가 묻는다)
+- (BOOL)isSparse
+{
+    return NO;
+}
+
+// 위 프로토콜이 요구하는 단 하나의 추가 메서드: 들여쓴 설명(검증 레이어의 오류 문구에 쓰임)
+- (NSString *)formattedDescription:(NSUInteger)indent
+{
+    NSString *padding = [@"" stringByPaddingToLength:indent withString:@" " startingAtIndex:0];
+    return [NSString stringWithFormat:@"%@%@ type %lu format %lu %lux%lux%lu levels %lu usage 0x%lx storage %lu", padding, [super description],
+                                      (unsigned long)self.textureType, (unsigned long)self.pixelFormat, (unsigned long)self.width,
+                                      (unsigned long)self.height, (unsigned long)self.depth, (unsigned long)self.mipmapLevelCount,
+                                      (unsigned long)self.usage, (unsigned long)self.storageMode];
 }
 
 static BOOL storageModeSupported(MTLStorageMode mode)
@@ -1230,8 +1277,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     if (!toImage) {
         for (NSUInteger z = 0; z < region.size.depth; z++) {
             for (NSUInteger y = 0; y < region.size.height; y++) {
-                memcpy((uint8_t *)bytes + z * bytesPerImage + y * bytesPerRow,
-                       (const uint8_t *)lease.contents + z * imageBytes + y * rowBytes, rowBytes);
+                VVMetalStreamCopy((uint8_t *)bytes + z * bytesPerImage + y * bytesPerRow,
+                                  (const uint8_t *)lease.contents + z * imageBytes + y * rowBytes, rowBytes);
             }
         }
     }
@@ -1684,7 +1731,13 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (id<MTLHeap>)heap
 {
-    return nil;
+    return _heapAllocation.heap;
+}
+
+// 힙이 만든 텍스처에 힙 자리를 알린다(WI-29.004, VVMetalHeapResource).
+- (void)vvSetHeapAllocation:(VVMetalHeapAllocation *)allocation
+{
+    _heapAllocation = allocation;
 }
 
 - (NSUInteger)heapOffset

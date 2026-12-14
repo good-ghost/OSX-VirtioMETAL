@@ -4,6 +4,8 @@
 #import <os/lock.h>
 
 #import "VVMetalPolicy.h"
+#import "VVMetalReclaim.h"
+#import "VVMetalWindowUse.h"
 
 // 가장 작은 버퍼. 작은 복사가 잦아도 버퍼 수가 늘지 않게 한다.
 static const NSUInteger kMinStagingLength = 64 * 1024;
@@ -18,7 +20,7 @@ static const NSUInteger kMaxOversize = 4;
 static const NSTimeInterval kMaxReturnWaitSeconds = 0.5;
 
 static _Atomic long gIdleStagingBuffers;
-// 이 프로세스의 풀(약한 참조). VVMetalStagingTrimAll이 돈다.
+// 이 프로세스의 풀(약한 참조). VVMetalStagingReleaseOldest가 돈다.
 static os_unfair_lock gPoolsLock = OS_UNFAIR_LOCK_INIT;
 static NSHashTable<VVMetalStagingPool *> *gPools;
 
@@ -30,19 +32,37 @@ long VVMetalIdleStagingBufferCount(void)
 @interface VVMetalStagingPool ()
 - (void)returnBuffer:(VVMetalBuffer *)buffer;
 - (void)noteReturned;
-- (NSUInteger)trimIdle;
+- (NSUInteger)releaseOldestKeeping:(NSUInteger)keepBytes;
+- (NSUInteger)releaseAtLeast:(NSUInteger)minBytes;
 @end
 
-NSUInteger VVMetalStagingTrimAll(void)
+// 쉬는 버퍼를 내놓을 때까지 풀을 돈다.
+static NSUInteger releaseFromPools(NSUInteger (^release)(VVMetalStagingPool *pool))
 {
     os_unfair_lock_lock(&gPoolsLock);
     NSArray<VVMetalStagingPool *> *pools = gPools.allObjects;
     os_unfair_lock_unlock(&gPoolsLock);
-    NSUInteger released = 0;
     for (VVMetalStagingPool *pool in pools) {
-        released += [pool trimIdle];
+        const NSUInteger released = release(pool);
+        if (released != 0) {
+            return released;
+        }
     }
-    return released;
+    return 0;
+}
+
+NSUInteger VVMetalStagingReleaseOldest(NSUInteger keepBytes)
+{
+    return releaseFromPools(^NSUInteger(VVMetalStagingPool *pool) {
+        return [pool releaseOldestKeeping:keepBytes];
+    });
+}
+
+NSUInteger VVMetalStagingRelease(NSUInteger minBytes)
+{
+    return releaseFromPools(^NSUInteger(VVMetalStagingPool *pool) {
+        return [pool releaseAtLeast:minBytes];
+    });
 }
 
 @implementation VVMetalStagingLease {
@@ -116,21 +136,39 @@ NSUInteger VVMetalStagingTrimAll(void)
     return self;
 }
 
-// 쉬는 버퍼를 모두 내놓는다. 해제(매핑 풀기·메모리 해제)는 잠금 밖에서 배열이 사라질 때 일어난다.
-- (NSUInteger)trimIdle
+- (NSUInteger)releaseOldestKeeping:(NSUInteger)keepBytes
 {
+    VVMetalBuffer *oldest = nil;
     os_unfair_lock_lock(&_lock);
-    NSArray<VVMetalBuffer *> *released = [_idle copy];
-    const NSUInteger bytes = _idleBytes;
-    [_idle removeAllObjects];
-    _idleBytes = 0;
-    gIdleStagingBuffers -= (long)released.count;
-    os_unfair_lock_unlock(&_lock);
-    if (released.count > 0) {
-        os_log(VVMetalLog(), "staging pool: released %lu idle buffers (%lu bytes) to make room", (unsigned long)released.count,
-               (unsigned long)bytes);
+    if (_idleBytes > keepBytes) {
+        oldest = _idle.firstObject;  // 뒤에 넣고 앞에서 놓는다
+        if (oldest != nil) {
+            [_idle removeObjectAtIndex:0];
+            _idleBytes -= oldest.length;
+            gIdleStagingBuffers--;
+        }
     }
-    return bytes;
+    os_unfair_lock_unlock(&_lock);
+    return oldest.length;  // oldest는 여기서 해제된다(잠금 밖)
+}
+
+- (NSUInteger)releaseAtLeast:(NSUInteger)minBytes
+{
+    VVMetalBuffer *chosen = nil;
+    os_unfair_lock_lock(&_lock);
+    for (VVMetalBuffer *buffer in _idle) {
+        if (buffer.length >= minBytes &&
+            (chosen == nil || (minBytes != 0 ? buffer.length < chosen.length : buffer.length > chosen.length))) {
+            chosen = buffer;
+        }
+    }
+    if (chosen != nil) {
+        [_idle removeObjectIdenticalTo:chosen];
+        _idleBytes -= chosen.length;
+        gIdleStagingBuffers--;
+    }
+    os_unfair_lock_unlock(&_lock);
+    return chosen.length;  // chosen은 여기서 해제된다(잠금 밖)
 }
 
 static NSUInteger roundedLength(NSUInteger length)
@@ -172,34 +210,41 @@ static NSUInteger roundedLength(NSUInteger length)
                                      bytes:NULL];
 }
 
-// 빌려준 버퍼가 하나라도 돌아오기를 최대 timeout초 기다린다. 돌아온 것이 있으면 YES, 빌려준 것이 없으면 바로 NO.
-- (BOOL)waitForReturnWithTimeout:(NSTimeInterval)timeout
+- (uint64_t)returnCount
+{
+    [_returnCondition lock];
+    const uint64_t count = _returnCount;
+    [_returnCondition unlock];
+    return count;
+}
+
+// 돌아온 버퍼 수가 *seen보다 늘기를 최대 timeout초 기다리고 *seen을 지금 값으로 바꾼다. 늘었으면 YES, 빌려준 것이 없으면 바로 NO.
+// 만들기를 시도하기 전에 센 값을 넘겨야, 만들다 실패하고 기다리기 시작하는 사이에 돌아온 버퍼를 놓치지 않는다(WI-29.006).
+- (BOOL)waitForReturnSince:(uint64_t *)seen timeout:(NSTimeInterval)timeout
 {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
     [_returnCondition lock];
-    const uint64_t start = _returnCount;
-    while (_returnCount == start && _outstanding > 0) {
+    while (_returnCount == *seen && _outstanding > 0) {
         if (![_returnCondition waitUntilDate:deadline]) {
             break;
         }
     }
-    const BOOL returned = _returnCount != start;
+    const BOOL returned = _returnCount != *seen;
+    *seen = _returnCount;
     [_returnCondition unlock];
     return returned;
 }
 
 // 만들지 못했을 때: 빌려준 버퍼가 돌아오기를 기다리고, 그 버퍼를 다시 쓰거나 쉬는 버퍼를 비운 뒤 다시 만든다. 돌아오는 버퍼가
 // 없거나 상한이 지나면 nil(WI-28.003, MA-115).
-- (nullable VVMetalBuffer *)bufferAfterReturnWithLength:(NSUInteger)length rounded:(NSUInteger)rounded
+- (nullable VVMetalBuffer *)bufferAfterReturnWithLength:(NSUInteger)length rounded:(NSUInteger)rounded since:(uint64_t)seen
 {
     NSDate *started = [NSDate date];
     NSTimeInterval remaining = kMaxReturnWaitSeconds;
-    while (remaining > 0 && [self waitForReturnWithTimeout:remaining]) {
+    while (remaining > 0 && [self waitForReturnSince:&seen timeout:remaining]) {
         VVMetalBuffer *buffer = [self takeIdleWithLength:length];
         if (buffer == nil) {
-            VVMetalStagingTrimAll();
-            VVMetalBufferPoolTrim();
-            buffer = [self createWithLength:rounded];
+            buffer = [self createWithLength:rounded];  // 막히면 쉬는 메모리를 놓고 다시 해 본다
         }
         const double waitedMs = -started.timeIntervalSinceNow * 1000.0;
         if (buffer != nil) {
@@ -217,15 +262,18 @@ static NSUInteger roundedLength(NSUInteger length)
     VVMetalBuffer *chosen = [self takeIdleWithLength:length];
     if (chosen == nil) {
         const NSUInteger rounded = roundedLength(length);
+        const uint64_t seen = [self returnCount];
         chosen = [self createWithLength:rounded];
         if (chosen == nil) {
-            chosen = [self bufferAfterReturnWithLength:length rounded:rounded];
+            chosen = [self bufferAfterReturnWithLength:length rounded:rounded since:seen];
         }
         if (chosen == nil) {
+            VVMetalWindowUseLog("staging-failed", rounded);
             os_log_error(VVMetalLog(), "staging pool: cannot create a %lu-byte buffer", (unsigned long)rounded);
             return nil;
         }
     }
+    VVMetalWindowUseSetKind((__bridge const void *)chosen, VVMetalWindowStagingLeased);
     [_returnCondition lock];
     _outstanding++;
     [_returnCondition unlock];
@@ -239,9 +287,14 @@ static NSUInteger roundedLength(NSUInteger length)
     if (keep) {
         [_idle addObject:buffer];
         _idleBytes += buffer.length;
+        VVMetalWindowUseSetKind((__bridge const void *)buffer, VVMetalWindowStagingIdle);
         gIdleStagingBuffers++;
     }
+    const BOOL above = _idleBytes > VVMetalQuietKeepStagingBytes;
     os_unfair_lock_unlock(&_lock);
+    if (keep && above) {
+        VVMetalReclaimWhenQuiet();
+    }
     if (!keep) {
         os_log_debug(VVMetalLog(), "staging pool: releasing a %lu-byte buffer (idle %lu bytes)", (unsigned long)buffer.length,
                      (unsigned long)_idleBytes);

@@ -210,7 +210,7 @@ VVMetalAccelerator *VirtioGpuDevice::takeMetalService()
     return service;
 }
 
-void VirtioGpuDevice::describeRender(VVRenderDeviceInfo *info)
+void VirtioGpuDevice::describeRender(VVRenderDeviceInfo *info, bool windowServer)
 {
     info->apiVersion = kVVRenderApiVersion;
     info->capsetId = v::gpu::kCapsetIdVenus;
@@ -223,7 +223,7 @@ void VirtioGpuDevice::describeRender(VVRenderDeviceInfo *info)
     info->maxWaitMs = kRenderWaitMs;
     info->pageBytes = static_cast<uint32_t>(v::pci::kSharedRegionAlign);
     info->windowBytes = mHostWindow.length;
-    info->maxMappedBytes = mHostWindow.length / kWindowQuotaDivisor;
+    info->maxMappedBytes = vv::render::windowQuota(mHostWindow.length, windowServer);
 }
 
 IOReturn VirtioGpuDevice::readVenusCapset(uint32_t id, uint32_t version, void *out, uint32_t *bytes)
@@ -249,14 +249,14 @@ bool VirtioGpuDevice::isRenderReady() const
            mBlobStorage != nullptr && mSlots.renderSlots() != 0;
 }
 
-IOReturn VirtioGpuDevice::createRenderContext(uint32_t *indexOut)
+IOReturn VirtioGpuDevice::createRenderContext(uint32_t *indexOut, bool windowServer)
 {
     if (!isRenderReady()) {
         return kIOReturnNotReady;
     }
     uint32_t index = vv::render::kNoContext;
-    inGate([this, &index]() {
-        index = mContexts.reserve();
+    inGate([this, &index, windowServer]() {
+        index = mContexts.reserve(windowServer);
         return kIOReturnSuccess;
     });
     if (index == vv::render::kNoContext) {

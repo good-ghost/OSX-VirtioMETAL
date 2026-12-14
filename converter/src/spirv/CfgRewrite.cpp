@@ -17,11 +17,6 @@ constexpr size_t kMaxDuplicatedInstructions = 4096;
 // (WI-16.002의 결과를 그대로 두려고 경계를 둠). 인라인한 UberShader의 짧은 회로 본문은 4천 명령이 넘었다(MA-69).
 constexpr size_t kPreferDuplicationInstructions = 256;
 
-bool isPointer(const ir::Module &module, ir::TypeId type)
-{
-    return module.types.at(type).kind == ir::TypeKind::Pointer;
-}
-
 ir::Instruction makeCompare(CfgEditor &editor, ir::ValueRef left, ir::ValueRef right)
 {
     ir::Instruction compare;
@@ -337,9 +332,6 @@ void repairValue(CfgEditor &editor, const Analysis &a, const std::vector<std::se
 {
     ir::Function &function = editor.function();
     const ir::TypeId type = function.instructions.at(value).type;
-    if (isPointer(editor.module(), type)) {
-        fail("a pointer value is used across restructured control flow");
-    }
     std::set<uint32_t> phiBlocks;
     std::vector<uint32_t> work = {defBlock};
     while (!work.empty()) {

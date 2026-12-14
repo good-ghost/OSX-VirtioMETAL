@@ -63,12 +63,13 @@ IOReturn VirtioGpuUserClient::open(IOService *provider, VirtioGpuDevice *device,
     if (provider == nullptr || device == nullptr || handler == nullptr) {
         return kIOReturnBadArgument;
     }
+    // newUserClient는 여는 프로세스의 스레드에서 불리므로 지금 자격 증명이 그 프로세스의 것이다.
+    const uint32_t uid = kauth_getuid();
+    const bool windowServer = vv::metal::renderAccessForWindowServer(allowWindowServer, uid);
     // Q-15: root 또는 콘솔에 로그인한 사용자만 쓴다. WindowServer 켬 조건이 있으면 _windowserver 계정도 연다(WI-14.004 시험).
     if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
         IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) != kIOReturnSuccess) {
-        // newUserClient는 여는 프로세스의 스레드에서 불리므로 지금 자격 증명이 그 프로세스의 것이다.
-        const uint32_t uid = kauth_getuid();
-        if (!vv::metal::renderAccessForWindowServer(allowWindowServer, uid)) {
+        if (!windowServer) {
             VV_LOG_INFO("render: user client refused uid=%u (not root or console user)", uid);
             return kIOReturnNotPrivileged;
         }
@@ -83,6 +84,7 @@ IOReturn VirtioGpuUserClient::open(IOService *provider, VirtioGpuDevice *device,
         return kIOReturnInternalError;
     }
     client->mDevice = device;
+    client->mWindowServer = windowServer;
     if (!client->attach(provider)) {
         client->release();
         return kIOReturnInternalError;
@@ -179,7 +181,7 @@ IOReturn VirtioGpuUserClient::queryDevice(OSObject *target, void *, IOExternalMe
         return kIOReturnBadArgument;
     }
     VVRenderDeviceInfo info = {};
-    self->mDevice->describeRender(&info);
+    self->mDevice->describeRender(&info, self->mWindowServer);
     bcopy(&info, arguments->structureOutput, sizeof(info));
     return kIOReturnSuccess;
 }
@@ -209,7 +211,7 @@ IOReturn VirtioGpuUserClient::openContext(OSObject *target, void *, IOExternalMe
         return kIOReturnExclusiveAccess;
     }
     uint32_t context = 0;
-    const IOReturn ret = self->mDevice->createRenderContext(&context);
+    const IOReturn ret = self->mDevice->createRenderContext(&context, self->mWindowServer);
     if (ret == kIOReturnSuccess) {
         self->mContext = context;
     }

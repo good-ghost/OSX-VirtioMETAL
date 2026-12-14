@@ -53,3 +53,10 @@ kernel void uses_offset(texture2d<float> image [[texture(0)]], sampler s [[sampl
 {
     out[index] = image.sample(s, float2(0.5f), level(0), int2(int(index & 1), 0)).x;
 }
+
+// 상수가 아닌 텍셀 오프셋은 LOD 0에서만 좌표로 옮길 수 있다(WI-29.010b). 다른 LOD는 mip 단계마다 텍셀 크기가 달라 받지 않는다.
+kernel void uses_level_offset(texture2d<float> image [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]],
+                              uint index [[thread_position_in_grid]])
+{
+    out[index] = image.sample(s, float2(0.5f), level(float(index)), int2(int(index & 1), 0)).x;
+}

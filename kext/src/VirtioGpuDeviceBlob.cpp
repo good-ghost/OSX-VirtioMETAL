@@ -221,7 +221,7 @@ IOReturn VirtioGpuDevice::mapBlob(uint32_t context, uint32_t handle, task_t task
         if (blob.epoch != mRecoveries) {
             return kIOReturnAborted;
         }
-        const uint64_t quota = mWindow.size() / kWindowQuotaDivisor;
+        const uint64_t quota = r::windowQuota(mWindow.size(), mContexts.isWindowServer(context));
         if (blob.size > quota || mBlobs.windowBytes(context) > quota - blob.size) {
             return kIOReturnNoSpace;
         }

@@ -23,7 +23,7 @@ struct Case {
 VV_TEST(unsupported_features_are_named)
 {
     const Case cases[] = {
-        {"uses_offset", "non-constant offset"},
+        {"uses_level_offset", "non-constant offset"},
     };
     for (const Case &c : cases) {
         const std::vector<uint8_t> bitcode = vvair2spv::test::readFixture(std::string("unsupported.") + c.kernel + ".bc");

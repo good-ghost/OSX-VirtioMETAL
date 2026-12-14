@@ -23,7 +23,7 @@ bool convert(const std::string &function, const std::vector<std::string> *link)
             names.push_back(name.c_str());
         }
     }
-    const vvair2spv_options options = {link != nullptr ? 1 : 0, names.data(), names.size()};
+    const vvair2spv_options options = {link != nullptr ? 1 : 0, names.data(), names.size(), nullptr, 0};
     const std::string entry = "call_" + function;
     vvair2spv_result result;
     const vvair2spv_status status = vvair2spv_convert_function(bitcode.data(), bitcode.size(), entry.c_str(), &options, &result);

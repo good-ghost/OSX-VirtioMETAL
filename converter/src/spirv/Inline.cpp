@@ -71,7 +71,11 @@ void inlineOne(ir::Module &module, ir::Function &caller, const CallSite &site, c
 {
     CfgEditor editor(module, caller);
     const ir::Instruction call = caller.instructions.at(site.instruction);
-    if (call.operands.size() != callee.arguments.size()) {
+    // 연결 함수(MTLLinkedFunctions)는 쓰지 않는 뒤쪽 인자를 선언에서 뺀 채 올 수 있다(MPSGraph가 합친 함수, MA-137). 남는 인자는 버린다.
+    static const std::string kVisibleSuffix = ".MTL_VISIBLE_FN_REF";
+    const bool linked = callee.name.size() > kVisibleSuffix.size() &&
+                        callee.name.compare(callee.name.size() - kVisibleSuffix.size(), kVisibleSuffix.size(), kVisibleSuffix) == 0;
+    if (call.operands.size() != callee.arguments.size() && !(linked && call.operands.size() > callee.arguments.size())) {
         fail("call to " + callee.name + " with " + std::to_string(call.operands.size()) + " arguments for " +
              std::to_string(callee.arguments.size()) + " parameters");
     }
