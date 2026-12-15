@@ -318,11 +318,29 @@ SPIR-V Logical addressing has no pointer values. The converter splits a pointer 
 | Structs holding pointers (including texture and sampler bundles) | Not created as values; extraction traces back to the inserted value |
 | Pointers stored in local variables | The 8-byte slot holds the offset and the number. Root candidates come statically from the instructions that write the slot |
 | Constant arrays in a shader (address space 2 globals) | A Private word array with an initializer |
-| Pointers read from buffers (argument buffers) | Not accepted |
+| Pointers read from buffers (argument buffers) | Not accepted through 0.15.0. From 0.16.0 handled as device addresses (`PhysicalStorageBuffer`) (§5.11) |
 
 - An app may leave a buffer argument unset when the shader chooses between it and other memory. The bundle binds a 4 KiB zero-filled buffer instead. Unused arguments (`air.arg_unused`) need no binding. Any other missing buffer is still a command buffer error.
 - Linked functions: `<name>.MTL_VISIBLE_FN_REF` calls are resolved from `linkedFunctions` (`functions`, `privateFunctions`) of the compute pipeline descriptor; their bitcode is read along and inlined. A missing one is refused by name. Function tables (calls chosen at run time) are out of scope.
 - For a selection inside a loop whose immediate post-dominator is reached only through the next iteration, the merge block is the block where the two branches meet within one iteration (§5.7).
+
+### 5.11 Textures, fragment inputs and outputs, and argument buffers for apps (WI-30.005, REQ-136, MA-147)
+
+| Metal | AIR (observed) | Vulkan (converted) |
+| ----- | -------------- | ------------------ |
+| `texturecube_array` | `air.sample_texture_cube_array` (array index after the float3 coordinate), `air.get_*_texture_cube_array` | `Cube` + Arrayed, coordinate `(x, y, z, index)`, `SampledCubeArray` (`imageCubeArray`) |
+| `texture_buffer` | `air.read_texture_buffer_1d`, `air.write_texture_buffer_1d`, `air.get_width_texture_buffer_1d` (no LOD operand) | Image with `Dim Buffer`, texel buffer descriptor. `dimension` in the result is 5 |
+| `texture2d_ms`, `depth2d_ms` (and arrays) | `air.read_texture_2d_ms` (coordinate, sample index), `air.read_depth_2d_ms`, `air.get_num_samples_*` | Image with MS 1, `OpImageFetch … Sample`, `OpImageQuerySamples`. `multisampled` in the result is 1 |
+| `[[sample_id]]`, `[[sample_mask]]` input and output | `air.sample_id`, `air.sample_mask_in`, `air.sample_mask` | `SampleId` (`SampleRateShading`), `SampleMask` (first element of a uint array) |
+
+**Argument buffer approach: Q-37 A (device addresses and resource indices). Implemented in WI-30.009 and 010 (0.16.0, MA-148).**
+
+- In AIR an argument buffer argument is `air.indirect_buffer` and its content is an ordinary struct. A buffer, texture or sampler slot is 8 bytes; constants keep their own size and alignment. The shader loads a pointer (address space 1 or 2) from the slot.
+- The bundle defines what a slot holds: a 64-bit device address for a buffer (`bufferDeviceAddress`), an index into a descriptor array for a texture or sampler (lower 32 bits).
+- Converter: the argument itself stays an ordinary buffer binding. A pointer loaded from it becomes a `PhysicalStorageBuffer` address when used as memory, and an index into the runtime descriptor arrays in set 2 (sampled images, storage images, samplers, texel buffers) when used as a texture or sampler. The dimension, sampled type and access of the image come from the name and operands of the `air.*` function that uses it. Indices can differ per thread, so they are decorated `NonUniform`.
+- Rejected with a named error: choosing between buffer pointers loaded from different slots, and argument buffers with indirect command buffers, function tables or acceleration structures.
+
+All needed Vulkan features are supported by the guest device (`tests/metal/vkcaps`): `textureCompressionBC`, `imageCubeArray`, `depthClamp`, `fillModeNonSolid`, `sampleRateShading`, `alphaToOne`, `occlusionQueryPrecise`, sample counts 1, 2, 4 and 8 (integer color 1 only), depth and stencil resolve, `bufferDeviceAddress`, `runtimeDescriptorArray`, partially bound, update after bind, non-uniform indexing.
 
 ## 6. Test plan
 
@@ -475,3 +493,25 @@ This summarizes what the P23 investigation (METAL-ANALYSIS MA-90, 93) confirmed 
 - Boot logo: 1 day
 - Staging mapping failure in large HiDPI modes (MA-92): 0.5 to 1 day
 - 1:1 modes disappearing from the mode list (MA-92): 0.5 day
+
+### 10.7 App features (WI-30.006 to 008, REQ-136)
+
+| Item | Design | Test (`mtlfeature`) |
+| ---- | ------ | ------------------- |
+| BC1 to 7 | Block (4×4) formats added to the format table; copies and range checks count in blocks. 2D, 2D array, cube and cube array only; render targets, shader writes and mipmap generation are refused. Views only between readings of the same block (sRGB, SNORM). `supportsBCTextureCompression` is YES only if the device supports it | Decoded value of solid blocks for each format, `getBytes`, blit, sRGB view |
+| Cube arrays | `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY`. `arrayLength` is the number of cubes, slices are six times that | A different color for each face and cube, a view, size queries |
+| Texture buffers | A `VkBufferView` of the buffer memory, without a `VkImage`. There is no copy, so values written by the GPU are in the buffer. Binding a texture of another kind is a command buffer error | Read and write, integer format, CPU access |
+| Depth clamp, line fill | Not dynamic state, so pipeline variants are created at first use (3 topology classes × 2 fill modes × 2 clamp modes) | Triangle with depth out of range, pixels drawn as lines |
+| MSAA | Texture, pipeline and pass must have the same sample count (error otherwise). Resolve uses the resolve attachment of dynamic rendering: average for color, first sample for integer color, first sample, minimum or maximum for depth. A deferred store action can be set until `endEncoding`. If render barriers split the pass, only the last part resolves | Coverage computed from the sample positions, reading each sample, sample index and mask, depth resolve |
+| Occlusion queries | One `VkQueryPool` per encoder; results are copied to the buffer after the pass (`PRECISE` for Counting). Using the same offset again after another one, or a render barrier while counting, is an error | Pixel and sample counts, hidden draws, Boolean |
+| Parallel render encoder | Child encoders only collect commands (access to the recording is locked); when the parent ends, they are replayed in creation order in one pass | Image recorded from 8 threads = image of a single encoder |
+
+Argument buffers (WI-30.009 and 010; the shader side is in §5.11):
+
+- `VVMetalArgumentEncoder` gets the slot layout from the AIR metadata (`vvair2spv_describe_function`) or from `MTLArgumentDescriptor`, and writes directly to the CPU memory of the buffer: `gpuAddress` (`vkGetBufferDeviceAddress`) for buffers, `gpuResourceID` (array index) for textures and samplers.
+- `VVMetalResourceHeap` is one descriptor set per device (16384 sampled and storage images and texel buffers, 2048 samplers). A resource gets an index when it is first put into an argument buffer and returns it when released. Index 0 stays empty.
+- `useResource:` and `useHeap:` keep the resource until the GPU is done and connect the upload and write-back of textures that wrap an IOSurface or a buffer.
+- The selectors that create an encoder from a function are added to the class of the function object (`_MTLFunctionInternal`, MA-148). `argumentBuffersSupport` answers Tier 1.
+
+- Integer color attachments are cleared with integer values (before, the bits of a float were used, which was wrong).
+- The Metal validation layer (`MTL_DEBUG_LAYER`) decides most of these features with `supportsFamily:`, and our device does not claim any family (Q-34). So depth clamp, render barriers, depth resolve and Counting stop in the validation layer. With BC the validation layer crashes with a division by zero, so under validation the device answers that BC is not supported.

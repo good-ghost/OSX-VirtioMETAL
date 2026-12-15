@@ -25,7 +25,7 @@ readonly BUNDLE_PATH=/Library/GPUBundles/VirtioMetal.bundle
 readonly WS_ARGS=(vvideo_metal_ws=1 amfi_get_out_of_my_way=1)
 # 켬 조건을 허용하는 macOS 빌드(Q-30 결정 C: 빌드별 켬 조건 시험을 통과한 빌드만, WI-28.007). 번들도 같은 목록으로
 # 다른 빌드의 WindowServer를 거절한다(bundle/src/VVMetalBuilds.h). scripts/macos-target.sh의 VV_METAL_WS_BUILDS와 같아야 한다.
-readonly WS_BUILDS=(22H730 23J631 24H241)
+readonly WS_BUILDS=(22H730 23J631 24H241 24H326)
 # 켬 조건이 동작하려면 있어야 하는 인자(M7: Venus와 Metal 장치)
 readonly REQUIRED_ARGS=(vvideo_3d=1 vvideo_metal=1)
 # 번들 설치에 필요한 SIP 값 0x203(파일 시스템 보호 해제, R-17). NVRAM의 csr-active-config 앞 두 바이트

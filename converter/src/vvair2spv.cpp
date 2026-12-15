@@ -34,6 +34,8 @@ void clearResult(vvair2spv_result *out)
     out->bindings = nullptr;
     out->binding_count = 0;
     out->uses_grid_constants = 0;
+    out->uses_resource_heap = 0;
+    out->uses_buffer_addresses = 0;
     out->optional_buffer_mask = 0;
     out->arguments = nullptr;
     out->argument_count = 0;
@@ -95,6 +97,7 @@ bool copyArguments(const ir::Function &function, vvair2spv_result *out)
         to.align = from.argTypeAlign;
         to.access = from.access == ir::Access::ReadWrite ? 1 : from.access == ir::Access::Write ? 2 : 0;
         to.used = from.unused ? 0 : 1;
+        to.argument_buffer = from.indirect ? 1 : 0;
         if (to.name == nullptr || to.type_name == nullptr) {
             return false;
         }
@@ -109,13 +112,30 @@ bool copyArguments(const ir::Function &function, vvair2spv_result *out)
         for (size_t m = 0; m < from.members.size(); ++m) {
             const ir::StructMember &member = from.members[m];
             to.members[m] = {copyString(member.name), copyString(member.typeName), member.offset, member.size, member.arrayLength,
-                             member.parent, member.isStruct ? 1 : 0};
+                             member.parent, member.isStruct ? 1 : 0, static_cast<vvair2spv_indirect_kind>(member.indirect),
+                             member.indirectIndex, member.indirectCount};
             if (to.members[m].name == nullptr || to.members[m].type_name == nullptr) {
                 return false;
             }
         }
     }
     return true;
+}
+
+vvair2spv_status describe(const void *bitcode, size_t size, const char *functionName, vvair2spv_result *out)
+{
+    if (bitcode == nullptr || size == 0 || functionName == nullptr || functionName[0] == '\0') {
+        return fail(out, VVAIR2SPV_INVALID_ARGUMENT, "bitcode, size and function name are required");
+    }
+    const air::WrapperResult wrapper = air::extractBitcode(static_cast<const uint8_t *>(bitcode), size);
+    if (!wrapper.ok) {
+        return fail(out, VVAIR2SPV_INVALID_INPUT, "invalid AIR bitcode: " + wrapper.error);
+    }
+    const air::ReadResult read = air::readEntry(wrapper.bitcode, functionName, {});
+    if (read.status != air::ReadStatus::Ok) {
+        return fail(out, read.status == air::ReadStatus::Unsupported ? VVAIR2SPV_UNSUPPORTED : VVAIR2SPV_INVALID_INPUT, read.error);
+    }
+    return copyArguments(read.module.kernel, out) ? VVAIR2SPV_OK : VVAIR2SPV_INTERNAL;
 }
 
 vvair2spv_status convert(const void *bitcode, size_t size, const char *functionName, bool graphics,
@@ -190,6 +210,8 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
     out->vertex_input_mask = generated.vertexInputMask;
     out->render_target_mask = generated.renderTargetMask;
     out->uses_grid_constants = generated.usesGridConstants ? 1 : 0;
+    out->uses_resource_heap = generated.usesResourceHeap ? 1 : 0;
+    out->uses_buffer_addresses = generated.usesBufferAddresses ? 1 : 0;
     out->optional_buffer_mask = generated.optionalBufferMask;
     if (!copyArguments(read.module.kernel, out)) {
         return VVAIR2SPV_INTERNAL;
@@ -207,6 +229,7 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
             out->bindings[i].index = b.index;
             out->bindings[i].dimension = b.dimension;
             out->bindings[i].arrayed = b.arrayed ? 1 : 0;
+            out->bindings[i].multisampled = b.multisampled ? 1 : 0;
             out->bindings[i].sampler_state[0] = b.samplerState[0];
             out->bindings[i].sampler_state[1] = b.samplerState[1];
             out->bindings[i].requires_normalized_coordinates = b.requiresNormalizedCoordinates ? 1 : 0;
@@ -229,6 +252,27 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
 }
 
 }  // namespace
+
+extern "C" vvair2spv_status vvair2spv_describe_function(const void *bitcode, size_t size, const char *function_name, vvair2spv_result *out)
+{
+    if (out == nullptr) {
+        return VVAIR2SPV_INVALID_ARGUMENT;
+    }
+    clearResult(out);
+    try {
+        const vvair2spv_status status = describe(bitcode, size, function_name, out);
+        if (status == VVAIR2SPV_INTERNAL) {
+            vvair2spv_result_free(out);
+        }
+        return status;
+    } catch (const std::bad_alloc &) {
+        vvair2spv_result_free(out);
+        return VVAIR2SPV_INTERNAL;
+    } catch (const std::exception &e) {
+        vvair2spv_result_free(out);
+        return fail(out, VVAIR2SPV_INTERNAL, std::string("internal error: ") + e.what());
+    }
+}
 
 extern "C" vvair2spv_status vvair2spv_convert(const void *bitcode, size_t size, const char *function_name,
                                               vvair2spv_result *out)

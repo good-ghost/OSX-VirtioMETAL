@@ -4,6 +4,8 @@
 // 예외는 이방성 정도다. Metal도 장치 한계로 줄여 쓰므로 장치 한계(maxSamplerAnisotropy)로 줄인다.
 #import "VVMetalState.h"
 
+#import "VVMetalResourceHeap.h"
+
 #import "VVMetalPolicy.h"
 
 // 프로토콜 메서드는 Metal이 정한 서명을 그대로 따라야 한다.
@@ -187,6 +189,7 @@ static NSString *fillSamplerInfo(MTLSamplerDescriptor *d, VVMetalVulkan *vulkan,
     VVMetalVulkan *_vulkan;
     NSString *_label;
     VkSampler _sampler;
+    uint32_t _heapSlot;  // argument buffer 배열의 번호, 0이면 넣지 않음(WI-30.010)
 }
 
 + (instancetype)samplerWithDevice:(id<MTLDevice>)device vulkan:(VVMetalVulkan *)vulkan descriptor:(MTLSamplerDescriptor *)descriptor
@@ -243,6 +246,9 @@ static NSString *fillSamplerInfo(MTLSamplerDescriptor *d, VVMetalVulkan *vulkan,
     if (_vulkan.deviceLost) {
         return;  // 장치 손실 뒤에는 Vulkan을 부르지 않는다(VVMetalVulkan.deviceLost)
     }
+    if (_heapSlot != 0) {
+        [_vulkan.resourceHeap removeSampler:_heapSlot];
+    }
     PFN_vkDestroySampler destroy = (PFN_vkDestroySampler)[_vulkan deviceProcAddr:"vkDestroySampler"];
     if (destroy != NULL) {
         destroy(_vulkan.device, _sampler, NULL);
@@ -264,10 +270,17 @@ static NSString *fillSamplerInfo(MTLSamplerDescriptor *d, VVMetalVulkan *vulkan,
     return _device;
 }
 
-// 인자 버퍼에 넣을 값. 인자 버퍼는 아직 지원하지 않아(METAL-DESIGN §5.4) 이 객체를 구별하는 값만 준다.
+// argument buffer 자리에 넣는 번호(WI-30.010). 처음 물을 때 배열에 넣고 해제될 때 뺀다. 넣지 못하면 0(빈 자리).
 - (MTLResourceID)gpuResourceID
 {
-    return (MTLResourceID){._impl = (uint64_t)_sampler};
+    VVMetalResourceHeap *heap = _vulkan.resourceHeap;
+    @synchronized(self) {
+        if (_heapSlot == 0 && heap != nil) {
+            const uint32_t slot = [heap addSampler:_sampler];
+            _heapSlot = slot == VVMetalHeapNoSlot ? 0 : slot;
+        }
+        return (MTLResourceID){._impl = _heapSlot};
+    }
 }
 
 // MTLSamplerStateSPI 필수 메서드(런타임 메타데이터, WI-15.002). 설명자에서 정하는 공개 속성이 없어 형식 지정 없음으로 둔다.

@@ -6,8 +6,8 @@ An experimental driver for macOS guests on QEMU `virtio-vga-gl` (Venus). **It is
 
 | Item | Requirement |
 | ---- | ----------- |
-| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` or 26.7.3 `25G342`. No Metal device is created on other builds. WindowServer compositing (experimental) can be turned on only on `22H730`, `23J631` and `24H241`, and on 13 and 14 the driver runs with polling. Keep system sleep off (INSTALL §8) |
-| Host | QEMU `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on` (or an equivalent GL display) |
+| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342` or 26.7.4 `25G429`. No Metal device is created on other builds. WindowServer compositing (experimental) can be turned on only on `22H730`, `23J631`, `24H241` and `24H326`, and on 13 and 14 the driver runs with polling. Keep system sleep off (INSTALL §8) |
+| Host | Tested with QEMU 10.0.13. `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on` (or an equivalent GL display). If OpenCore loads `VirtualSMC`, remove QEMU's `isa-applesmc` (shutdown and restart sometimes hang, INSTALL §2.1) |
 | Boot loader | OpenCore |
 | Signing | None. Not signed or notarized by Apple |
 

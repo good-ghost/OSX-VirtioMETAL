@@ -236,7 +236,7 @@ scripts/host/vv-new-build.sh --app --linux-run "distrobox enter <컨테이너> -
 | 출력 | 뜻 | 할 일 |
 | ---- | -- | ---- |
 | `확인할 것: _limits 배치` | `_MTLDevice`의 한도 구조체가 기준과 다름. 13(`22H730`)에서는 정상 | 새 빌드면 `bundle/src/VVMetalLimits.m`이 받는 배치인지 확인 |
-| `확인할 것: … 필수 메서드` | 번들 객체가 따르는 프로토콜에 필수 메서드가 늘어남. 26(`25G342`)에서는 정상 | `iface-compare.txt`의 이름을 번들 소스와 대조 |
+| `확인할 것: … 필수 메서드` | 번들 객체가 따르는 프로토콜에 필수 메서드가 늘어남. 26(`25G342`·`25G429`)에서는 정상 | `iface-compare.txt`의 이름을 번들 소스와 대조 |
 | `다름: 함수 객체에 bitcodeData가 없음`, `다름: _MTLDevice가 구현하지 않은 …` | 번들이 기대는 인터페이스가 없음 | 번들을 고치기 전에는 지원 목록에 더하지 않음 |
 | `다름: 변환 또는 spirv-val 실패` | 그 빌드 컴파일러의 AIR 형식이 다름(MA-123·124의 예) | `convert.txt`의 이유를 보고 변환기를 고침 |
 | `다름: <시험 이름>` | 회귀 결과가 `tests/metal/regress-baseline.txt`와 다름 | `logs/<시험 이름>.txt` 확인 |
@@ -248,3 +248,13 @@ scripts/host/vv-new-build.sh --app --linux-run "distrobox enter <컨테이너> -
 3. `--assume-build 24H241`을 더해 3번을 다시 돌립니다. 디버그 번들만 이 값을 따르고, 시험 프로세스에만 적용됩니다.
 4. 다른 것이 없으면 사용자 확인을 거쳐 `scripts/macos-target.sh`의 `VV_METAL_BUILDS`와 그 파일 머리말에 적힌 곳들을 함께 고칩니다(빌드 스크립트가 서로 같은지 검사). release 번들로 3번을 `--assume-build` 없이 다시 돌려 종료 코드 0을 확인합니다.
 5. WindowServer 합성 허용(`VV_METAL_WS_BUILDS`)은 별도의 켬 조건 시험을 통과한 빌드만 더합니다(§4 마지막 문단, REQUIREMENT Q-30).
+
+### 4.2 재시작 멈춤의 빈도 재기 (WI-30.001)
+
+26과 14에서 가끔 나는 재시작 멈춤(MA-144·145)을 세고, 멈춘 순간의 레지스터와 스택을 저장합니다. 호스트에서 실행하며 VM에는 ssh 키 로그인과 암호 없는 sudo가 필요합니다. VM을 QEMU 옵션 `-monitor unix:<소켓>,server,nowait`로 켭니다. 디스크를 바꾸지 않으려면 `-snapshot`을 더합니다.
+
+```bash
+scripts/host/vv-restart-soak.py --monitor <소켓> --count 30 --label <구성 이름> <사용자>@<VM 주소>
+```
+
+결과는 `build/restart-soak/`에 남습니다(`results.tsv`, `summary.txt`, 멈춤마다 `NNN-analysis.txt`). 30번에 35~40분 걸립니다. 멈춘 VM은 도구가 리셋하고 이어 갑니다. 종료 코드는 0이 모두 정상, 1이 멈춤 있음, 2가 사용법 오류나 접속 실패입니다.

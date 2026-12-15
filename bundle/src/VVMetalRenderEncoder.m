@@ -8,6 +8,8 @@
 //   정점 서술자가 쓰는 버퍼 b는 정점 입력 binding b로도 묶는다.
 #import "VVMetalRenderEncoder.h"
 
+#import "VVMetalResourceHeap.h"
+
 #import <IOSurface/IOSurfaceRef.h>
 
 #import "VVMetalPolicy.h"
@@ -52,6 +54,8 @@ static const NSUInteger kMinUploadAlignment = 16;
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 8},
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSetsPerPool * 8},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSetsPerPool * 2},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kSetsPerPool},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, kSetsPerPool},
         {VK_DESCRIPTOR_TYPE_SAMPLER, kSetsPerPool * 8},
     };
     const VkDescriptorPoolCreateInfo info = {
@@ -127,7 +131,107 @@ typedef struct {
     uint32_t backReference;
     float blendConstants[4];
     float depthBias, depthBiasSlope, depthBiasClamp;
+    VVMetalRasterMode raster;  // 파이프라인 변형을 고른다(WI-30.006)
 } VVDynamicState;
+
+// 인코더 하나의 가림 질의(WI-30.008). 질의 수는 인코딩이 끝나야 정해지므로 풀은 재생할 때 만든다. 기록이 완료까지 붙잡는다.
+@interface VVMetalOcclusionQueries : NSObject
+- (instancetype)initWithVulkan:(VVMetalVulkan *)vulkan;
+@property(nonatomic, readonly) uint32_t count;
+// 새 질의의 번호. 이미 쓴 자리면 -1.
+- (int)addMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset;
+- (BOOL)isLastMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset;
+- (BOOL)resetIn:(VkCommandBuffer)cb;
+- (void)begin:(uint32_t)query in:(VkCommandBuffer)cb;
+- (void)end:(uint32_t)query in:(VkCommandBuffer)cb;
+- (void)copyResultsTo:(VkBuffer)buffer in:(VkCommandBuffer)cb;
+@end
+
+@implementation VVMetalOcclusionQueries {
+    VVMetalVulkan *_vulkan;
+    VkQueryPool _pool;
+    NSMutableArray<NSNumber *> *_offsets;
+    NSMutableArray<NSNumber *> *_modes;
+    PFN_vkCmdBeginQuery _begin;
+    PFN_vkCmdEndQuery _end;
+}
+
+- (instancetype)initWithVulkan:(VVMetalVulkan *)vulkan
+{
+    self = [super init];
+    if (self == nil) {
+        return nil;
+    }
+    _vulkan = vulkan;
+    _offsets = [NSMutableArray array];
+    _modes = [NSMutableArray array];
+    _begin = (PFN_vkCmdBeginQuery)[vulkan deviceProcAddr:"vkCmdBeginQuery"];
+    _end = (PFN_vkCmdEndQuery)[vulkan deviceProcAddr:"vkCmdEndQuery"];
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_pool != VK_NULL_HANDLE && !_vulkan.deviceLost) {
+        ((PFN_vkDestroyQueryPool)[_vulkan deviceProcAddr:"vkDestroyQueryPool"])(_vulkan.device, _pool, NULL);
+    }
+}
+
+- (uint32_t)count
+{
+    return (uint32_t)_offsets.count;
+}
+
+- (int)addMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
+{
+    if ([_offsets containsObject:@(offset)]) {
+        return -1;
+    }
+    [_offsets addObject:@(offset)];
+    [_modes addObject:@(mode)];
+    return (int)_offsets.count - 1;
+}
+
+- (BOOL)isLastMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
+{
+    return _offsets.lastObject.unsignedIntegerValue == offset && _modes.lastObject.unsignedIntegerValue == mode;
+}
+
+- (BOOL)resetIn:(VkCommandBuffer)cb
+{
+    const VkQueryPoolCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = self.count};
+    const VkResult result = ((PFN_vkCreateQueryPool)[_vulkan deviceProcAddr:"vkCreateQueryPool"])(_vulkan.device, &info, NULL, &_pool);
+    if (result != VK_SUCCESS) {
+        os_log_error(VVMetalLog(), "render: vkCreateQueryPool %d", result);
+        _pool = VK_NULL_HANDLE;
+        return NO;
+    }
+    ((PFN_vkCmdResetQueryPool)[_vulkan deviceProcAddr:"vkCmdResetQueryPool"])(cb, _pool, 0, self.count);
+    return YES;
+}
+
+- (void)begin:(uint32_t)query in:(VkCommandBuffer)cb
+{
+    // Boolean은 0인지 아닌지만 맞으면 되지만, Counting은 정확한 표본 수여야 한다
+    const BOOL counting = _modes[query].unsignedIntegerValue == MTLVisibilityResultModeCounting;
+    _begin(cb, _pool, query, counting && _vulkan.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+}
+
+- (void)end:(uint32_t)query in:(VkCommandBuffer)cb
+{
+    _end(cb, _pool, query);
+}
+
+- (void)copyResultsTo:(VkBuffer)buffer in:(VkCommandBuffer)cb
+{
+    PFN_vkCmdCopyQueryPoolResults copy = (PFN_vkCmdCopyQueryPoolResults)[_vulkan deviceProcAddr:"vkCmdCopyQueryPoolResults"];
+    for (uint32_t i = 0; i < self.count; i++) {
+        copy(cb, _pool, i, 1, buffer, _offsets[i].unsignedIntegerValue, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    }
+}
+
+@end
 
 @implementation VVMetalRenderEncoder {
     id<VVMetalEncoderOwner> _owner;
@@ -152,6 +256,11 @@ typedef struct {
     VkFormat _depthFormat;
     VkFormat _stencilFormat;
     VkRect2D _renderArea;
+    uint32_t _sampleCount;  // 첨부의 표본 수. 0은 첨부가 없고 정하지 않은 패스(WI-30.007)
+    // 다중 표본을 해결해 담을 텍스처. 해결할지는 저장 동작이 정하고, 방법은 첨부마다 미리 정해 둔다
+    NSMutableArray<VVMetalTexture *> *_resolveTextures;
+    VkResolveModeFlagBits _colorResolveModes[VVMetalMaxColorAttachments];
+    VkResolveModeFlagBits _depthResolveMode, _stencilResolveMode;
     // 상태
     VVMetalRenderPipeline *_pipeline;
     VVMetalRenderPipeline *_checkedPipeline;
@@ -163,6 +272,34 @@ typedef struct {
     VVDynamicState _state;
     VVMetalUploadChunk *_uploadChunk;
     VVMetalRenderDescriptorArena *_arena;
+    // 병렬 렌더 인코더의 하위 인코더(WI-30.008): 여러 스레드가 같은 기록을 쓰므로 기록을 잠그고, 명령은 부모가 재생한다
+    VVMetalParallelRenderEncoder *_parent;
+    // 가림 질의(WI-30.008)
+    VVMetalBuffer *_visibilityBuffer;
+    VVMetalOcclusionQueries *_queries;
+    NSMutableArray<VVMetalOcclusionQueries *> *_allQueries;  // 이 패스에서 재생할 질의(하위 인코더 것 포함)
+    BOOL _queryActive;
+}
+
+- (void)keep:(id)object
+{
+    if (_parent == nil) {
+        [_recording retainObject:object];
+        return;
+    }
+    @synchronized(_recording) {
+        [_recording retainObject:object];
+    }
+}
+
+- (BOOL)use:(VVMetalTexture *)texture write:(BOOL)write
+{
+    if (_parent == nil) {
+        return [texture useInRecording:_recording write:write];
+    }
+    @synchronized(_recording) {
+        return [texture useInRecording:_recording write:write];
+    }
 }
 
 + (instancetype)encoderWithOwner:(id<VVMetalEncoderOwner>)owner
@@ -230,8 +367,10 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 }
 
 // 첨부 하나의 뷰와 VkRenderingAttachmentInfo. 맞지 않으면 이유.
+// resolve는 이 첨부를 해결할 때의 방법(NONE이면 해결할 수 없음).
 - (NSString *)attachment:(MTLRenderPassAttachmentDescriptor *)a
                     kind:(const char *)kind
+                 resolve:(VkResolveModeFlagBits)resolve
                  texture:(VVMetalTexture *__strong *)textureOut
                     info:(VkRenderingAttachmentInfo *)info
 {
@@ -242,11 +381,12 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     if (![(id)a.texture isKindOfClass:[VVMetalTexture class]]) {
         return [NSString stringWithFormat:@"%s attachment texture from another device", kind];
     }
-    if (a.resolveTexture != nil || a.storeAction == MTLStoreActionMultisampleResolve ||
-        a.storeAction == MTLStoreActionStoreAndMultisampleResolve) {
-        return [NSString stringWithFormat:@"%s attachment multisample resolve is not supported", kind];
-    }
     VVMetalTexture *texture = (VVMetalTexture *)a.texture;
+    if (_sampleCount != 0 && _sampleCount != texture.sampleCount) {
+        return [NSString stringWithFormat:@"%s attachment has %lu samples, other attachments %u", kind, (unsigned long)texture.sampleCount,
+                                          _sampleCount];
+    }
+    _sampleCount = (uint32_t)texture.sampleCount;
     const VkImageView view = [texture attachmentViewForLevel:a.level slice:a.slice];
     if (view == VK_NULL_HANDLE) {
         return [NSString stringWithFormat:@"%s attachment level %lu slice %lu has no view", kind, (unsigned long)a.level,
@@ -256,11 +396,58 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     info->imageView = view;
     info->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     info->loadOp = loadOp(a.loadAction);
-    info->storeOp = a.storeAction == MTLStoreActionDontCare ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+    const BOOL resolves = a.storeAction == MTLStoreActionMultisampleResolve || a.storeAction == MTLStoreActionStoreAndMultisampleResolve;
+    info->storeOp = a.storeAction == MTLStoreActionDontCare || a.storeAction == MTLStoreActionMultisampleResolve
+                        ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+                        : VK_ATTACHMENT_STORE_OP_STORE;
+    if (a.resolveTexture != nil) {
+        // 해결 대상은 표본 1개에 같은 형식이어야 한다. 저장 동작을 미룬 패스(Unknown)를 위해 뷰는 미리 만든다.
+        VVMetalTexture *target = [(id)a.resolveTexture isKindOfClass:[VVMetalTexture class]] ? (VVMetalTexture *)a.resolveTexture : nil;
+        const MTLSize from = [texture sizeOfLevel:a.level], to = [target sizeOfLevel:a.resolveLevel];
+        const VkImageView resolveView = target != nil ? [target attachmentViewForLevel:a.resolveLevel slice:a.resolveSlice] : VK_NULL_HANDLE;
+        if (texture.sampleCount == 1 || target.sampleCount != 1 || target.formatInfo.format != texture.formatInfo.format ||
+            from.width != to.width || from.height != to.height || resolveView == VK_NULL_HANDLE || resolve == VK_RESOLVE_MODE_NONE) {
+            return [NSString stringWithFormat:@"%s resolve texture does not match the attachment (samples %lu → %lu, format %d → %d)", kind,
+                                              (unsigned long)texture.sampleCount, (unsigned long)target.sampleCount,
+                                              texture.formatInfo.format, target.formatInfo.format];
+        }
+        info->resolveImageView = resolveView;
+        info->resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        [_resolveTextures addObject:target];
+    } else if (resolves) {
+        return [NSString stringWithFormat:@"%s attachment resolves without a resolve texture", kind];
+    }
+    info->resolveMode = resolves ? resolve : VK_RESOLVE_MODE_NONE;
     const MTLSize size = [texture sizeOfLevel:a.level];
     _renderArea.extent.width = MIN(_renderArea.extent.width, (uint32_t)size.width);
     _renderArea.extent.height = MIN(_renderArea.extent.height, (uint32_t)size.height);
     return nil;
+}
+
+// 색: 실수·정규화는 평균, 정수는 평균이 없으므로 첫 표본(Vulkan 규칙)
+- (VkResolveModeFlagBits)colorResolveModeFor:(id<MTLTexture>)texture
+{
+    if (![(id)texture isKindOfClass:[VVMetalTexture class]]) {
+        return VK_RESOLVE_MODE_NONE;
+    }
+    return VVMetalFormatIntegerKind(((VVMetalTexture *)texture).formatInfo.format) != 0 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                                                                       : VK_RESOLVE_MODE_AVERAGE_BIT;
+}
+
+// 장치가 지원하지 않는 방법은 NONE으로 두어 해결하려 할 때 오류가 되게 한다
+- (void)chooseDepthResolve:(MTLMultisampleDepthResolveFilter)depth stencil:(MTLMultisampleStencilResolveFilter)stencil
+{
+    const VVMetalVulkanFeatures f = _vulkan.features;
+    _depthResolveMode = depth == MTLMultisampleDepthResolveFilterMin   ? VK_RESOLVE_MODE_MIN_BIT
+                        : depth == MTLMultisampleDepthResolveFilterMax ? VK_RESOLVE_MODE_MAX_BIT
+                                                                       : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    if ((f.depthResolveModes & _depthResolveMode) == 0) {
+        _depthResolveMode = VK_RESOLVE_MODE_NONE;
+    }
+    // 깊이가 고른 표본을 따라가는 방법은 깊이가 첫 표본일 때만 같은 뜻이 된다
+    const BOOL first = stencil == MTLMultisampleStencilResolveFilterSample0 || depth == MTLMultisampleDepthResolveFilterSample0;
+    _stencilResolveMode = first && (f.stencilResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                                                                                  : VK_RESOLVE_MODE_NONE;
 }
 
 - (NSString *)setUpPass:(MTLRenderPassDescriptor *)d
@@ -268,11 +455,24 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     if (d == nil) {
         return @"nil render pass descriptor";
     }
+    _allQueries = [NSMutableArray array];
+    if (d.visibilityResultBuffer != nil) {
+        if (![(id)d.visibilityResultBuffer isKindOfClass:[VVMetalBuffer class]]) {
+            return @"visibility result buffer from another device";
+        }
+        _visibilityBuffer = (VVMetalBuffer *)d.visibilityResultBuffer;
+    }
     _renderArea = (VkRect2D){{0, 0}, {UINT32_MAX, UINT32_MAX}};
+    _resolveTextures = [NSMutableArray array];
     for (uint32_t i = 0; i < VVMetalMaxColorAttachments; i++) {
         MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[i];
         VVMetalTexture *texture = nil;
-        NSString *problem = [self attachment:color kind:"color" texture:&texture info:&_colorAttachments[i]];
+        _colorResolveModes[i] = [self colorResolveModeFor:color.texture];
+        NSString *problem = [self attachment:color
+                                          kind:"color"
+                                       resolve:_colorResolveModes[i]
+                                       texture:&texture
+                                          info:&_colorAttachments[i]];
         if (problem != nil) {
             return problem;
         }
@@ -284,14 +484,22 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             _colorTextures[i] = texture;
             _colorFormats[i] = texture.formatInfo.format;
             const MTLClearColor c = color.clearColor;
-            _colorAttachments[i].clearValue.color = (VkClearColorValue){{(float)c.red, (float)c.green, (float)c.blue, (float)c.alpha}};
+            VkClearColorValue clear = {{(float)c.red, (float)c.green, (float)c.blue, (float)c.alpha}};
+            const int integer = VVMetalFormatIntegerKind(_colorFormats[i]);  // 정수 형식은 정수로 지워야 한다(WI-30.007)
+            if (integer == 1) {
+                clear = (VkClearColorValue){.uint32 = {(uint32_t)c.red, (uint32_t)c.green, (uint32_t)c.blue, (uint32_t)c.alpha}};
+            } else if (integer == 2) {
+                clear = (VkClearColorValue){.int32 = {(int32_t)c.red, (int32_t)c.green, (int32_t)c.blue, (int32_t)c.alpha}};
+            }
+            _colorAttachments[i].clearValue.color = clear;
             _colorCount = i + 1;
         }
     }
     VVMetalTexture *depth = nil, *stencil = nil;
-    NSString *problem = [self attachment:d.depthAttachment kind:"depth" texture:&depth info:&_depthAttachment];
+    [self chooseDepthResolve:d.depthAttachment.depthResolveFilter stencil:d.stencilAttachment.stencilResolveFilter];
+    NSString *problem = [self attachment:d.depthAttachment kind:"depth" resolve:_depthResolveMode texture:&depth info:&_depthAttachment];
     if (problem == nil) {
-        problem = [self attachment:d.stencilAttachment kind:"stencil" texture:&stencil info:&_stencilAttachment];
+        problem = [self attachment:d.stencilAttachment kind:"stencil" resolve:_stencilResolveMode texture:&stencil info:&_stencilAttachment];
     }
     if (problem != nil) {
         return problem;
@@ -314,6 +522,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             return @"render pass without attachments or render target size";
         }
         _renderArea.extent = (VkExtent2D){(uint32_t)d.renderTargetWidth, (uint32_t)d.renderTargetHeight};
+        _sampleCount = (uint32_t)d.defaultRasterSampleCount;
     }
     if (d.renderTargetArrayLength > 1) {
         return @"layered rendering is not supported";
@@ -442,9 +651,11 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
 {
-    if (fillMode != MTLTriangleFillModeFill) {
+    if (fillMode != MTLTriangleFillModeFill && !_vulkan.features.fillModeNonSolid) {
         [self failUnsupported:"setTriangleFillMode lines"];
+        return;
     }
+    _state.raster.lines = fillMode == MTLTriangleFillModeLines;
 }
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
@@ -460,16 +671,80 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
 {
-    if (depthClipMode != MTLDepthClipModeClip) {
+    if (depthClipMode != MTLDepthClipModeClip && !_vulkan.features.depthClamp) {
         [self failUnsupported:"setDepthClipMode clamp"];
+        return;
     }
+    _state.raster.depthClamp = depthClipMode == MTLDepthClipModeClamp;
 }
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
 {
-    if (mode != MTLVisibilityResultModeDisabled) {
-        [self failUnsupported:"setVisibilityResultMode"];
+    if (![self canRecord:"setVisibilityResultMode"] || _failed) {
+        return;
     }
+    if (_queryActive && mode != MTLVisibilityResultModeDisabled && [_queries isLastMode:mode offset:offset]) {
+        return;  // 같은 자리에 이어서 센다
+    }
+    [self endVisibilityQuery];
+    if (mode == MTLVisibilityResultModeDisabled) {
+        return;
+    }
+    if (_visibilityBuffer == nil || offset % sizeof(uint64_t) != 0 || _visibilityBuffer.length < sizeof(uint64_t) ||
+        offset > _visibilityBuffer.length - sizeof(uint64_t)) {
+        [self fail:[NSString stringWithFormat:@"visibility result offset %lu does not fit the pass's result buffer (%lu)", (unsigned long)offset,
+                                              (unsigned long)_visibilityBuffer.length]];
+        return;
+    }
+    if (_queries == nil) {
+        _queries = [[VVMetalOcclusionQueries alloc] initWithVulkan:_vulkan];
+        [_allQueries addObject:_queries];
+    }
+    // 한 자리를 나눠서 다시 쓰면 Vulkan 질의 결과가 앞 값을 덮어쓰므로 조용히 틀리지 않게 오류로 알린다
+    const int query = [_queries addMode:mode offset:offset];
+    if (query < 0) {
+        [self fail:[NSString stringWithFormat:@"visibility result offset %lu is used again in the same encoder", (unsigned long)offset]];
+        return;
+    }
+    VVMetalOcclusionQueries *queries = _queries;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        [queries begin:(uint32_t)query in:cb];
+    }];
+    _queryActive = YES;
+}
+
+- (void)endVisibilityQuery
+{
+    if (!_queryActive) {
+        return;
+    }
+    _queryActive = NO;
+    VVMetalOcclusionQueries *queries = _queries;
+    const uint32_t query = queries.count - 1;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        [queries end:query in:cb];
+    }];
+}
+
+#pragma mark 병렬 렌더 인코더의 하위 인코더 (WI-30.008)
+
+- (void)becomeChildOf:(VVMetalParallelRenderEncoder *)parent
+{
+    _parent = parent;
+}
+
+// 하위 인코더의 명령을 이 패스 뒤에 붙인다. 부모가 만든 순서대로 부른다.
+- (void)absorb:(VVMetalRenderEncoder *)child
+{
+    const NSUInteger base = _commands.count;
+    [child->_barriers enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
+        if (base + index > 0) {
+            [self->_barriers addIndex:base + index];
+        }
+    }];
+    [_commands addObjectsFromArray:child->_commands];
+    [_allQueries addObjectsFromArray:child->_allQueries];
+    [child->_commands removeAllObjects];
 }
 
 #pragma mark 버퍼·텍스처·샘플러
@@ -508,7 +783,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             [self fail:[NSString stringWithFormat:@"%s: no upload buffer", command]];
             return;
         }
-        [_recording retainObject:_uploadChunk];
+        [self keep:_uploadChunk];
         offset = [_uploadChunk copyBytes:bytes length:length alignment:alignment];
     }
     _buffers[stage][index] = _uploadChunk.buffer;
@@ -723,6 +998,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     const VVMetalShaderBinding *bindings = [_pipeline bindingsForStage:stage count:&count];
     VkDescriptorBufferInfo bufferInfos[count > 0 ? count : 1];
     VkDescriptorImageInfo imageInfos[count > 0 ? count : 1];
+    VkBufferView texelViews[count > 0 ? count : 1];
     VkWriteDescriptorSet writes[count > 0 ? count : 1];
     const char *stageName = stage == VVMetalStageVertex ? "vertex" : "fragment";
     for (NSUInteger i = 0; i < count; i++) {
@@ -735,7 +1011,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             if (buffer == nil) {
                 return [NSString stringWithFormat:@"%s buffer %u is not set", stageName, b.index];
             }
-            [_recording retainObject:buffer];
+            [self keep:buffer];
             bufferInfos[i] = (VkDescriptorBufferInfo){buffer.vkBuffer, _offsets[stage][b.index], VK_WHOLE_SIZE};
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &bufferInfos[i];
@@ -749,8 +1025,21 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
                 return [NSString stringWithFormat:@"%s texture %u is not set", stageName, b.index];
             }
             // IOSurface 텍스처면 여기서 올리기를 기록한다(렌더 패스 기록보다 앞, METAL-DESIGN §10.4)
-            if (![texture useInRecording:_recording write:storage]) {
+            if (![self use:texture write:storage]) {
                 return [NSString stringWithFormat:@"%s texture %u upload failed", stageName, b.index];
+            }
+            NSString *mismatch = [texture mismatchWithBinding:b];
+            if (mismatch != nil) {
+                return [NSString stringWithFormat:@"%s texture %u %@", stageName, b.index, mismatch];
+            }
+            if (b.texelBuffer) {
+                texelViews[i] = texture.texelBufferView;
+                if (texelViews[i] == VK_NULL_HANDLE) {
+                    return [NSString stringWithFormat:@"%s texture %u has no texel buffer view", stageName, b.index];
+                }
+                writes[i].descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                writes[i].pTexelBufferView = &texelViews[i];
+                break;
             }
             const VkImageView view = storage ? texture.storageView : texture.sampledView;
             if (view == VK_NULL_HANDLE) {
@@ -769,7 +1058,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             if (b.needsNormalizedCoordinates && sampler.usesPixelCoordinates) {
                 return [NSString stringWithFormat:@"%s sampler %u uses pixel coordinates with a non-constant texel offset", stageName, b.index];
             }
-            [_recording retainObject:sampler];
+            [self keep:sampler];
             imageInfos[i] = (VkDescriptorImageInfo){sampler.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
             writes[i].pImageInfo = &imageInfos[i];
@@ -818,7 +1107,7 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
     const VkPrimitiveTopology topology = topologyFor(type);
     NSString *topologyProblem = nil;
     // 묶음을 지정하지 않은 파이프라인은 그리기 묶음의 변형을 쓴다(WI-19.002, MA-74의 선 그리기)
-    const VkPipeline pipeline = [_pipeline pipelineForTopologyClass:classOf(topology) reason:&topologyProblem];
+    const VkPipeline pipeline = [_pipeline pipelineForTopologyClass:classOf(topology) raster:_state.raster reason:&topologyProblem];
     if (pipeline == VK_NULL_HANDLE) {
         [self fail:[NSString stringWithFormat:@"%s primitive type %lu: %@", command, (unsigned long)type, topologyProblem]];
         return nil;
@@ -830,6 +1119,9 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
 #endif
     if (_checkedPipeline != _pipeline) {
         NSString *mismatch = [_pipeline mismatchWithColorFormats:_colorFormats count:_colorCount depth:_depthFormat stencil:_stencilFormat];
+        if (mismatch == nil && _pipeline.sampleCount != MAX(_sampleCount, 1u)) {
+            mismatch = [NSString stringWithFormat:@"pipeline has %u samples, the pass %u", _pipeline.sampleCount, MAX(_sampleCount, 1u)];
+        }
         if (mismatch != nil) {
             [self fail:mismatch];
             return nil;
@@ -838,7 +1130,7 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
     }
     if (_arena == nil) {
         _arena = [[VVMetalRenderDescriptorArena alloc] initWithVulkan:_vulkan];
-        [_recording retainObject:_arena];
+        [self keep:_arena];
     }
     VkDescriptorSet sets[VVMetalStageCount];
     for (int stage = 0; stage < VVMetalStageCount; stage++) {
@@ -866,12 +1158,12 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
             [self fail:[NSString stringWithFormat:@"%s: vertex buffer %u for the vertex descriptor is not set", command, b]];
             return nil;
         }
-        [_recording retainObject:buffer];
+        [self keep:buffer];
         vertexBuffers[vertexCount] = buffer.vkBuffer;
         vertexOffsets[vertexCount] = _offsets[VVMetalStageVertex][b];
         vertexBindings[vertexCount++] = b;
     }
-    [_recording retainObject:_pipeline];
+    [self keep:_pipeline];
     VVDynamicState state = _state;
     VVMetalDepthStencilState *ds = _depthStencil;
     state.depthTest = ds != nil && ds.depthTestEnable && _depthFormat != VK_FORMAT_UNDEFINED;
@@ -890,11 +1182,16 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
     NSData *offsetData = [NSData dataWithBytes:vertexOffsets length:sizeof(VkDeviceSize) * vertexCount];
     NSData *bindingData = [NSData dataWithBytes:vertexBindings length:sizeof(uint32_t) * vertexCount];
     const VkDescriptorSet vertexSet = sets[VVMetalStageVertex], fragmentSet = sets[VVMetalStageFragment];
+    const VkDescriptorSet heapSet = _pipeline.usesResourceHeap ? _vulkan.resourceHeap.descriptorSet : VK_NULL_HANDLE;
     return ^(VkCommandBuffer cb) {
         const VkDescriptorSet boundSets[VVMetalStageCount] = {vertexSet, fragmentSet};
         ((PFN_vkCmdBindPipeline)[vulkan deviceProcAddr:"vkCmdBindPipeline"])(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         ((PFN_vkCmdBindDescriptorSets)[vulkan deviceProcAddr:"vkCmdBindDescriptorSets"])(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                                                                          VVMetalStageCount, boundSets, 0, NULL);
+        if (heapSet != VK_NULL_HANDLE) {
+            ((PFN_vkCmdBindDescriptorSets)[vulkan deviceProcAddr:"vkCmdBindDescriptorSets"])(
+                cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, VVMetalHeapDescriptorSet, 1, &heapSet, 0, NULL);
+        }
         const VkBuffer *buffers = vertexData.bytes;
         const VkDeviceSize *offsets = offsetData.bytes;
         const uint32_t *bindings = bindingData.bytes;
@@ -980,7 +1277,7 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
         return;
     }
     VVMetalBuffer *buffer = (VVMetalBuffer *)indexBuffer;
-    [_recording retainObject:buffer];
+    [self keep:buffer];
     const VkBuffer vkBuffer = buffer.vkBuffer;
     const VkIndexType type = indexType == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     VVMetalVulkan *vulkan = _vulkan;
@@ -1035,7 +1332,7 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
         [self fail:[NSString stringWithFormat:@"%s needs drawIndirectFirstInstance", command]];
         return nil;
     }
-    [_recording retainObject:(VVMetalBuffer *)indirectBuffer];
+    [self keep:(VVMetalBuffer *)indirectBuffer];
     return (VVMetalBuffer *)indirectBuffer;
 }
 
@@ -1077,7 +1374,7 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
         return;
     }
     VVMetalBuffer *indices = (VVMetalBuffer *)indexBuffer;
-    [_recording retainObject:indices];
+    [self keep:indices];
     const VkBuffer vkArguments = arguments.vkBuffer, vkIndices = indices.vkBuffer;
     const VkIndexType type = indexType == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     VVMetalVulkan *vulkan = _vulkan;
@@ -1099,7 +1396,12 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     if (![self canRecord:command]) {
         return;
     }
-    if (_commands.count > 0) {
+    if (_queryActive) {
+        // Vulkan 질의는 시작한 렌더링 안에서 끝나야 하는데 장벽은 렌더링을 나눈다
+        [self fail:@"render barrier while counting visible samples"];
+        return;
+    }
+    if (_commands.count > 0 || _parent != nil) {  // 하위 인코더의 첫 장벽은 앞 하위 인코더의 그리기와 나눈다
         [_barriers addIndex:_commands.count];
     }
 }
@@ -1121,9 +1423,11 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     // 첫 구간: 원래 불러오기, 저장은 늘 함
     for (uint32_t i = 0; i < _colorCount; i++) {
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colors[i].resolveMode = VK_RESOLVE_MODE_NONE;  // 해결은 마지막 구간에서만
     }
     depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth.resolveMode = stencil.resolveMode = VK_RESOLVE_MODE_NONE;
     PFN_vkCmdPipelineBarrier pipelineBarrier = (PFN_vkCmdPipelineBarrier)[_vulkan deviceProcAddr:"vkCmdPipelineBarrier"];
     const VkMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1147,9 +1451,12 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
                 // 마지막 구간은 원래 저장 동작
                 for (uint32_t c = 0; c < _colorCount; c++) {
                     colors[c].storeOp = _colorAttachments[c].storeOp;
+                    colors[c].resolveMode = _colorAttachments[c].resolveMode;
                 }
                 depth.storeOp = _depthAttachment.storeOp;
+                depth.resolveMode = _depthAttachment.resolveMode;
                 stencil.storeOp = _stencilAttachment.storeOp;
+                stencil.resolveMode = _stencilAttachment.resolveMode;
             }
             beginRendering(cb, &segment);
         }
@@ -1183,7 +1490,15 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     if (_ended) {
         return;
     }
+    if (!_failed) {
+        [self endVisibilityQuery];
+    }
     _ended = YES;
+    if (_parent != nil) {
+        _recording = nil;  // 명령은 부모가 끝날 때 재생한다
+        [_parent childEnded];
+        return;
+    }
     VVMetalVulkan *vulkan = _vulkan;
     if (!_failed && !vulkan.deviceLost) {
         // 첨부를 쓴다고 알린다(IOSurface 텍스처면 패스 앞에 올리기, 끝에서 되돌리기, METAL-DESIGN §10.4)
@@ -1201,10 +1516,21 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
             attachments[attachmentCount++] = _stencilTexture;
         }
         for (uint32_t i = 0; i < attachmentCount; i++) {
-            if (![attachments[i] useInRecording:_recording write:YES]) {
+            if (![self use:attachments[i] write:YES]) {
                 [self fail:@"attachment upload failed"];
                 break;
             }
+        }
+        for (VVMetalTexture *target in _resolveTextures) {
+            if (![self use:target write:YES]) {
+                [self fail:@"resolve texture upload failed"];
+                break;
+            }
+        }
+        // Vulkan은 깊이와 스텐실을 둘 다 해결할 때 방법이 같아야 하는 장치가 있다
+        if (_depthAttachment.resolveMode != VK_RESOLVE_MODE_NONE && _stencilAttachment.resolveMode != VK_RESOLVE_MODE_NONE &&
+            _depthAttachment.resolveMode != _stencilAttachment.resolveMode && !vulkan.features.independentResolve) {
+            [self fail:@"different depth and stencil resolve filters"];
         }
     }
     if (!_failed && !vulkan.deviceLost) {
@@ -1220,7 +1546,16 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
         };
         PFN_vkCmdBeginRendering beginRendering = (PFN_vkCmdBeginRendering)[vulkan deviceProcAddr:"vkCmdBeginRendering"];
         PFN_vkCmdEndRendering endRendering = (PFN_vkCmdEndRendering)[vulkan deviceProcAddr:"vkCmdEndRendering"];
-        if (_barriers.count == 0) {
+        for (VVMetalOcclusionQueries *queries in _allQueries) {
+            if (![queries resetIn:cb]) {
+                [self fail:@"occlusion query pool not created"];
+            }
+        }
+        // 뒤에 그리기가 없는 장벽은 나눌 것이 없다. 남겨 두면 마지막 구간의 저장·해결 동작이 되돌려지지 않는다(WI-30.008)
+        [_barriers removeIndexesInRange:NSMakeRange(_commands.count, NSNotFound - 1 - _commands.count)];
+        if (_failed) {
+            // 아래 명령을 기록하지 않는다. 명령 버퍼는 오류로 끝난다.
+        } else if (_barriers.count == 0) {
             beginRendering(cb, &info);
             for (VVRenderCommand command in _commands) {
                 command(cb);
@@ -1230,6 +1565,14 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
             [self replayWithBarriers:cb info:info begin:beginRendering end:endRendering];
         }
         [_recording barrierAfterCommand];
+        if (_allQueries.count > 0 && !_failed) {
+            for (VVMetalOcclusionQueries *queries in _allQueries) {
+                [queries copyResultsTo:_visibilityBuffer.vkBuffer in:cb];
+                [_recording retainObject:queries];
+            }
+            [_recording retainObject:_visibilityBuffer];
+            [_recording barrierAfterCommand];
+        }
     }
     [_commands removeAllObjects];
     // 기록은 명령 버퍼가 완료까지 쥔다. 인코더는 자동 해제 풀에 오래 남을 수 있으므로 여기서 놓아, GPU가 끝나면 기록이 쥔
@@ -1243,7 +1586,7 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
 // 검증 레이어가 묻는다(WI-29.011). 명령 버퍼가 인코더의 주인이고, 끝난 인코더는 nil이다(레이어가 이것으로 인코딩이 끝났는지 본다).
 - (id<MTLCommandBuffer>)commandBuffer
 {
-    return _ended ? nil : (id<MTLCommandBuffer>)_owner;
+    return _ended ? nil : _parent != nil ? _parent.commandBuffer : (id<MTLCommandBuffer>)_owner;
 }
 
 - (id<MTLDevice>)device
@@ -1273,17 +1616,44 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
 {
 }
 
-// 자원 사용 선언과 펜스·장벽: 기록 사이 장벽이 전역 메모리 장벽이라(VVMetalRecording) 할 일이 없다.
+// argument buffer로 쓰는 자원(WI-30.010): 완료까지 붙잡고, IOSurface·버퍼를 감싼 텍스처는 올리기·되돌리기를 연결한다(패스 기록보다
+// 앞). 순서는 기록 사이의 전역 메모리 장벽이 지킨다(VVMetalRecording).
+- (void)useResourceInPass:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{
+    if (![self canRecord:"useResource"] || _failed || resource == nil) {
+        return;
+    }
+    if ([(id)resource isKindOfClass:[VVMetalTexture class]]) {
+        if (![self use:(VVMetalTexture *)resource write:(usage & MTLResourceUsageWrite) != 0]) {
+            [self fail:@"useResource: texture upload failed"];
+        }
+    } else {
+        [self keep:resource];
+    }
+}
+
+- (void)useHeapInPass:(id<MTLHeap>)heap
+{
+    if ([self canRecord:"useHeap"] && !_failed && heap != nil) {
+        [self keep:heap];
+    }
+}
+
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
+    [self useResourceInPass:resource usage:usage];
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
+    [self useResourceInPass:resource usage:usage];
 }
 
 - (void)useResources:(const id<MTLResource> _Nonnull[_Nonnull])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
 {
+    for (NSUInteger i = 0; i < count; i++) {
+        [self useResourceInPass:resources[i] usage:usage];
+    }
 }
 
 - (void)useResources:(const id<MTLResource> _Nonnull[_Nonnull])resources
@@ -1291,22 +1661,33 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
                usage:(MTLResourceUsage)usage
               stages:(MTLRenderStages)stages
 {
+    for (NSUInteger i = 0; i < count; i++) {
+        [self useResourceInPass:resources[i] usage:usage];
+    }
 }
 
 - (void)useHeap:(id<MTLHeap>)heap
 {
+    [self useHeapInPass:heap];
 }
 
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages
 {
+    [self useHeapInPass:heap];
 }
 
 - (void)useHeaps:(const id<MTLHeap> _Nonnull[_Nonnull])heaps count:(NSUInteger)count
 {
+    for (NSUInteger i = 0; i < count; i++) {
+        [self useHeapInPass:heaps[i]];
+    }
 }
 
 - (void)useHeaps:(const id<MTLHeap> _Nonnull[_Nonnull])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages
 {
+    for (NSUInteger i = 0; i < count; i++) {
+        [self useHeapInPass:heaps[i]];
+    }
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
@@ -1393,16 +1774,34 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
 }
 
 // 미룬 저장 방식(MTLStoreActionUnknown으로 시작한 패스): 패스는 늘 저장하므로 Store는 이미 지켜졌고 DontCare는 저장해도 맞다.
-- (void)acceptDeferredStore:(MTLStoreAction)action command:(const char *)command
+// 다중 표본 해결은 여기서 켠다(WI-30.007). 패스는 endEncoding에서 기록하므로 늦지 않다.
+- (void)acceptDeferredStore:(MTLStoreAction)action
+                 attachment:(VkRenderingAttachmentInfo *)attachment
+                    resolve:(VkResolveModeFlagBits)resolve
+                    command:(const char *)command
 {
-    if (action != MTLStoreActionStore && action != MTLStoreActionDontCare) {
+    const BOOL resolves = action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve;
+    if (action != MTLStoreActionStore && action != MTLStoreActionDontCare && !resolves) {
         [self failUnsupported:command];
+        return;
     }
+    if (resolves && attachment->resolveImageView == VK_NULL_HANDLE) {
+        [self fail:[NSString stringWithFormat:@"%s resolves without a resolve texture", command]];
+        return;
+    }
+    attachment->resolveMode = resolves ? resolve : VK_RESOLVE_MODE_NONE;
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
 {
-    [self acceptDeferredStore:storeAction command:"setColorStoreAction"];
+    if (colorAttachmentIndex >= VVMetalMaxColorAttachments) {
+        [self fail:@"setColorStoreAction index out of range"];
+        return;
+    }
+    [self acceptDeferredStore:storeAction
+                   attachment:&_colorAttachments[colorAttachmentIndex]
+                      resolve:_colorResolveModes[colorAttachmentIndex]
+                      command:"setColorStoreAction"];
 }
 
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex
@@ -1414,7 +1813,7 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction
 {
-    [self acceptDeferredStore:storeAction command:"setDepthStoreAction"];
+    [self acceptDeferredStore:storeAction attachment:&_depthAttachment resolve:_depthResolveMode command:"setDepthStoreAction"];
 }
 
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
@@ -1563,7 +1962,7 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction
 {
-    [self acceptDeferredStore:storeAction command:"setStencilStoreAction"];
+    [self acceptDeferredStore:storeAction attachment:&_stencilAttachment resolve:_stencilResolveMode command:"setStencilStoreAction"];
 }
 
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
@@ -1779,6 +2178,161 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
 {
     [self endEncoding];
     return nil;
+}
+
+@end
+
+#pragma mark - 병렬 렌더 인코더 (WI-30.008)
+
+// 패스 하나를 여러 하위 인코더로 나눠 기록한다. 하위 인코더는 명령을 모으기만 하고, 부모가 끝날 때 만든 순서대로 한 패스로 재생한다.
+// 하위 인코더는 서로 다른 스레드에서 쓸 수 있다(하나의 하위 인코더는 한 스레드에서만, Metal 규칙).
+@implementation VVMetalParallelRenderEncoder {
+    id<VVMetalEncoderOwner> _owner;
+    VVMetalRecording *_recording;
+    id<MTLDevice> _device;
+    MTLRenderPassDescriptor *_descriptor;
+    VVMetalRenderEncoder *_pass;  // 패스 전체를 기록하는 인코더. 첨부와 저장 동작을 맡는다
+    NSMutableArray<VVMetalRenderEncoder *> *_children;
+    NSUInteger _open;
+    BOOL _ended;
+    NSString *_label;
+}
+
++ (instancetype)encoderWithOwner:(id<VVMetalEncoderOwner>)owner
+                       recording:(VVMetalRecording *)recording
+                          device:(id<MTLDevice>)device
+                      descriptor:(MTLRenderPassDescriptor *)descriptor
+{
+    VVMetalRenderEncoder *pass = [VVMetalRenderEncoder encoderWithOwner:owner recording:recording device:device descriptor:descriptor];
+    if (pass == nil) {
+        return nil;
+    }
+    VVMetalParallelRenderEncoder *encoder = [[VVMetalParallelRenderEncoder alloc] initPrivate];
+    encoder->_owner = owner;
+    encoder->_recording = recording;
+    encoder->_device = device;
+    encoder->_descriptor = [descriptor copy];
+    encoder->_pass = pass;
+    encoder->_children = [NSMutableArray array];
+    return encoder;
+}
+
+- (instancetype)initPrivate
+{
+    return [super init];
+}
+
+- (nullable id<MTLRenderCommandEncoder>)renderCommandEncoder
+{
+    @synchronized(self) {
+        if (_ended) {
+            [_owner encoderFailed:@"renderCommandEncoder after the parallel encoder ended"];
+            return nil;
+        }
+        VVMetalRenderEncoder *child = [VVMetalRenderEncoder encoderWithOwner:_owner recording:_recording device:_device descriptor:_descriptor];
+        if (child == nil) {
+            [_owner encoderFailed:@"parallel render encoder: child not created"];
+            return nil;
+        }
+        [child becomeChildOf:self];
+        [_children addObject:child];
+        _open++;
+        return child;
+    }
+}
+
+- (void)childEnded
+{
+    @synchronized(self) {
+        _open--;
+    }
+}
+
+- (void)endEncoding
+{
+    @synchronized(self) {
+        if (_ended) {
+            return;
+        }
+        _ended = YES;
+        if (_open > 0) {
+            [_owner encoderFailed:[NSString stringWithFormat:@"parallel render encoder ended with %lu open encoders", (unsigned long)_open]];
+        } else {
+            for (VVMetalRenderEncoder *child in _children) {
+                [_pass absorb:child];
+            }
+        }
+        [_pass endEncoding];
+        [_children removeAllObjects];
+        _recording = nil;
+    }
+}
+
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    return _ended ? nil : (id<MTLCommandBuffer>)_owner;
+}
+
+- (id<MTLDevice>)device
+{
+    return _device;
+}
+
+- (NSString *)label
+{
+    return _label;
+}
+
+- (void)setLabel:(NSString *)label
+{
+    _label = [label copy];
+}
+
+- (void)insertDebugSignpost:(NSString *)string
+{
+}
+
+- (void)pushDebugGroup:(NSString *)string
+{
+}
+
+- (void)popDebugGroup
+{
+}
+
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages API_AVAILABLE(macos(26.0))
+{
+    // 명령 버퍼 사이에는 늘 장벽을 넣는다(VVMetalRecording)
+}
+
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
+{
+    [_pass setColorStoreAction:storeAction atIndex:colorAttachmentIndex];
+}
+
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction
+{
+    [_pass setDepthStoreAction:storeAction];
+}
+
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction
+{
+    [_pass setStencilStoreAction:storeAction];
+}
+
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex
+{
+    [_pass setColorStoreActionOptions:storeActionOptions atIndex:colorAttachmentIndex];
+}
+
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
+{
+    [_pass setDepthStoreActionOptions:storeActionOptions];
+}
+
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
+{
+    [_pass setStencilStoreActionOptions:storeActionOptions];
 }
 
 @end

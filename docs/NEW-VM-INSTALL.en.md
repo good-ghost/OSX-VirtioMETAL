@@ -8,7 +8,7 @@ Starting with VirtioVGA 0.9.0, installation is done with an installer package (`
 
 | Item | Condition |
 | ---- | ---- |
-| Guest | Intel (x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241` or 26.7.3 `25G342` (from 0.14.0; per-build differences in [INSTALL.en.md](INSTALL.en.md#supported-macos-builds)) |
+| Guest | Intel (x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342` or 26.7.4 `25G429` (from 0.14.0; 15.8.4 and 26.7.4 from 0.16.0; per-build differences in [INSTALL.en.md](INSTALL.en.md#supported-macos-builds)) |
 | Host | QEMU/KVM (OSX-KVM). The display device must be `-device virtio-vga` (or `virtio-vga-gl`) |
 | Boot loader | OpenCore. Verified version: 1.0.6. `Disabled` is recommended for `Misc > Security > SecureBootModel` |
 | Privileges | An administrator account (sudo) on the guest |
@@ -167,7 +167,18 @@ When reporting a problem, please send the `vvstat --log 40` output together with
 sudo "/Library/Application Support/VirtioVGA/uninstall.sh"
 ```
 
-In order, it disables the helper kext in OpenCore (`Enabled false` after a backup), deletes the agent and the main driver, and then rebuilds the auxiliary kernel collection. Reboot when it finishes. If only the helper kext remains and the main driver is gone, the existing display driver is also blocked and no screen appears, so do not delete things by hand; use this script. The auxiliary kernel collection rebuild step of the removal script has not yet actually been run.
+In order, it disables the helper kext in OpenCore (`Enabled false` after a backup), deletes the agent and the main driver, and then rebuilds the auxiliary kernel collection. Reboot when it finishes. If only the helper kext remains and the main driver is gone, the existing display driver is also blocked and no screen appears, so do not delete things by hand; use this script. This procedure was run on 13, 14, 15 and 26, and each booted normally afterwards (WI-30.011).
+
+The following stays after removal. Leaving it did not affect booting.
+
+| What stays | Description |
+| ---------- | ----------- |
+| `OC/Kexts/VirtioVGANdrvBlocker.kext` on the EFI and its entry in `config.plist` | It is `Enabled false`, so it is not loaded. Installing again turns the entry on |
+| `config.plist` backups on the EFI | Copies made each time the settings were changed |
+| `vvideo_3d=1 vvideo_metal=1` in boot-args | If you added them to use the Metal device. Nothing reads them without the driver |
+| `/Library/GPUBundles/VirtioMetal.bundle`, `/Library/Application Support/VirtioMetal` | If you installed the Metal bundle separately. See [METAL.en.md](METAL.en.md) for how to remove it |
+
+On 14, running `pkgutil` right after the first boot following removal sometimes makes the macOS kernel panic and restart. It is normal after that restart ([INSTALL.en.md §8](INSTALL.en.md)).
 
 ## 10. Upgrading from versions before 0.9.0
 

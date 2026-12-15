@@ -73,6 +73,7 @@ enum class Op : uint16_t {
     ImageWrite = 99,
     ImageQuerySizeLod = 103,
     ImageQuerySize = 104,
+    ImageQuerySamples = 107,
     ImageQueryLevels = 106,
     ConvertFToU = 109,
     ConvertFToS = 110,
@@ -81,6 +82,7 @@ enum class Op : uint16_t {
     UConvert = 113,
     SConvert = 114,
     FConvert = 115,
+    ConvertUToPtr = 120,
     Bitcast = 124,
     FNegate = 127,
     IAdd = 128,
@@ -256,8 +258,20 @@ enum class Capability : uint32_t {
     DrawParameters = 4427,   // BaseVertex·BaseInstance 내장 변수(SPIR-V 1.3부터 핵심)
     // 텍스처(WI-15.005)
     MinLod = 42,
+    ImageCubeArray = 34,
     Sampled1D = 43,
     Image1D = 44,
+    SampledCubeArray = 45,
+    SampledBuffer = 46,  // texture_buffer(WI-30.006)
+    ImageBuffer = 47,
+    // argument buffer(WI-30.009, SPIR-V 1.5부터 핵심)
+    ShaderNonUniform = 5301,
+    RuntimeDescriptorArray = 5302,
+    SampledImageArrayNonUniformIndexing = 5307,
+    StorageImageArrayNonUniformIndexing = 5309,
+    UniformTexelBufferArrayNonUniformIndexing = 5311,
+    StorageTexelBufferArrayNonUniformIndexing = 5312,
+    PhysicalStorageBufferAddresses = 5347,
     ImageQuery = 50,
     StorageImageReadWithoutFormat = 55,
     StorageImageWriteWithoutFormat = 56,
@@ -272,17 +286,21 @@ enum class Capability : uint32_t {
 };
 
 // §3.8 Dim, §3.11 Image Format, §3.14 Image Operands
-enum class Dim : uint32_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, Cube = 3 };
+enum class Dim : uint32_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, Cube = 3, Buffer = 5 };
 inline constexpr uint32_t kImageFormatUnknown = 0;
 inline constexpr uint32_t kImageOperandBias = 0x1;
 inline constexpr uint32_t kImageOperandLod = 0x2;
 inline constexpr uint32_t kImageOperandGrad = 0x4;
 inline constexpr uint32_t kImageOperandConstOffset = 0x8;
+inline constexpr uint32_t kImageOperandSample = 0x40;
 inline constexpr uint32_t kImageOperandMinLod = 0x80;
+
+inline constexpr uint32_t kMemoryAccessAligned = 0x2;  // §3.26, 뒤에 정렬 바이트 수
 
 // §3.4 Addressing Model, §3.5 Memory Model
 enum class AddressingModel : uint32_t {
     Logical = 0,
+    PhysicalStorageBuffer64 = 5348,  // argument buffer의 버퍼 포인터(WI-30.009)
 };
 enum class MemoryModel : uint32_t {
     GLSL450 = 1,
@@ -313,6 +331,7 @@ enum class StorageClass : uint32_t {
     Function = 7,  // 지역 변수(WI-17.002)
     PushConstant = 9,  // 격자 크기(WI-29.010)
     StorageBuffer = 12,
+    PhysicalStorageBuffer = 5349,  // WI-30.009
 };
 
 // §3.20 Decoration
@@ -332,6 +351,7 @@ enum class Decoration : uint32_t {
     Binding = 33,
     DescriptorSet = 34,
     Offset = 35,
+    NonUniform = 5300,  // WI-30.009
 };
 
 // §3.21 BuiltIn
@@ -341,6 +361,8 @@ enum class BuiltIn : uint32_t {
     FragCoord = 15,
     PointCoord = 16,
     FrontFacing = 17,
+    SampleId = 18,    // WI-30.007
+    SampleMask = 20,
     FragDepth = 22,
     NumWorkgroups = 24,
     WorkgroupSize = 25,

@@ -150,3 +150,13 @@
 | ---- | ---- |
 | 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
 | 만든 방법 | `pointer`는 `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib`, 나머지는 같은 장치의 `newLibraryWithSource:` 함수 객체에서 `-bitcodeData`를 파일로 저장 (개발 VM, 2026-12-13) |
+
+## 앱 기능 fixture (WI-30.005~010)
+
+`appfeature.<이름>.bc`는 `appfeature.metal`의 함수(큐브 배열, texture buffer, 다중 표본)입니다. `AppFeatureTests.cpp`가 변환해 `feature_<이름>.spv`로 남기면 `spirv-val`로 검사하고, 값은 VM의 `tests/metal/mtlfeature.m`이 CPU 기준값과 비교합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/appfeature.metal` (개발 VM, 2026-12-15) |
+| 파일 이름 | `feature_<이름>.source.bc` → `appfeature.<이름>.bc`. argument buffer 함수는 `argbuffer.metal`에서 같은 방법으로 만든 `argbuffer.<이름>.bc`(WI-30.009에서 씀) |

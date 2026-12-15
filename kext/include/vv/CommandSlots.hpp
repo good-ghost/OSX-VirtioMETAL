@@ -132,6 +132,17 @@ public:
         return true;
     }
 
+    // 장치가 쥐고 있는 명령이 있는지. Poll 방식이 확인 주기를 고를 때 쓴다(WI-30.004).
+    bool hasInFlight() const
+    {
+        for (uint32_t i = 0; i < Capacity; ++i) {
+            if (mSlots[i].state == SlotState::InFlight) {
+                return true;
+            }
+        }
+        return false;
+    }
+
 private:
     struct Slot {
         SlotState state = SlotState::Free;

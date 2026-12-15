@@ -8,9 +8,9 @@
 #include <string.h>
 
 // 비공개 인터페이스를 확인한 빌드(MA-114·120·121): macOS 13.7.8, 14.8.9, 15.8.3, 26.7.3 (x86_64). 공백으로 나눈다.
-#define VV_METAL_SUPPORTED_BUILDS "22H730 23J631 24H241 25G342"
+#define VV_METAL_SUPPORTED_BUILDS "22H730 23J631 24H241 24H326 25G342 25G429"
 // WindowServer 합성(켬 조건)을 허용하는 빌드(Q-30 결정 C: 빌드별 켬 조건 시험을 통과한 빌드만). 시험을 통과하면 늘린다.
-#define VV_METAL_WINDOWSERVER_BUILDS "22H730 23J631 24H241"
+#define VV_METAL_WINDOWSERVER_BUILDS "22H730 23J631 24H241 24H326"
 
 // 켬 조건 시험 표시 파일(WI-29.001, REQ-130). 디버그 번들에서만 뜻이 있고, root 소유 일반 파일이어야 한다.
 // packaging/metal-ws.sh의 TEST_MARKER와 같아야 한다(`on --test`가 만들고 `off`가 지움).

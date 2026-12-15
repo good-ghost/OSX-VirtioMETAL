@@ -12,7 +12,7 @@ namespace vv::virtio {
 enum class IrqMode : int {
     MsiX = 0,  // 기본. 벡터 3개 (config, controlq, cursorq)
     Intx = 1,  // 레거시 레벨 인터럽트 + ISR 레지스터
-    Poll = 2,  // 디버그용. 타이머로 used 링과 config 이벤트를 확인한다
+    Poll = 2,  // 타이머로 used 링과 config 이벤트를 확인한다. MSI-X를 쓸 수 없는 13·14의 방식이다(MA-121)
 };
 
 // boot-arg `vvideo_irq=<0|1|2>`. 범위 밖이면 기본값(MSI-X).
@@ -85,6 +85,34 @@ constexpr IrqMode effectiveIrqMode(IrqMode requested, uint16_t msixSources, bool
     }
     return IrqMode::Poll;
 }
+
+// Poll 방식의 확인 주기(WI-30.004, REQ-135). 장치가 쥔 명령이 있을 때만 자주 확인해 완료를 늦게 알아채는 시간을 줄이고,
+// 없으면 config 이벤트만 보면 되므로 긴 주기로 돌아가 쉴 때의 CPU 사용을 늘리지 않는다.
+inline constexpr uint32_t kPollIdleIntervalMs = 10;
+inline constexpr uint32_t kPollBusyIntervalMs = 1;
+
+constexpr uint32_t pollIntervalMs(bool commandsInFlight)
+{
+    return commandsInFlight ? kPollBusyIntervalMs : kPollIdleIntervalMs;
+}
+
+// 짧은 주기일 때 config를 언제 볼지 센다. config 읽기는 VM을 빠져나가므로 주기가 짧아져도 전과 같은 간격으로만 읽는다.
+class PollConfigPacer {
+public:
+    // 지난 확인 뒤 elapsedMs가 지났다. 이번에 config도 확인해야 하면 true.
+    bool due(uint32_t elapsedMs)
+    {
+        mSinceMs += elapsedMs;
+        if (mSinceMs < kPollIdleIntervalMs) {
+            return false;
+        }
+        mSinceMs = 0;
+        return true;
+    }
+
+private:
+    uint32_t mSinceMs = 0;
+};
 
 // §4.1.4.5 ISR 값 해석 (INTx일 때만 의미가 있다)
 constexpr bool isrHasQueueEvent(uint8_t isr)

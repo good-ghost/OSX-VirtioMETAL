@@ -403,6 +403,7 @@ IOReturn VirtioGpuDevice::submitRender(uint32_t index, uint32_t ring, const void
         if (!mTestMuteControl) {
             mTransport->notifyQueue(queue);
         }
+        pollSoon();
         *sequenceOut = sequence;
         return kIOReturnSuccess;
     });

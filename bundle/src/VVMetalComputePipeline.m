@@ -7,6 +7,8 @@
 // 함수 객체에서만 오지만, 앱이 준 망가진 metallib에서 나올 수 있다(MA-45). 멈춰서 메모리를 늘리는 경우는 감시가 끝낸다.
 #import "VVMetalComputePipeline.h"
 
+#import "VVMetalResourceHeap.h"
+
 #import <objc/message.h>
 #import <os/lock.h>
 
@@ -96,6 +98,7 @@ static BOOL spirvUsesInt64(const uint32_t *words, size_t count)
     uint32_t _bufferMask;
     uint32_t _threadgroupMask;
     BOOL _usesGridConstants;
+    BOOL _usesResourceHeap;
     uint32_t _optionalBufferMask;
     VVMetalBuffer *_zeroBuffer;  // _optionalBufferMask가 0이 아닐 때만
     NSArray *_reflected;  // 인자 정보(WI-29.010)
@@ -245,11 +248,15 @@ static NSData *functionBitcode(id<MTLFunction> function)
         }
     }
     _usesGridConstants = converted.uses_grid_constants != 0;
+    _usesResourceHeap = converted.uses_resource_heap != 0;
     _reflected = VVMetalBindingsFromResult(&converted);
     NSError *failure = nil;
     // 텍스처·샘플러도 렌더 파이프라인과 같은 binding으로 묶는다(WI-20.007, MPS 이미지 커널, MA-81).
     if (!_vulkan.supportsShaderInt64 && spirvUsesInt64(converted.words, converted.word_count)) {
         failure = pipelineError(MTLLibraryErrorUnsupported, @"function needs 64-bit integers but the Vulkan device has no shaderInt64");
+    } else if ((converted.uses_resource_heap != 0 && _vulkan.resourceHeap == nil) ||
+               (converted.uses_buffer_addresses != 0 && !_vulkan.features.argumentBuffers)) {
+        failure = pipelineError(MTLLibraryErrorUnsupported, @"function uses an argument buffer but the Vulkan device does not support it");
     } else {
         failure = [self createShader:converted.words wordCount:converted.word_count];
     }
@@ -317,22 +324,10 @@ static NSData *functionBitcode(id<MTLFunction> function)
     _immutableSamplers = [NSMutableArray array];
     for (size_t i = 0; i < convertedCount; i++) {
         const vvair2spv_binding *b = &converted[i];
-        VkDescriptorType type;
-        switch (b->kind) {
-        case VVAIR2SPV_BINDING_BUFFER:
+        if (b->kind == VVAIR2SPV_BINDING_BUFFER) {
             continue;  // 위에서 bufferMask로 넣었다
-        case VVAIR2SPV_BINDING_SAMPLED_IMAGE:
-            type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            break;
-        case VVAIR2SPV_BINDING_STORAGE_IMAGE:
-            type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            break;
-        case VVAIR2SPV_BINDING_SAMPLER:
-        case VVAIR2SPV_BINDING_CONSTANT_SAMPLER:
-        default:
-            type = VK_DESCRIPTOR_TYPE_SAMPLER;
-            break;
         }
+        const VkDescriptorType type = VVMetalDescriptorType(b);
         bindings[bindingCount] = (VkDescriptorSetLayoutBinding){
             .binding = b->binding, .descriptorType = type, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
         if (b->kind == VVAIR2SPV_BINDING_CONSTANT_SAMPLER) {
@@ -345,7 +340,7 @@ static NSData *functionBitcode(id<MTLFunction> function)
             immutable[i] = sampler.sampler;
             bindings[bindingCount].pImmutableSamplers = &immutable[i];
         } else {
-            const VVMetalShaderBinding record = {b->binding, b->kind, b->index, b->requires_normalized_coordinates != 0};
+            const VVMetalShaderBinding record = VVMetalShaderBindingOf(b);
             [_imageBindings appendBytes:&record length:sizeof record];
         }
         bindingCount++;
@@ -359,11 +354,13 @@ static NSData *functionBitcode(id<MTLFunction> function)
     if (result != VK_SUCCESS) {
         return pipelineError(MTLLibraryErrorInternal, [NSString stringWithFormat:@"vkCreateDescriptorSetLayout %d", result]);
     }
+    VVMetalResourceHeap *heap = _usesResourceHeap ? _vulkan.resourceHeap : nil;
+    const VkDescriptorSetLayout sets[VVMetalHeapDescriptorSet + 1] = {_setLayout, heap.emptyLayout, heap.layout};
     const VkPushConstantRange gridConstants = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VVMetalGridConstants)};
     const VkPipelineLayoutCreateInfo layoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1,
-        .pSetLayouts = &_setLayout,
+        .setLayoutCount = heap != nil ? VVMetalHeapDescriptorSet + 1 : 1,
+        .pSetLayouts = sets,
         .pushConstantRangeCount = _usesGridConstants ? 1 : 0,
         .pPushConstantRanges = &gridConstants,
     };
@@ -516,6 +513,11 @@ static NSData *functionBitcode(id<MTLFunction> function)
 - (VVMetalBuffer *)substituteForBuffer:(uint32_t)slot
 {
     return (_optionalBufferMask & (1u << slot)) != 0 ? _zeroBuffer : nil;
+}
+
+- (BOOL)usesResourceHeap
+{
+    return _usesResourceHeap;
 }
 
 - (BOOL)usesGridConstants

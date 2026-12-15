@@ -309,14 +309,23 @@ static void testUnsupportedIsAnError(void)
 {
     uint32_t p[4];
     check(!render(NO, ^(id<MTLRenderCommandEncoder> e) {
-        [e setTriangleFillMode:MTLTriangleFillModeLines];
+        const MTLViewport views[2] = {{0, 0, 2, 2, 0, 1}, {0, 0, 1, 1, 0, 1}};
+        [e setViewports:views count:2];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-    }, p), "unsupported: line fill mode is an error");
+    }, p), "unsupported: more than one viewport is an error");
     check(render(NO, ^(id<MTLRenderCommandEncoder> e) {
         [e setTriangleFillMode:MTLTriangleFillModeFill];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     }, p) && p[0] == kGreen, "unsupported: default state still works");
-    check(!gDevice.supportsBCTextureCompression && !gDevice.supports32BitMSAA, "unsupported: BC and 32-bit MSAA are not claimed");
+    // 답은 만들 수 있는지와 같아야 한다(WI-30.007)
+    MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
+    d.textureType = MTLTextureType2DMultisample;
+    d.pixelFormat = MTLPixelFormatRGBA32Float;
+    d.width = d.height = 8;
+    d.sampleCount = 4;
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget;
+    check(gDevice.supports32BitMSAA == ([gDevice newTextureWithDescriptor:d] != nil), "supports32BitMSAA matches texture creation");
 }
 
 int main(void)

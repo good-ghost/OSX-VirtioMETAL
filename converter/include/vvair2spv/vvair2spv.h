@@ -41,8 +41,9 @@ typedef struct vvair2spv_binding {
     uint32_t binding;
     vvair2spv_binding_kind kind;
     uint32_t index;           /* [[buffer/texture/sampler(n)]]의 n, constexpr sampler는 셰이더 안 순번 */
-    uint32_t dimension;       /* 이미지: 1·2·3, 큐브 4 */
+    uint32_t dimension;       /* 이미지: 1·2·3, 큐브 4, texture_buffer 5(texel buffer, WI-30.006) */
     uint32_t arrayed;         /* 이미지: 배열이면 1 */
+    uint32_t multisampled;    /* 이미지: 다중 표본이면 1(WI-30.007) */
     uint64_t sampler_state[2]; /* CONSTANT_SAMPLER: vvair2spv_decode_constant_sampler로 푼다 */
     /* SAMPLER: 0이 아니면 정규 좌표 샘플러로 보고 변환했다(상수가 아닌 텍셀 오프셋). 픽셀 좌표 샘플러를 묶으면 결과가 틀리므로
      * 부르는 쪽이 거절해야 한다(WI-29.010b). */
@@ -73,6 +74,17 @@ typedef enum vvair2spv_argument_kind {
     VVAIR2SPV_ARGUMENT_SAMPLER = 3,     /* MTLBindingTypeSampler */
 } vvair2spv_argument_kind;
 
+/* argument buffer의 자리 종류(WI-30.009). BUFFER·TEXTURE·SAMPLER는 8바이트, CONSTANT는 값 그대로다. */
+typedef enum vvair2spv_indirect_kind {
+    VVAIR2SPV_INDIRECT_NONE = 0,
+    VVAIR2SPV_INDIRECT_BUFFER = 1,
+    VVAIR2SPV_INDIRECT_TEXTURE = 2,
+    VVAIR2SPV_INDIRECT_SAMPLER = 3,
+    VVAIR2SPV_INDIRECT_CONSTANT = 4,
+    VVAIR2SPV_INDIRECT_STRUCT = 5, /* 안쪽 필드가 자리를 가진다. index는 안쪽 번호의 시작 */
+    VVAIR2SPV_INDIRECT_OTHER = 6,  /* 간접 명령 버퍼·함수 테이블 등 지원하지 않는 것 */
+} vvair2spv_indirect_kind;
+
 /* 버퍼가 가리키는 구조체의 필드. 중첩 구조체의 필드는 바깥 필드 바로 뒤에 이어진다. */
 typedef struct vvair2spv_struct_member {
     char *name;
@@ -82,6 +94,9 @@ typedef struct vvair2spv_struct_member {
     uint32_t array_length; /* 0이면 배열이 아님 */
     uint32_t parent;       /* 바깥 필드의 (번호 + 1), 맨 위면 0 */
     int is_struct;
+    vvair2spv_indirect_kind indirect_kind;
+    uint32_t indirect_index; /* [[id(n)]]의 n. 안쪽 필드는 바깥 필드의 index에 더한다 */
+    uint32_t indirect_count;
 } vvair2spv_struct_member;
 
 typedef struct vvair2spv_argument {
@@ -95,6 +110,7 @@ typedef struct vvair2spv_argument {
     int used;         /* 함수가 실제로 쓰는지 */
     vvair2spv_struct_member *members;
     size_t member_count;
+    int argument_buffer; /* 0이 아니면 argument buffer(air.indirect_buffer, WI-30.009) */
 } vvair2spv_argument;
 
 typedef struct vvair2spv_result {
@@ -121,6 +137,11 @@ typedef struct vvair2spv_result {
     /* 커널: 0이 아니면 push constant 32바이트(offset 0 uvec3 threads_per_grid, 16 uvec3 threadgroups_per_grid, 모르면 0)를
      * 읽는다. dispatch가 정한 threadgroup 크기는 SpecId 3~5(기본 0 = SpecId 0~2와 같음)이다(WI-29.010, METAL-DESIGN §5.3). */
     int uses_grid_constants;
+    /* argument buffer(WI-30.009, METAL-DESIGN §5.11). uses_resource_heap: descriptor set 2의 런타임 배열을 쓴다
+     * (binding 0 표본 이미지, 1 저장 이미지, 2 샘플러, 3 uniform texel buffer, 4 storage texel buffer). 번호는 argument buffer의
+     * 8바이트 자리 아래 32비트다. uses_buffer_addresses: 자리의 64비트 장치 주소로 버퍼를 읽고 쓴다. */
+    int uses_resource_heap;
+    int uses_buffer_addresses;
     /* buffer_mask 가운데 셰이더가 다른 메모리와 실행 중에 골라 쓰는 번호. 앱이 비워 둘 수 있으므로(MPSGraph 행렬 곱의 편향 등)
      * 부르는 쪽이 0으로 채운 버퍼를 대신 묶는다(WI-29.010b). */
     uint32_t optional_buffer_mask;
@@ -154,6 +175,9 @@ vvair2spv_status vvair2spv_convert(const void *bitcode, size_t size, const char 
  * (compute·정점 0, 조각 1)의 binding n이다(METAL-DESIGN §5.5). */
 vvair2spv_status vvair2spv_convert_function(const void *bitcode, size_t size, const char *function_name,
                                             const vvair2spv_options *options, vvair2spv_result *out);
+
+/* 변환하지 않고 인자 정보(arguments)만 읽는다(argument encoder의 자리 배치, WI-30.010). 나머지 결과는 비어 있다. */
+vvair2spv_status vvair2spv_describe_function(const void *bitcode, size_t size, const char *function_name, vvair2spv_result *out);
 
 /* constexpr sampler 값(vvair2spv_binding.sampler_state)을 푼다. 관찰하지 않은 비트·값이 있으면 VVAIR2SPV_UNSUPPORTED
  * (METAL-ANALYSIS MA-62). */

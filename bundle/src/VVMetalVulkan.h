@@ -40,11 +40,25 @@ typedef struct {
     BOOL sampleRateShading;
     BOOL drawIndirectFirstInstance;  // 간접 그리기의 baseInstance(WI-29.009)
     BOOL depthBiasClamp;             // setDepthBias의 clamp(WI-29.009)
+    BOOL textureCompressionBC;       // BC1~7 텍스처(WI-30.006)
+    BOOL imageCubeArray;             // 큐브 배열 이미지 뷰(WI-30.006)
+    BOOL depthClamp;                 // MTLDepthClipModeClamp(WI-30.006)
+    BOOL fillModeNonSolid;           // MTLTriangleFillModeLines(WI-30.006)
+    BOOL occlusionQueryPrecise;      // MTLVisibilityResultModeCounting(WI-30.008)
+    BOOL alphaToOne;                 // alphaToOneEnabled(WI-30.007)
+    // 다중 표본(WI-30.007): 색·깊이·스텐실 첨부와 표본 읽기가 모두 되는 표본 수, 깊이·스텐실 해결 방법
+    VkSampleCountFlags sampleCounts;
+    VkResolveModeFlags depthResolveModes;
+    VkResolveModeFlags stencilResolveModes;
+    BOOL independentResolve;         // 깊이와 스텐실의 해결 방법이 달라도 됨
+    BOOL argumentBuffers;            // argument buffer(WI-30.010): 버퍼 장치 주소와 묶은 뒤 고칠 수 있는 descriptor 배열
     // SIMD 그룹(WI-27.003): compute 파이프라인의 subgroup 크기를 이 값(32)으로 고정한다. 0이면 고정하지 않는다
     // (subgroupSizeControl이 없거나 32가 compute 단계에서 안 됨). 8·16비트 값의 subgroup 연산은 extended types가 필요하다.
     uint32_t computeSubgroupSize;
     BOOL subgroupExtendedTypes;
 } VVMetalVulkanFeatures;
+
+@class VVMetalResourceHeap;
 
 @interface VVMetalVulkan : NSObject
 
@@ -69,6 +83,10 @@ typedef struct {
 // 큐가 그래픽 명령(vkCmdBlitImage, 렌더 패스)을 받는지(WI-15.003). compute 큐만 있는 장치면 NO.
 @property(nonatomic, readonly) BOOL supportsGraphics;
 @property(nonatomic, readonly) VVMetalVulkanFeatures features;
+// argument buffer의 텍스처·샘플러 배열(WI-30.010). 처음 부를 때 만들고, 지원하지 않거나 만들지 못하면 nil.
+@property(nonatomic, readonly, nullable) VVMetalResourceHeap *resourceHeap;
+// 이 형식·용도의 2D 이미지가 지원하는 표본 수(WI-30.007). 만들 수 없는 조합이면 0.
+- (VkSampleCountFlags)sampleCountsForFormat:(VkFormat)format usage:(VkImageUsageFlags)usage flags:(VkImageCreateFlags)flags;
 
 // 최적 타일링 형식 기능(WI-15.003, 텍스처 형식이 용도를 지원하는지 확인).
 - (VkFormatFeatureFlags)optimalTilingFeaturesForFormat:(VkFormat)format;

@@ -6,8 +6,8 @@ QEMU `virtio-vga-gl`(Venus) 위의 macOS 게스트를 위한 실험용 드라이
 
 | 항목 | 조건 |
 | ---- | ---- |
-| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`. 다른 빌드에서는 Metal 장치가 생기지 않습니다. WindowServer 합성(시험 기능)은 `22H730`·`23J631`·`24H241`에서만 켤 수 있고, 13·14는 드라이버가 폴링으로 동작합니다. 시스템 잠자기는 끄고 쓰세요(INSTALL §8) |
-| 호스트 | QEMU `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on`(또는 같은 GL 표시) |
+| macOS | x86_64 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342`, 26.7.4 `25G429`. 다른 빌드에서는 Metal 장치가 생기지 않습니다. WindowServer 합성(시험 기능)은 `22H730`·`23J631`·`24H241`·`24H326`에서만 켤 수 있고, 13·14는 드라이버가 폴링으로 동작합니다. 시스템 잠자기는 끄고 쓰세요(INSTALL §8) |
+| 호스트 | QEMU 10.0.13에서 시험함. `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, `-display gtk,gl=on`(또는 같은 GL 표시). OpenCore가 `VirtualSMC`를 넣으면 QEMU의 `isa-applesmc`는 빼 주세요(종료·재시작이 가끔 멈춤, INSTALL §2.1) |
 | 부트로더 | OpenCore |
 | 서명 | 없음. Apple 서명·공증을 받지 않았습니다 |
 

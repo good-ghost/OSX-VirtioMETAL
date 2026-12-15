@@ -36,6 +36,7 @@ typedef struct VVMetalGridConstants {
 @property(nonatomic, readonly) uint32_t threadgroupMask;  // 커널이 선언한 [[threadgroup(n)]](비트 n)
 // [[buffer(n)]]이 비어 있어도 되는 번호면 대신 묶을 0으로 채운 버퍼, 아니면 nil(WI-29.010b, MA-137).
 - (nullable VVMetalBuffer *)substituteForBuffer:(uint32_t)slot;
+@property(nonatomic, readonly) BOOL usesResourceHeap;     // set 2에 VVMetalResourceHeap을 묶어야 한다(WI-30.010)
 @property(nonatomic, readonly) BOOL usesGridConstants;    // dispatch 전에 VVMetalGridConstants를 넣어야 한다
 @property(nonatomic, readonly, copy) NSString *functionName;
 @property(nonatomic, readonly) VkPipelineLayout pipelineLayout;

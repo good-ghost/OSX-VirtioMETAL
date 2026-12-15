@@ -47,6 +47,29 @@ VV_TEST(irq_effectiveMode_fallsBack)
     VV_EXPECT(v::effectiveIrqMode(v::IrqMode::Poll, 3, true) == v::IrqMode::Poll);
 }
 
+VV_TEST(irq_pollInterval_shortOnlyWhileInFlight)
+{
+    VV_EXPECT(v::pollIntervalMs(false) == 10);  // 쉴 때는 전과 같은 주기(REQ-135: 쉴 때 CPU를 늘리지 않는다)
+    VV_EXPECT(v::pollIntervalMs(true) == 1);
+}
+
+VV_TEST(irq_pollConfig_keepsIdleInterval)
+{
+    // 짧은 주기로 10번에 한 번, 긴 주기면 매번 config를 본다
+    v::PollConfigPacer pacer;
+    for (int round = 0; round < 3; ++round) {
+        for (int tick = 1; tick < 10; ++tick) {
+            VV_EXPECT(!pacer.due(v::pollIntervalMs(true)));
+        }
+        VV_EXPECT(pacer.due(v::pollIntervalMs(true)));
+    }
+    VV_EXPECT(pacer.due(v::pollIntervalMs(false)));
+    VV_EXPECT(pacer.due(v::pollIntervalMs(false)));
+    // 주기가 바뀌는 중에도 10 ms를 넘겨 미루지 않는다
+    VV_EXPECT(!pacer.due(v::pollIntervalMs(true)));
+    VV_EXPECT(pacer.due(v::pollIntervalMs(false)));
+}
+
 VV_TEST(irq_isrDecode)
 {
     VV_EXPECT(v::isrHasQueueEvent(0x1) && !v::isrHasConfigEvent(0x1));

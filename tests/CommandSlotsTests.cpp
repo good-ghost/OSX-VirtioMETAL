@@ -206,3 +206,21 @@ VV_TEST(slots_withRing_fullRenderLeavesRoomForDisplay)
     }
     VV_EXPECT(slots.isIdle() && ring.freeCount() == kQueue);
 }
+
+VV_TEST(slots_hasInFlight_countsOnlyDeviceOwned)
+{
+    Slots slots = makeSlots(1, 4);
+    VV_EXPECT(!slots.hasInFlight());
+    const uint32_t first = slots.acquire(SlotClass::Render);
+    const uint32_t second = slots.acquire(SlotClass::Display);
+    VV_EXPECT(!slots.hasInFlight());  // 잡기만 한 슬롯은 기다릴 완료가 없다
+    VV_EXPECT(slots.submitted(first, 3) && slots.submitted(second, 6));
+    VV_EXPECT(slots.hasInFlight());
+    VV_EXPECT(slots.complete(3, 24) == first && slots.hasInFlight());
+    VV_EXPECT(slots.complete(6, 24) == second && !slots.hasInFlight());  // 끝났지만 아직 놓지 않은 슬롯
+    slots.release(first);
+    const uint32_t third = slots.acquire(SlotClass::Render);
+    VV_EXPECT(slots.submitted(third, 3) && slots.hasInFlight());
+    slots.abortAll([](uint32_t) {});
+    VV_EXPECT(!slots.hasInFlight());  // reset 뒤에는 짧은 주기에 머물지 않는다
+}

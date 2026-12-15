@@ -234,6 +234,11 @@ static BOOL rangeFits(NSUInteger offset, NSUInteger size, NSUInteger length)
         os_log_error(VVMetalLog(), "blit: %{public}s with a texture from another device is ignored", command);
         return nil;
     }
+    if (texture.textureType == MTLTextureTypeTextureBuffer) {
+        // 이미지가 없다. Metal에서도 texture buffer의 복사는 버퍼로 한다(WI-30.006)
+        [_owner encoderFailed:[NSString stringWithFormat:@"%s with a texture buffer", command]];
+        return nil;
+    }
     return (VVMetalTexture *)texture;
 }
 
@@ -271,6 +276,10 @@ static BOOL regionsOverlap(MTLOrigin a, MTLOrigin b, MTLSize size)
     if (size.width == 0 || size.height == 0 || size.depth == 0) {
         return;
     }
+    if (target.sampleCount > 1) {
+        [_owner encoderFailed:[NSString stringWithFormat:@"%s with a multisample texture", command]];  // Vulkan도 Metal도 허용하지 않는다
+        return;
+    }
     const VVMetalFormatInfo format = target.formatInfo;
     VkImageAspectFlags aspect = format.aspects;
     NSUInteger bytesPerPixel = format.bytesPerPixel;
@@ -291,11 +300,13 @@ static BOOL regionsOverlap(MTLOrigin a, MTLOrigin b, MTLSize size)
     const MTLRegion region = {origin, size};
     // 3D 영역은 층 사이 간격 bytesPerImage가 층 하나(줄 × 높이)를 담고 줄 길이의 배수여야 한다(Vulkan bufferImageHeight).
     const BOOL layered = size.depth > 1;
-    const NSUInteger lastRowEnd =
-        (layered ? bytesPerImage * (size.depth - 1) : 0) + bytesPerRow * (size.height - 1) + size.width * bytesPerPixel;
+    // 압축 형식은 줄·열을 블록 단위로 센다(bytesPerRow는 블록 한 줄의 바이트, WI-30.006)
+    const NSUInteger side = VVMetalFormatBlockSide(format);
+    const NSUInteger rows = VVMetalFormatBlocks(format, size.height), rowBytes = VVMetalFormatBlocks(format, size.width) * bytesPerPixel;
+    const NSUInteger lastRowEnd = (layered ? bytesPerImage * (size.depth - 1) : 0) + bytesPerRow * (rows - 1) + rowBytes;
     if (![target containsRegion:region level:level slice:slice] || bytesPerRow % bytesPerPixel != 0 ||
-        bytesPerRow < size.width * bytesPerPixel || offset % offsetAlignment != 0 ||
-        (layered && (bytesPerImage < bytesPerRow * size.height || bytesPerImage % bytesPerRow != 0)) ||
+        bytesPerRow < rowBytes || offset % offsetAlignment != 0 ||
+        (layered && (bytesPerImage < bytesPerRow * rows || bytesPerImage % bytesPerRow != 0)) ||
         !rangeFits(offset, lastRowEnd, buffer.length)) {
         os_log_error(VVMetalLog(),
                      "blit: %{public}s out of range or misaligned (level %lu slice %lu, %lu,%lu,%lu %lux%lux%lu, offset %lu "
@@ -311,8 +322,8 @@ static BOOL regionsOverlap(MTLOrigin a, MTLOrigin b, MTLSize size)
     }
     const VkBufferImageCopy copy = {
         .bufferOffset = offset,
-        .bufferRowLength = (uint32_t)(bytesPerRow / bytesPerPixel),
-        .bufferImageHeight = layered ? (uint32_t)(bytesPerImage / bytesPerRow) : 0,
+        .bufferRowLength = (uint32_t)(bytesPerRow / bytesPerPixel * side),
+        .bufferImageHeight = layered ? (uint32_t)(bytesPerImage / bytesPerRow * side) : 0,
         .imageSubresource = {aspect, target.baseLevel + (uint32_t)level, target.baseLayer + (uint32_t)slice, 1},
         .imageOffset = {(int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z},
         .imageExtent = {(uint32_t)size.width, (uint32_t)size.height, (uint32_t)size.depth},
@@ -432,7 +443,9 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
 {
     const VVMetalFormatInfo a = source.formatInfo, b = destination.formatInfo;
     // 3D와 2D 사이 복사는 Vulkan에서 층과 깊이를 맞바꾸는 규칙이 따로 있어 받지 않는다(WI-19.001).
-    return a.bytesPerPixel == b.bytesPerPixel && a.aspects == b.aspects &&
+    // 압축 형식과 아닌 형식 사이 복사는 크기를 블록으로 환산해야 해 받지 않는다(WI-30.006).
+    return a.bytesPerPixel == b.bytesPerPixel && a.aspects == b.aspects && VVMetalFormatSameBlockClass(a, b) &&
+           source.sampleCount == destination.sampleCount &&
            (a.aspects == VK_IMAGE_ASPECT_COLOR_BIT || a.format == b.format) &&
            (source.textureType == MTLTextureType3D) == (destination.textureType == MTLTextureType3D) &&
            isOneDimensional(source) == isOneDimensional(destination);
@@ -591,7 +604,7 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
     const VVMetalFormatInfo format = target.vvImage.formatInfo;
     if (!vulkan.supportsGraphics || _blitImage == NULL ||
         ([vulkan optimalTilingFeaturesForFormat:format.format] & needed) != needed ||
-        format.aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+        format.aspects != VK_IMAGE_ASPECT_COLOR_BIT || format.compressed) {
         os_log_error(VVMetalLog(), "blit: generateMipmapsForTexture for format %d is not supported (graphics queue %d)", format.format,
                      vulkan.supportsGraphics);
         [_owner encoderFailed:@"generateMipmapsForTexture is not supported for this pixel format"];

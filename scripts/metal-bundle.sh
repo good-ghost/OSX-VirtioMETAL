@@ -34,7 +34,7 @@ else
 fi
 # 번들이 장치를 만드는 macOS 빌드(NFR-022, REQ-128). 다른 빌드에서는 설치해도 장치가 생기지 않는다.
 # 배포 묶음에 이 스크립트만 들어가므로 값을 직접 둔다. scripts/macos-target.sh의 VV_METAL_BUILDS와 같아야 한다(make-dist.sh 확인)
-readonly TARGET_BUILDS="22H730 23J631 24H241 25G342"
+readonly TARGET_BUILDS="22H730 23J631 24H241 24H326 25G342 25G429"
 readonly GPU_BUNDLES="/Library/GPUBundles"
 readonly BUNDLE_DST="$GPU_BUNDLES/$NAME.bundle"
 # 이전 판은 /Library/GPUBundles 밖에 둔다. Metal은 MetalPluginName으로 번들 이름을 찾으므로(MA-10) 이름만 달라도 되지만,

@@ -647,8 +647,16 @@ static void signalEvent(VVMetalEventStep *step)
 - (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)descriptor
 {
-    [self encoderFailed:@"parallelRenderCommandEncoder is not supported"];  // nil에 보낸 그리기는 조용히 사라지므로 오류로 알린다
-    return nil;
+    VVMetalRecording *recording = _queue.submitter.vulkan.features.rendering ? [self recordingForNewEncoder] : nil;
+    if (recording == nil) {
+        return nil;
+    }
+    VVMetalParallelRenderEncoder *encoder = [VVMetalParallelRenderEncoder encoderWithOwner:self recording:recording device:_device
+                                                                                descriptor:descriptor];
+    if (encoder == nil) {
+        [self encoderEnded];
+    }
+    return encoder;
 }
 
 - (nullable id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder

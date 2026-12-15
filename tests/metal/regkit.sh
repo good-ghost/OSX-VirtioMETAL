@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="$ROOT/build/regkit"
 TOOLS=(mtlcount mtlcompute mtlsample mtlrender mtltexture mtlstate mtlblit mtlbuffer mtlmps mtlcarender mtlsurfaceseq
-       mtlqueue mtllibcheck mtlheap mtlevent mtlgrid mtlreach mtlgraph mtlifacedump srclib MetalProbe.app)
+       mtlqueue mtllibcheck mtlheap mtlevent mtlgrid mtlreach mtlgraph mtlfeature mtlifacedump srclib MetalProbe.app)
 
 case "${1:-}" in
     "") "$ROOT/tests/metal/build-tools.sh"; "$ROOT/tests/metal/kernels/build.sh" ;;

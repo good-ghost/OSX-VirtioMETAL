@@ -152,6 +152,13 @@ xcrun -sdk macosx clang++ -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET"
     "$SRC_DIR/vkbench.cpp" -o "$OUT_DIR/vkbench"
 echo "built $OUT_DIR/vkbench"
 
+# WI-30.004: 거의 일이 없는 명령 버퍼의 왕복 시간(완료를 알아채는 지연)
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal -framework CoreGraphics \
+    "$SRC_DIR/mtllatency.m" -o "$OUT_DIR/mtllatency"
+echo "built $OUT_DIR/mtllatency"
+
 # WI-15.002: 샘플러·깊이 스텐실 상태 객체의 조합·거절·SPI 값, 샘플러 한도보다 많은 생성·해제 (설치한 번들로 시험)
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -fobjc-arc -Wall -Wextra -Werror -O1 -g \
@@ -274,6 +281,13 @@ xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
     -framework Foundation -framework Metal \
     "$SRC_DIR/mtlsample.m" -o "$OUT_DIR/mtlsample"
 echo "built $OUT_DIR/mtlsample"
+
+# WI-30.006: 앱이 쓰는 기능(BC 텍스처, 큐브 배열, 깊이 clamp, 선으로 채우기)의 기준값 비교
+xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \
+    -fobjc-arc -Wall -Wextra -Werror -O1 -g \
+    -framework Foundation -framework Metal \
+    "$SRC_DIR/mtlfeature.m" -o "$OUT_DIR/mtlfeature"
+echo "built $OUT_DIR/mtlfeature"
 
 # WI-27.009: Metal 비공개·공개 인터페이스의 런타임 메타데이터(빌드끼리 비교, tests/metal/iface-compare.py)
 xcrun -sdk macosx clang -arch x86_64 -mmacosx-version-min="$DEPLOYMENT_TARGET" \

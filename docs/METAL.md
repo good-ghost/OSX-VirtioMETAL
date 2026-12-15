@@ -5,8 +5,8 @@
 | 항목 | 내용 |
 | ---- | ---- |
 | 상태 | 시험 단계. 허용한 프로세스에서 compute 커널과 기본 렌더를 실행합니다. WindowServer 합성은 기본 꺼짐인 시험 기능입니다(§8). 시험용 VM(SIP 0x203)에만 설치합니다 |
-| 버전 | kext·번들 0.15.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5). 0.13.0은 원자 연산·SIMD 그룹 함수, Finder로 연 앱의 허용 목록, 깊이 텍스처·기울기 표본·8/16비트 쓰기. 0.14.0은 macOS 13·14·26 지원. 0.15.0은 합성 허용 빌드에 13·14 추가, 합성의 매핑 실패 해결, 허용 앱 호환성 보강) |
-| 확인한 환경 | macOS 13.7.8 `22H730`·14.8.9 `23J631`·15.8.3 `24H241`·26.7.3 `25G342` x86_64 게스트(0.15.0), QEMU 10.0.13, virglrenderer 1.1.0, 호스트 AMD Radeon(RADV GFX1151) |
+| 버전 | kext·번들 0.16.0 (§1~§7은 0.10.0(M7) 범위, §8은 0.11.0부터. 0.12.0은 성능 개선(버퍼 메모리 재사용, IOSurface 올리기 건너뛰기)과 측정 스위치(§5). 0.13.0은 원자 연산·SIMD 그룹 함수, Finder로 연 앱의 허용 목록, 깊이 텍스처·기울기 표본·8/16비트 쓰기. 0.14.0은 macOS 13·14·26 지원. 0.15.0은 합성 허용 빌드에 13·14 추가, 합성의 매핑 실패 해결, 허용 앱 호환성 보강. 0.16.0은 BC 압축·큐브 배열·texture buffer·MSAA·가림 질의·병렬 렌더 인코더·argument buffer, 13·14의 완료 지연 단축, 15.8.4·26.7.4 지원) |
+| 확인한 환경 | macOS 13.7.8 `22H730`·14.8.9 `23J631`·15.8.3 `24H241`·15.8.4 `24H326`·26.7.3 `25G342`·26.7.4 `25G429` x86_64 게스트(0.16.0), QEMU 10.0.13, virglrenderer 1.1.0, 호스트 AMD Radeon(RADV GFX1151) |
 | 설계와 근거 | [METAL-DESIGN.md](METAL-DESIGN.md), METAL-ANALYSIS.md |
 
 macOS 게스트의 프로그램이 Metal API로 호스트 GPU를 쓰게 합니다. 번들 `VirtioMetal.bundle`이 Metal 장치를 만들고, Metal 셰이더(AIR)를 SPIR-V로 바꿔 [게스트 Vulkan(Venus)](VULKAN.md) 위에서 실행합니다. 중심은 compute이고, 0.11.0부터 들어간 렌더 파이프라인·텍스처·IOSurface도 허용한 앱이 쓸 수 있습니다. WindowServer가 이 장치로 화면을 그리는 것은 기본 꺼짐인 시험 기능(§8)이며, 꺼져 있으면 데스크톱은 0.9.3과 같이 2D 프레임버퍼로 그립니다.
@@ -21,13 +21,14 @@ macOS 게스트의 프로그램이 Metal API로 호스트 GPU를 쓰게 합니�
 | blit 인코더 | 버퍼 복사·채우기, 버퍼와 텍스처 사이 복사, mipmap 만들기 |
 | compute 인코더 | `setComputePipelineState:`, `setBuffer:offset:atIndex:`, `setBytes:`(4 KiB 이하), `setThreadgroupMemoryLength:atIndex:`, `dispatchThreadgroups:`, `dispatchThreads:`(나누어떨어지지 않는 격자는 0.15.0부터), 간접 dispatch(0.15.0) |
 | 라이브러리 | `newLibraryWithSource:`(Metal 컴파일러), metallib(`newLibraryWithData:`, `URL`, `File`, 기본 라이브러리). metallib은 Metal에 넘기기 전에 형식을 검사하고, 잘못된 파일은 `nil`과 `MTLLibraryErrorDomain` 1로 끝납니다 |
-| 텍스처·샘플러 | 1D·2D·3D·2D 배열·큐브 텍스처, 표본, 읽기, 쓰기. BC 압축 형식은 없음 |
-| 렌더 | 정점·조각 파이프라인, 색·깊이 첨부, 간접 그리기와 깊이 바이어스(0.15.0). MSAA는 없음 |
+| 텍스처·샘플러 | 1D·2D·3D·2D 배열·큐브 텍스처, 표본, 읽기, 쓰기. 0.16.0부터 BC1~7 압축 텍스처(호스트 GPU가 지원할 때), 큐브 배열, texture buffer |
+| 렌더 | 정점·조각 파이프라인, 색·깊이 첨부, 간접 그리기와 깊이 바이어스(0.15.0). 0.16.0부터 MSAA(2·4·8 표본)와 해결, 깊이 clamp, 선으로 채우기, 가림 질의, 병렬 렌더 인코더 |
+| argument buffer | 0.16.0부터 Tier 1: 버퍼, 텍스처, 샘플러, 상수와 그 배열. compute·정점·조각에서 쓸 수 있고, 자원은 `useResource:`로 알려야 합니다(§4) |
 | 동기화·메모리 | 공유 이벤트와 fence(0.15.0), 힙(자동 배치만, 0.15.0) |
 | 시스템 프레임워크 | MPS 흐림·행렬 곱 등, MPSGraph(0.15.0), Core Image 필터, MetalKit 텍스처 읽기 가운데 시험한 것(MA-134·137) |
 | compute 파이프라인 | `newComputePipelineStateWithFunction:error:`. 변환할 수 없는 커널은 `nil`과 이유를 담은 오류로 끝납니다 |
 
-셰이더 안에서 쓸 수 있는 것(변환기 범위, [METAL-DESIGN](METAL-DESIGN.md) §5.2~§5.10):
+셰이더 안에서 쓸 수 있는 것(변환기 범위, [METAL-DESIGN](METAL-DESIGN.md) §5.2~§5.11):
 
 - 32비트·64비트 정수, 32비트 실수, 8·16비트 정수와 `half`, 그 벡터의 사칙 연산·비트 연산·비교·변환
 - `sqrt`, `pow`, `exp`, `sin`, `atan2` 같은 수학 함수
@@ -67,25 +68,27 @@ VVMETAL_ENABLE=1 ./my-metal-tool
 
   허용한 앱의 결함은 그 앱에만 미칩니다. 쓰지 않을 때는 목록에서 빼거나 `clear`로 지웁니다.
 - 확인용 시험: `tests/metal/build-tools.sh`로 도구를 만든 뒤 `VVMETAL_ENABLE=1 build/metal-tools/mtlcompute "$PWD"`(기준 커널을 CPU 값과 비교, 끝에 `failures=0`).
-- 장치를 만들려면 이 밖에도 OS 빌드가 지원 빌드(`22H730`·`23J631`·`24H241`·`25G342`, 0.13.0까지는 `24H241`만)이고, Metal 비공개 인터페이스가 확인한 모양과 같고, 커널 서비스가 공개돼 있어야 합니다. 하나라도 아니면 장치 0개입니다(설계 §4).
-- 호스트 GPU 작업은 Venus를 거치므로 dispatch 하나를 기다리는 데 약 10 ms가 걸립니다(QEMU가 10 ms마다 완료를 확인). 여러 dispatch를 한 명령 버퍼에 담으면 하나당 0.04~0.4 ms로 줄어듭니다(기준 커널 측정, MA-49).
+- 장치를 만들려면 이 밖에도 OS 빌드가 지원 빌드(`22H730`·`23J631`·`24H241`·`24H326`·`25G342`·`25G429`, 0.13.0까지는 `24H241`만, `24H326`·`25G429`는 0.16.0부터)이고, Metal 비공개 인터페이스가 확인한 모양과 같고, 커널 서비스가 공개돼 있어야 합니다. 하나라도 아니면 장치 0개입니다(설계 §4).
+- 호스트 GPU 작업은 Venus를 거치므로 dispatch 하나를 기다리는 데 약 9~10 ms가 걸립니다(QEMU 10.0.13이 10 ms마다 완료를 확인). 13·14는 0.15.0까지 폴링 때문에 약 15 ms였고, 0.16.0부터 다른 빌드와 같습니다(MA-150). 여러 dispatch를 한 명령 버퍼에 담으면 하나당 0.04~0.4 ms로 줄어듭니다(기준 커널 측정, MA-49).
 
 ## 4. 알려진 한계
 
 | 항목 | 내용 |
 | ---- | ---- |
 | 허용 프로세스만 | `VVMETAL_ENABLE=1`로 실행한 프로세스와 허용 목록의 앱(0.13.0)만 장치를 봅니다. WindowServer와 일반 앱은 Metal 장치 없이 동작합니다(Sequoia 배경·투명 효과는 계속 없음) |
-| 없는 기능 | MSAA, argument buffer, 간접 명령 버퍼, 테셀레이션, mesh 셰이더, 병렬 렌더 인코더, 함수 테이블, raytracing, 카운터, BC 압축 텍스처, 큐브 배열·texture buffer, `Depth24Unorm_Stencil8`, 선으로 채우기, 깊이 clamp, 가림 질의가 없습니다. 만들기 메서드는 `nil`이나 오류를, 인코더 명령은 명령 버퍼 오류를 돌려줍니다. 공유 이벤트, fence, 간접 그리기·dispatch, 깊이 바이어스는 0.15.0부터 됩니다 |
+| 없는 기능 | 간접 명령 버퍼, 테셀레이션, mesh 셰이더, 함수 테이블, raytracing, 카운터, BC가 아닌 압축 텍스처(ASTC 등), 3D BC 텍스처, `Depth24Unorm_Stencil8`, 뷰포트 여러 개, 층마다 그리기(layered rendering)가 없습니다. 만들기 메서드는 `nil`이나 오류를, 인코더 명령은 명령 버퍼 오류를 돌려줍니다. 공유 이벤트, fence, 간접 그리기·dispatch, 깊이 바이어스는 0.15.0부터, MSAA·argument buffer 등 §1의 0.16.0 기능은 0.16.0부터 됩니다 |
+| argument buffer | 중첩 argument buffer, 구조체 배열, 함수 테이블·간접 명령 버퍼를 담은 것은 encoder가 `nil`입니다. 서로 다른 자리의 버퍼 포인터를 조건에 따라 골라 쓰거나 메모리의 포인터를 따라가는 셰이더(연결 목록)는 파이프라인 생성 오류입니다(MA-148) |
+| 가림 질의 | 한 인코더에서 같은 결과 자리를 나눠서 다시 쓰거나, 세는 동안 렌더 장벽을 넣으면 명령 버퍼 오류입니다 |
 | 기능 조회 | `supportsFamily:`는 모든 패밀리에 `NO`를 답합니다. 패밀리로 기능을 고르는 프로그램은 장치를 쓰지 않을 수 있습니다 |
-| 셰이더 범위 | §1의 범위 밖(argument buffer, 큐브 배열, 큐브 텍스처 읽기·쓰기, 함수 테이블, 64비트 원자 연산, imageblock 등)은 파이프라인 생성 오류입니다. 0.13.0부터 장치·threadgroup 메모리의 32비트 정수 원자 연산과 실수 원자 더하기·빼기, 커널 안의 `threadgroup` 변수, SIMD 그룹·quad 함수(축소·스캔·shuffle·투표·SIMD 장벽)와 그 내장 인자, 버퍼의 8·16비트 쓰기(`uchar`·`half` 등), 깊이 텍스처(`depth2d`)의 비교 표본·표본·읽기, 기울기 표본(`gradient2d`)을 받습니다. 0.15.0부터 2D 배열·큐브·3D 텍스처의 표본·읽기·쓰기와 `gather`, 셰이더 안의 상수 배열, 조건에 따라 다른 버퍼를 가리키는 포인터, 비트 세기·`sincos`·`tanh` 등의 함수, 조각 함수의 `[[depth]]` 출력, compute 파이프라인의 연결 함수(`linkedFunctions`)를 받습니다. MPSGraph·MPS의 덧셈·행렬 곱·합성곱·softmax 등 시험한 11종이 동작합니다(MA-137). framebuffer fetch(`[[color(n)]]` 읽기)는 받지 않습니다(Apple GPU 계열 전용 기능이라 x86 앱이 쓰지 않음) |
+| 셰이더 범위 | §1의 범위 밖(큐브 텍스처 읽기·쓰기, 함수 테이블, 64비트 원자 연산, imageblock 등)은 파이프라인 생성 오류입니다. 0.13.0부터 장치·threadgroup 메모리의 32비트 정수 원자 연산과 실수 원자 더하기·빼기, 커널 안의 `threadgroup` 변수, SIMD 그룹·quad 함수(축소·스캔·shuffle·투표·SIMD 장벽)와 그 내장 인자, 버퍼의 8·16비트 쓰기(`uchar`·`half` 등), 깊이 텍스처(`depth2d`)의 비교 표본·표본·읽기, 기울기 표본(`gradient2d`)을 받습니다. 0.15.0부터 2D 배열·큐브·3D 텍스처의 표본·읽기·쓰기와 `gather`, 셰이더 안의 상수 배열, 조건에 따라 다른 버퍼를 가리키는 포인터, 비트 세기·`sincos`·`tanh` 등의 함수, 조각 함수의 `[[depth]]` 출력, compute 파이프라인의 연결 함수(`linkedFunctions`)를 받습니다. MPSGraph·MPS의 덧셈·행렬 곱·합성곱·softmax 등 시험한 11종이 동작합니다(MA-137). framebuffer fetch(`[[color(n)]]` 읽기)는 받지 않습니다(Apple GPU 계열 전용 기능이라 x86 앱이 쓰지 않음) |
 | SIMD 폭 | 장치가 subgroup 크기를 고정할 수 있으면 compute 파이프라인을 SIMD 폭 32로 실행하고 `threadExecutionWidth`도 32입니다(0.12.0까지는 장치 기본값 64). 고정할 수 없는 장치에서는 장치 기본값입니다 |
 | 실수 원자 연산 | 장치에 실수 원자 확장이 없어 비교 교환 반복으로 처리합니다. 많은 스레드가 같은 주소에 더하면 느립니다(2^20 스레드가 한 주소에 더하면 약 1.6초, 호스트 GPU 2초 제한에 가까움). 주소를 나누면 정수와 비슷합니다 |
 | reflection | 0.15.0부터 compute·렌더 파이프라인의 인자 이름, 번호, 형식, 구조체 필드를 줍니다. 정점 서술자가 쓰는 버퍼(`[[stage_in]]`)는 목록에 없고, 열거형처럼 이름으로 알 수 없는 형식은 `MTLDataTypeNone`입니다(MA-136) |
-| 검증 레이어 | 0.15.0부터 API 검증(`MTL_DEBUG_LAYER=1`)을 쓸 수 있습니다(MA-138). 이때 `read_write` 텍스처, 연결 함수, `R8Unorm_sRGB`·`RG8Unorm_sRGB` 텍스처는 레이어가 앱을 중단시킵니다. 셰이더 검증(`MTL_SHADER_VALIDATION=1`)은 지원하지 않아 장치가 목록에서 빠집니다 |
+| 검증 레이어 | 0.15.0부터 API 검증(`MTL_DEBUG_LAYER=1`)을 쓸 수 있습니다(MA-138). 이때 `read_write` 텍스처, 연결 함수, `R8Unorm_sRGB`·`RG8Unorm_sRGB` 텍스처는 레이어가 앱을 중단시킵니다. 0.16.0의 argument encoder, 깊이 clamp, 깊이 해결, 개수를 세는 가림 질의, 렌더 장벽도 같습니다(레이어가 GPU 패밀리나 함수의 인자 목록으로 판단, MA-147·148). BC 텍스처는 이 모드에서 지원하지 않는다고 답합니다. 셰이더 검증(`MTL_SHADER_VALIDATION=1`)은 지원하지 않아 장치가 목록에서 빠집니다 |
 | 긴 GPU 작업 | 호스트 GPU 시간 제한(약 2초, [VULKAN.md](VULKAN.md) §1.1, T-15)을 넘은 작업은 결과가 틀린 채 성공으로 끝나고, 다음 명령 버퍼가 `MTLCommandBufferErrorDeviceRemoved`로 끝납니다. 그때마다 커널에 zombie 컨텍스트가 1개 남고 장치 reset 때 회수됩니다(MA-43) |
 | 망가진 셰이더 | 해시까지 맞춘 망가진 metallib은 macOS LLVM의 비트코드 읽기에서 프로세스가 끝날 수 있습니다(1000개 중 64개, MA-47). LLVM이 멈추고 메모리를 늘리면 번들의 변환 감시가 5초 또는 2 GB 증가에서 프로세스를 끝내고 fault 로그를 남깁니다. 다른 프로세스와 시스템에는 영향이 없습니다 |
 | 장치 reset | `scripts/vvctl.sh reset` 등으로 장치가 reset되면 그 순간 일하던 Metal 프로세스는 끝날 수 있습니다(MA-46). 새 프로세스는 정상으로 동작합니다 |
-| OS 빌드 고정 | 지원 빌드(`22H730`·`23J631`·`24H241`·`25G342`) 밖의 macOS에서는 장치를 만들지 않습니다. macOS 업데이트 뒤에는 비공개 인터페이스를 다시 확인해야 합니다(NFR-022) |
+| OS 빌드 고정 | 지원 빌드(`22H730`·`23J631`·`24H241`·`24H326`·`25G342`·`25G429`) 밖의 macOS에서는 장치를 만들지 않습니다. macOS 업데이트 뒤에는 비공개 인터페이스를 다시 확인해야 합니다(NFR-022) |
 | 13·14의 기본 장치 | CoreGraphics가 올라와 있지 않은 명령줄 프로그램에서는 `MTLCreateSystemDefaultDevice`가 `nil`입니다(Apple 문서의 조건). CoreGraphics를 링크하거나 `MTLCopyAllDevices`로 고릅니다(일반 GUI 앱은 영향 없음, MA-125·140) |
 | 메모리 해제 비용 | Vulkan과 같이 매핑한 메모리를 놓을 때 장치가 약 100 ms 멈출 수 있습니다(T-12). 번들은 Shared·Managed 버퍼(32 MiB 이하)의 메모리를 놓지 않고 다시 써서(쉬는 메모리 상한 64 MiB, WI-26.004) 대부분 피하지만, 그보다 큰 버퍼나 상한을 넘을 때는 그대로 멈춥니다 |
 | 켬 조건의 앱 메모리 | WindowServer 합성을 켠 상태에서 2560×1600 같은 큰 해상도를 여러 번 오가면, 그 뒤 1분쯤 허용 앱이 합쳐서 약 64 MiB의 Shared·Managed 버퍼도 만들지 못해 `nil`을 받을 수 있습니다. 평소에는 앱이 128 MiB까지 쓸 수 있습니다(0.15.0, MA-132·135) |
@@ -139,7 +142,7 @@ SIP를 0x201로 되돌리려면 먼저 번들을 지운 뒤 OpenCore 설정을 �
 | 안 되는 것 | Dock 바탕 흐림과 메뉴 막대 배경 같은 투명 효과(디스플레이 파이프가 없어 지금 방식으로는 구현할 수 없음, METAL-DESIGN §10.6). 10비트 동영상도 나오지 않지만 켬·끔과 관계없는 macOS 쪽 한계로 보입니다([INSTALL](INSTALL.md#지원-macos-빌드)) |
 | 성능 | 가만히 있을 때 WindowServer CPU는 켬 0.9%·끔 0.7%로 비슷함(MA-96). 빨라지지 않음. 0.15.0에서 해상도를 바꿀 때의 매핑 실패가 없어지고 화면이 멈추는 시간이 줄었습니다(15에서 전환 40회 합계 22.9초 → 2~3초, MA-132) |
 | 사전 조건 | §2의 번들 설치(SIP 0x203), boot-args `vvideo_3d=1 vvideo_metal=1` |
-| 위험 | 켜면 boot-args에 `amfi_get_out_of_my_way=1`이 들어가 **시스템 전체의 코드 서명 검사(AMFI)가 꺼집니다**. 장치 reset이 일어나면 WindowServer가 다시 시작되어 로그인 세션이 끝납니다(MA-97). 켤 수 있는 OS 빌드는 0.14.0까지 `24H241`뿐이고, 0.15.0부터 `22H730`과 `23J631`도 됩니다. `25G342`(26)는 켜면 WindowServer가 충돌해 허용하지 않습니다(MA-130, MA-142) |
+| 위험 | 켜면 boot-args에 `amfi_get_out_of_my_way=1`이 들어가 **시스템 전체의 코드 서명 검사(AMFI)가 꺼집니다**. 장치 reset이 일어나면 WindowServer가 다시 시작되어 로그인 세션이 끝납니다(MA-97). 켤 수 있는 OS 빌드는 0.14.0까지 `24H241`뿐이고, 0.15.0부터 `22H730`과 `23J631`, 0.16.0부터 `24H326`도 됩니다. `25G342`·`25G429`(26)는 켜면 WindowServer가 충돌해 허용하지 않습니다(MA-130, MA-142) |
 
 ### 8.1 켜고 끄기
 

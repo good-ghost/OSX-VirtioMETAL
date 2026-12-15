@@ -4,6 +4,7 @@
 
 #import "VVMetalHeap.h"
 #import "VVMetalRecording.h"
+#import "VVMetalRenderPipeline.h"
 #import "VVMetalTextureFormat.h"
 #import "VVMetalVulkan.h"
 
@@ -20,6 +21,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) uint32_t mipLevels;
 @property(nonatomic, readonly) uint32_t arrayLayers;
 @property(nonatomic, readonly) BOOL cubeCompatible;
+@property(nonatomic, readonly) VkImageUsageFlags imageUsage;
+@property(nonatomic) uint32_t sampleCount;  // 만들기 전에 정한다. 0은 1과 같다(WI-30.007)
 @property(nonatomic, readonly, nullable) IOSurfaceRef iosurface;
 // 버퍼 메모리를 내용으로 쓰는 텍스처(WI-20.006)의 버퍼. 그 밖에는 nil.
 @property(nonatomic, readonly, nullable) id<MTLBuffer> backingBuffer;
@@ -72,6 +75,10 @@ NS_ASSUME_NONNULL_BEGIN
 // 만들지 못하면 VK_NULL_HANDLE이고 이유를 로그에 남긴다.
 - (VkImageView)sampledView;
 - (VkImageView)storageView;
+// texture buffer(MTLTextureTypeTextureBuffer, WI-30.006)의 texel buffer 뷰. 다른 종류면 VK_NULL_HANDLE.
+- (VkBufferView)texelBufferView;
+// 셰이더가 받는 종류와 다르면 이유(texture buffer, 다중 표본). Vulkan은 이 둘이 다르면 정의하지 않은 동작이다.
+- (nullable NSString *)mismatchWithBinding:(VVMetalShaderBinding)binding;
 - (VkImageView)attachmentViewForLevel:(NSUInteger)level slice:(NSUInteger)slice;
 @property(nonatomic, readonly) uint32_t imageWidth;   // mip 0 크기(이미지 기준)
 @property(nonatomic, readonly) uint32_t imageHeight;

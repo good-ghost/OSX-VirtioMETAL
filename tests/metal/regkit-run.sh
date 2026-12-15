@@ -58,6 +58,7 @@ run_regression() {
     run mtlgrid $TOOLS/mtlgrid $FIXTURES/grid.metal
     run mtlreach $TOOLS/mtlreach $FIXTURES/pointer.metal
     run mtlgraph $TOOLS/mtlgraph
+    run mtlfeature $TOOLS/mtlfeature .
 }
 
 # 이 저장소의 시험 셰이더만 이 빌드의 런타임 컴파일러로 컴파일해 AIR를 꺼낸다(Apple 셰이더는 꺼내지 않음, NFR-020).
@@ -87,7 +88,14 @@ run_app() {
     fi
     rm -f "$APP_RESULT"
     limited env -u VVMETAL_ENABLE open -W "$TOOLS/MetalProbe.app" >> out/logs/app.txt 2>&1
-    echo "app | rc=$? | 0s | $(cat "$APP_RESULT" 2>/dev/null)" | tee -a out/regress.txt
+    local rc=$?
+    # 앱이 아주 빨리 끝나면 open -W가 기다리기를 시작하지 못하고 1로 끝난다(26.7.4에서 6번 중 2번, WI-30.012).
+    # 결과 파일은 위에서 지웠으므로, 파일이 새로 생겼으면 앱은 끝까지 돈 것이다.
+    if [ $rc != 0 ] && [ -s "$APP_RESULT" ] && grep -q 'initial call to kevent() failed' out/logs/app.txt; then
+        echo "open -W가 앱 종료를 놓침(결과 파일은 새로 생김): rc=$rc → 0" >> out/logs/app.txt
+        rc=0
+    fi
+    echo "app | rc=$rc | 0s | $(cat "$APP_RESULT" 2>/dev/null)" | tee -a out/regress.txt
     [ $added = 1 ] && sudo -n "$APPS_SCRIPT" remove "$APP_ID" >> out/logs/app.txt 2>&1
 }
 

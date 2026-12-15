@@ -59,8 +59,10 @@ int main(void)
         VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12};
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
         VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
-        VkPhysicalDeviceVulkan11Properties p11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
+        VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
                                                   .pNext = &p13};
+        VkPhysicalDeviceVulkan11Properties p11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
+                                                  .pNext = &p12};
         VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11};
         vkGetPhysicalDeviceProperties2(devices[d], &properties);
         uint32_t extensionCount = 0;
@@ -88,6 +90,28 @@ int main(void)
         printf("  atomics: bufferInt64=%s sharedInt64=%s fragmentStores=%s vertexStores=%s\n",
                YES_NO(f12.shaderBufferInt64Atomics), YES_NO(f12.shaderSharedInt64Atomics),
                YES_NO(features.features.fragmentStoresAndAtomics), YES_NO(features.features.vertexPipelineStoresAndAtomics));
+        // 앱 기능(WI-30.005): 압축 텍스처, 큐브 배열, 래스터, 다중 표본, argument buffer
+        const VkPhysicalDeviceLimits *l = &properties.properties.limits;
+        printf("  app: BC=%s cubeArray=%s depthClamp=%s fillLines=%s occlusionPrecise=%s sampleShading=%s alphaToOne=%s\n",
+               YES_NO(features.features.textureCompressionBC), YES_NO(features.features.imageCubeArray),
+               YES_NO(features.features.depthClamp), YES_NO(features.features.fillModeNonSolid),
+               YES_NO(features.features.occlusionQueryPrecise), YES_NO(features.features.sampleRateShading),
+               YES_NO(features.features.alphaToOne));
+        printf("  samples: color=0x%x int=0x%x depth=0x%x stencil=0x%x sampledColor=0x%x sampledDepth=0x%x storage=0x%x "
+               "depthResolve=0x%x stencilResolve=0x%x\n",
+               l->framebufferColorSampleCounts, p12.framebufferIntegerColorSampleCounts, l->framebufferDepthSampleCounts,
+               l->framebufferStencilSampleCounts, l->sampledImageColorSampleCounts, l->sampledImageDepthSampleCounts,
+               l->storageImageSampleCounts, p12.supportedDepthResolveModes, p12.supportedStencilResolveModes);
+        printf("  args: bufferDeviceAddress=%s capture=%s runtimeArray=%s partiallyBound=%s variableCount=%s updateAfterBind(image/"
+               "storage/buffer)=%s/%s/%s nonUniform(image/storage)=%s/%s\n",
+               YES_NO(f12.bufferDeviceAddress), YES_NO(f12.bufferDeviceAddressCaptureReplay), YES_NO(f12.runtimeDescriptorArray),
+               YES_NO(f12.descriptorBindingPartiallyBound), YES_NO(f12.descriptorBindingVariableDescriptorCount),
+               YES_NO(f12.descriptorBindingSampledImageUpdateAfterBind), YES_NO(f12.descriptorBindingStorageImageUpdateAfterBind),
+               YES_NO(f12.descriptorBindingStorageBufferUpdateAfterBind), YES_NO(f12.shaderSampledImageArrayNonUniformIndexing),
+               YES_NO(f12.shaderStorageImageArrayNonUniformIndexing));
+        printf("  limits: texelBuffer=%u texelBufferAlign=%llu updateAfterBind images=%u storage=%u samplers=%u\n", l->maxTexelBufferElements,
+               (unsigned long long)l->minTexelBufferOffsetAlignment, p12.maxDescriptorSetUpdateAfterBindSampledImages,
+               p12.maxDescriptorSetUpdateAfterBindStorageImages, p12.maxDescriptorSetUpdateAfterBindSamplers);
         if (hasAtomicFloat) {
             printf("  atomic float: bufferAdd32=%s bufferAdd64=%s sharedAdd32=%s sharedAdd64=%s buffer32=%s shared32=%s "
                    "imageAdd32=%s\n",

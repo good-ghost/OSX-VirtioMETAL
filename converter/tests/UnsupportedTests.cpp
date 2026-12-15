@@ -24,6 +24,9 @@ VV_TEST(unsupported_features_are_named)
 {
     const Case cases[] = {
         {"uses_level_offset", "non-constant offset"},
+        // argument buffer(WI-30.009): 주소를 값으로 고르거나 반복하며 따라가는 포인터
+        {"uses_argument_choice", "choosing between a pointer from an argument buffer"},
+        {"uses_pointer_chase", "pointer read from memory"},
     };
     for (const Case &c : cases) {
         const std::vector<uint8_t> bitcode = vvair2spv::test::readFixture(std::string("unsupported.") + c.kernel + ".bc");

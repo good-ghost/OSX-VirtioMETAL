@@ -21,4 +21,19 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+// 패스 하나를 여러 스레드가 나눠 기록하는 인코더(WI-30.008). 하위 인코더의 그리기 순서는 만든 순서다.
+@interface VVMetalParallelRenderEncoder : NSObject <MTLParallelRenderCommandEncoder>
+
++ (nullable instancetype)encoderWithOwner:(id<VVMetalEncoderOwner>)owner
+                                recording:(VVMetalRecording *)recording
+                                   device:(id<MTLDevice>)device
+                               descriptor:(MTLRenderPassDescriptor *)descriptor;
+
+- (instancetype)init NS_UNAVAILABLE;
+
+@property(nonatomic, readonly, nullable) id<MTLCommandBuffer> commandBuffer;
+- (void)childEnded;  // 하위 인코더가 부른다
+
+@end
+
 NS_ASSUME_NONNULL_END

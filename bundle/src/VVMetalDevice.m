@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #import "VVMetalAnswers.h"
+#import "VVMetalArgumentEncoder.h"
 #import "VVMetalBlitEncoder.h"
 #import "VVMetalBuffer.h"
 #import "VVMetalCommandQueue.h"
@@ -159,6 +160,9 @@ static BOOL adoptDeviceProtocols(Class cls)
     }
     os_log(VVMetalLog(), "device created: registryID=0x%llx vulkan=%{public}@ rendering=%d", _registryID, _vulkan.physicalDeviceName,
            _vulkan.features.rendering);
+    if (_vulkan.features.argumentBuffers) {
+        VVMetalInstallArgumentEncoderHook();
+    }
     VVMetalCount(VVMetalCounterDevicesCreated);
     VVMetalStatsStart();
     return self;
@@ -222,9 +226,16 @@ static BOOL adoptDeviceProtocols(Class cls)
     return NO;
 }
 
+// 색·깊이·스텐실 첨부와 표본 읽기가 모두 되는 표본 수만(WI-30.007)
 - (BOOL)supportsSampleCount:(NSUInteger)sampleCount
 {
-    return sampleCount == 1;
+    return sampleCount == 1 || (sampleCount <= 64 && (sampleCount & (sampleCount - 1)) == 0 &&
+                                ([self vvVulkan].features.sampleCounts & sampleCount) != 0);
+}
+
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
+{
+    return [self supportsSampleCount:sampleCount];
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count
@@ -242,16 +253,17 @@ static BOOL adoptDeviceProtocols(Class cls)
     return NO;
 }
 
-// 상위 구현은 아래를 YES로 답했지만 BC 형식 텍스처와 여러 표본(MSAA)은 만들지 못한다(WI-29.009, METAL-ANALYSIS MA-134).
-// 앱이 이 답을 믿고 압축 텍스처를 고르면 실패하므로 NO로 답한다. is…·…3D…·…bpc…는 같은 뜻의 비공개 이름이다.
+// 상위 구현은 아래를 늘 YES로 답한다. 앱이 이 답을 믿고 압축 텍스처를 고르므로 실제로 되는 것만 답한다(WI-29.009, METAL-ANALYSIS
+// MA-134). BC는 장치가 지원하면 된다(WI-30.006). 32비트 실수 형식의 여러 표본(MSAA)도 장치에 묻는다(WI-30.007). 3D BC는 만들지 못한다. is…·…3D…·…bpc…는 같은 뜻의
+// 비공개 이름이다.
 - (BOOL)supportsBCTextureCompression
 {
-    return NO;
+    return [self vvVulkan].features.textureCompressionBC;
 }
 
 - (BOOL)isBCTextureCompressionSupported
 {
-    return NO;
+    return [self supportsBCTextureCompression];
 }
 
 - (BOOL)supports3DBCTextures
@@ -261,17 +273,22 @@ static BOOL adoptDeviceProtocols(Class cls)
 
 - (BOOL)supports32BitMSAA
 {
-    return NO;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VVMetalVulkan *vulkan = [self vvVulkan];
+    return (vulkan.features.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+           ([vulkan sampleCountsForFormat:VK_FORMAT_R32G32B32A32_SFLOAT usage:usage flags:VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT] &
+            VK_SAMPLE_COUNT_4_BIT) != 0;
 }
 
 - (BOOL)supports32bpcMSAATextures
 {
-    return NO;
+    return [self supports32BitMSAA];
 }
 
 - (BOOL)isMsaa32bSupported
 {
-    return NO;
+    return [self supports32BitMSAA];
 }
 
 #pragma mark - 검증 레이어 (WI-29.011, MA-138)
@@ -992,6 +1009,18 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 - (id)newIndirectCommandBufferWithDescriptor:(id)descriptor maxCount:(NSUInteger)maxCount options:(MTLResourceOptions)options
 {
     return nil;
+}
+
+// argument buffer 하나에 넣을 수 있는 샘플러 수. VVMetalResourceHeap의 샘플러 자리(2048)보다 작게 답한다.
+- (NSUInteger)maxArgumentBufferSamplerCount
+{
+    return _vulkan.features.argumentBuffers ? 1024 : 0;
+}
+
+// argument encoder(WI-30.010). 함수에서 만드는 길은 VVMetalInstallArgumentEncoderHook이 잇는다.
+- (id)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments
+{
+    return [VVMetalArgumentEncoder encoderWithDevice:(id<MTLDevice>)self arguments:arguments];
 }
 
 - (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType

@@ -317,11 +317,29 @@ SPIR-V의 Logical 주소 지정에는 포인터 값이 없습니다. 변환기�
 | 포인터를 담은 구조체(텍스처·샘플러 묶음 포함) | 값으로 만들지 않고, 꺼낼 때 넣은 값을 거슬러 찾음 |
 | 지역 변수에 넣은 포인터 | 8바이트 자리에 오프셋과 번호를 저장. 뿌리 후보는 그 자리에 쓰는 명령들에서 정적으로 구함 |
 | 셰이더 안의 상수 배열(주소 공간 2의 전역) | 초기값이 있는 Private 워드 배열 |
-| 버퍼에서 읽은 포인터(argument buffer) | 받지 않음 |
+| 버퍼에서 읽은 포인터(argument buffer) | 0.15.0까지 받지 않음. 0.16.0부터 장치 주소(`PhysicalStorageBuffer`)로 받음(§5.11) |
 
 - 다른 메모리와 골라 쓰는 버퍼 인자는 앱이 비워 둘 수 있습니다. 번들은 0으로 채운 4 KiB 버퍼를 대신 묶습니다. 쓰지 않는 인자(`air.arg_unused`)는 묶기를 요구하지 않습니다. 그 밖의 빠진 버퍼는 지금처럼 명령 버퍼 오류입니다.
 - 연결 함수: 셰이더가 부르는 `<이름>.MTL_VISIBLE_FN_REF`를 compute 파이프라인 서술자의 `linkedFunctions`(`functions`·`privateFunctions`)에서 찾아 비트코드를 함께 읽고 인라인합니다. 없으면 이름을 담아 거절합니다. 함수 테이블(실행 중에 고르는 호출)은 범위 밖입니다.
 - 반복문 안의 조건문에서 직후 후지배자가 다음 반복을 거쳐야 나오면, 반복 한 번 안에서 두 갈래가 만나는 블록을 합류 블록으로 씁니다(§5.7).
+
+### 5.11 앱 기능의 텍스처·조각 입출력과 argument buffer (WI-30.005, REQ-136, MA-147)
+
+| Metal | AIR(관찰) | Vulkan(변환 결과) |
+| ----- | --------- | ----------------- |
+| `texturecube_array` | `air.sample_texture_cube_array`(좌표 float3 뒤에 배열 번호), `air.get_*_texture_cube_array` | `Cube` + Arrayed, 좌표 `(x, y, z, 번호)`, `SampledCubeArray`(`imageCubeArray`) |
+| `texture_buffer` | `air.read_texture_buffer_1d`·`air.write_texture_buffer_1d`·`air.get_width_texture_buffer_1d`(LOD 인자 없음) | `Dim Buffer` 이미지, texel buffer descriptor. 결과의 `dimension`은 5 |
+| `texture2d_ms`·`depth2d_ms`(배열 포함) | `air.read_texture_2d_ms`(좌표, 표본 번호), `air.read_depth_2d_ms`, `air.get_num_samples_*` | MS 1인 이미지, `OpImageFetch … Sample`, `OpImageQuerySamples`. 결과의 `multisampled`는 1 |
+| `[[sample_id]]`, `[[sample_mask]]` 입력·출력 | `air.sample_id`, `air.sample_mask_in`, `air.sample_mask` | `SampleId`(`SampleRateShading`), `SampleMask`(uint 배열의 첫 원소) |
+
+**argument buffer 방식: Q-37 A(장치 주소와 자원 번호). WI-30.009·010에서 구현했습니다(0.16.0, MA-148).**
+
+- AIR에서 argument buffer 인자는 `air.indirect_buffer`이고 내용은 보통 구조체입니다. 버퍼·텍스처·샘플러 자리는 8바이트이고 상수는 자기 크기·정렬 그대로입니다. 셰이더는 이 자리에서 포인터(주소 공간 1·2)를 읽어 씁니다.
+- 자리의 내용은 번들이 정합니다: 버퍼는 64비트 장치 주소(`bufferDeviceAddress`), 텍스처와 샘플러는 descriptor 배열의 번호(아래 32비트).
+- 변환기: 인자 자체는 지금의 버퍼 binding 그대로입니다. 거기서 읽은 포인터를 메모리로 쓰면 `PhysicalStorageBuffer` 주소 계산으로, 텍스처·샘플러로 쓰면 set 2의 런타임 descriptor 배열(표본 이미지, 저장 이미지, 샘플러, texel buffer)에서 번호로 꺼냅니다. 이미지의 차원·표본 형식·접근은 부르는 `air.*` 함수의 이름과 인자로 정합니다. 번호는 스레드마다 다를 수 있으므로 `NonUniform`을 붙입니다.
+- 받지 않는 것(이름을 담은 오류): 서로 다른 자리에서 읽은 버퍼 포인터를 골라 쓰는 흐름, 간접 명령 버퍼·함수 테이블·가속 구조를 담은 argument buffer.
+
+필요한 Vulkan 기능과 게스트 장치의 값은 모두 "지원"입니다(`tests/metal/vkcaps`): `textureCompressionBC`, `imageCubeArray`, `depthClamp`, `fillModeNonSolid`, `sampleRateShading`, `alphaToOne`, `occlusionQueryPrecise`, 표본 수 1·2·4·8(정수 색은 1만), 깊이·스텐실 해결, `bufferDeviceAddress`, `runtimeDescriptorArray`, partially bound, update after bind, 비균일 색인.
 
 ## 6. 시험 계획
 
@@ -474,3 +492,25 @@ P23 조사(METAL-ANALYSIS MA-90·93)에서 확인한 것과 구현 후보를 정
 - 부트 로고: 1일
 - HiDPI 큰 모드의 staging 매핑 실패(MA-92): 0.5~1일
 - 모드 목록에서 1:1 모드가 사라지는 문제(MA-92): 0.5일
+
+### 10.7 앱 기능 (WI-30.006~008, REQ-136)
+
+| 항목 | 설계 | 시험(`mtlfeature`) |
+| ---- | ---- | ------------------ |
+| BC1~7 | 형식 표에 블록(4×4) 형식을 더하고 복사·범위 검사를 블록 단위로 함. 2D·2D 배열·큐브·큐브 배열만, 렌더 대상·셰이더 쓰기·mipmap 생성은 거절. 뷰는 같은 블록의 다른 해석(sRGB, SNORM)만. 장치가 지원할 때만 `supportsBCTextureCompression` YES | 형식마다 단색 블록의 해제 값, `getBytes`, blit, sRGB 뷰 |
+| 큐브 배열 | `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY`. `arrayLength`는 큐브 수, slice는 6배 | 면·큐브마다 다른 색, 뷰, 크기 조회 |
+| texture buffer | `VkImage` 없이 버퍼 메모리의 `VkBufferView`. 복사가 없어 GPU가 쓴 값이 바로 버퍼에 있음. 종류가 다른 텍스처를 묶으면 명령 버퍼 오류 | 읽기·쓰기, 정수 형식, CPU 접근 |
+| 깊이 clamp, 선으로 채우기 | 동적 상태로 바꿀 수 없어 파이프라인 변형을 처음 쓸 때 만듦(토폴로지 묶음 3 × 채우기 2 × clamp 2) | 범위 밖 깊이의 삼각형, 선으로 그린 픽셀 |
+| MSAA | 텍스처·파이프라인·패스의 표본 수를 맞춤(다르면 오류). 해결은 동적 렌더링의 resolve attachment: 색은 평균, 정수 색은 첫 표본, 깊이는 첫 표본·최소·최대. 미룬 저장 동작은 `endEncoding` 전에 정하면 됨. 렌더 장벽으로 패스를 나누면 마지막 구간에서만 해결 | 표본 위치로 계산한 덮임과 비교, 표본마다 읽기, 표본 번호·마스크, 깊이 해결 |
+| 가림 질의 | 인코더마다 `VkQueryPool` 하나, 패스 뒤에 결과를 버퍼로 복사(Counting은 `PRECISE`). 같은 자리를 나눠서 다시 쓰거나, 세는 중에 렌더 장벽을 넣으면 오류 | 픽셀·표본 수, 가려진 그리기, Boolean |
+| 병렬 렌더 인코더 | 하위 인코더는 명령만 모으고(기록 접근은 잠금), 부모가 끝날 때 만든 순서대로 한 패스로 재생 | 8개 스레드로 나눈 그림 = 한 인코더의 그림 |
+
+argument buffer(WI-30.009·010, 셰이더 쪽은 §5.11):
+
+- `VVMetalArgumentEncoder`는 자리 배치를 AIR 메타데이터(`vvair2spv_describe_function`)나 `MTLArgumentDescriptor`에서 얻어 버퍼의 CPU 메모리에 바로 씁니다. 버퍼는 `gpuAddress`(`vkGetBufferDeviceAddress`), 텍스처·샘플러는 `gpuResourceID`(배열 번호)입니다.
+- `VVMetalResourceHeap`은 장치마다 하나인 descriptor set(표본·저장 이미지와 texel buffer 16384, 샘플러 2048)입니다. 자원을 처음 argument buffer에 넣을 때 번호를 주고 자원이 해제될 때 돌려받습니다. 번호 0은 비워 둡니다.
+- `useResource:`·`useHeap:`은 자원을 GPU 완료까지 붙잡고, IOSurface·버퍼를 감싼 텍스처는 올리기·되돌리기를 연결합니다.
+- 함수에서 encoder를 만드는 선택자는 함수 객체의 클래스(`_MTLFunctionInternal`)에 더합니다(MA-148). `argumentBuffersSupport`는 Tier 1로 답합니다.
+
+- 정수 색 첨부는 정수 값으로 지웁니다(전에는 실수의 비트가 들어가 틀렸습니다).
+- Metal 검증 레이어(`MTL_DEBUG_LAYER`)는 이 기능을 대부분 `supportsFamily:`로 판단하고, 우리 장치는 패밀리를 답하지 않습니다(Q-34). 그래서 깊이 clamp·렌더 장벽·깊이 해결·Counting은 검증 레이어에서 중단됩니다. BC는 검증 레이어가 0으로 나누다 죽으므로, 검증 모드에서는 지원하지 않는다고 답합니다.

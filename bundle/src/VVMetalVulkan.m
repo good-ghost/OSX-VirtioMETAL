@@ -5,6 +5,11 @@
 // 맞춘다(Vulkan loader-ICD 인터페이스, 공개 문서 LoaderDriverInterface).
 #import "VVMetalVulkan.h"
 
+#import <os/lock.h>
+
+#import "VVMetalResourceHeap.h"
+#import "VVMetalValidation.h"
+
 #import "VVMetalBuffer.h"
 
 #import "VVMetalPolicy.h"
@@ -32,6 +37,23 @@ static const uint32_t kMetalSimdWidth = 32;
 
 typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
 
+// argument buffer에 필요한 기능이 모두 있는지(WI-30.010, METAL-DESIGN §5.11)
+static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
+{
+    return f->bufferDeviceAddress &&
+           f->runtimeDescriptorArray &&
+           f->descriptorBindingPartiallyBound &&
+           f->descriptorBindingUpdateUnusedWhilePending &&
+           f->descriptorBindingSampledImageUpdateAfterBind &&
+           f->descriptorBindingStorageImageUpdateAfterBind &&
+           f->descriptorBindingUniformTexelBufferUpdateAfterBind &&
+           f->descriptorBindingStorageTexelBufferUpdateAfterBind &&
+           f->shaderSampledImageArrayNonUniformIndexing &&
+           f->shaderStorageImageArrayNonUniformIndexing &&
+           f->shaderUniformTexelBufferArrayNonUniformIndexing &&
+           f->shaderStorageTexelBufferArrayNonUniformIndexing;
+}
+
 @implementation VVMetalVulkan {
     PFN_vkGetInstanceProcAddr _getInstanceProcAddr;
     PFN_vkGetDeviceProcAddr _getDeviceProcAddr;
@@ -51,6 +73,9 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
     BOOL _supportsSamplerMirrorClampToEdge;
     BOOL _supportsGraphics;
     VVMetalVulkanFeatures _features;
+    os_unfair_lock _resourceHeapLock;
+    VVMetalResourceHeap *_resourceHeap;  // _resourceHeapLock
+    BOOL _resourceHeapFailed;            // _resourceHeapLock
     uint32_t _instanceApiVersion;
     uint32_t _deviceApiVersion;
     PFN_vkGetPhysicalDeviceFormatProperties _getFormatProperties;
@@ -241,6 +266,10 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
                     computeSubgroupSize = kMetalSimdWidth;
                 }
             }
+            VkPhysicalDeviceVulkan12Properties properties12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+            VkPhysicalDeviceProperties2 resolveProperties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &properties12};
+            getProperties2(devices[i], &resolveProperties);
+            const VkPhysicalDeviceLimits *sampleLimits = &properties.limits;
             _physicalDevice = devices[i];
             _queueFamilyIndex = chosen;
             _supportsGraphics = (families[chosen].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
@@ -263,6 +292,20 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
                 .sampleRateShading = features.features.sampleRateShading,
                 .drawIndirectFirstInstance = features.features.drawIndirectFirstInstance,
                 .depthBiasClamp = features.features.depthBiasClamp,
+                // 검증 레이어는 BC 블록 크기를 supportsFamily:로 정하는데 우리 답은 모두 NO라(Q-34) 0으로 나누다 죽는다(MA-147)
+                .textureCompressionBC = features.features.textureCompressionBC && !VVMetalValidationEnabled(),
+                .imageCubeArray = features.features.imageCubeArray,
+                .depthClamp = features.features.depthClamp,
+                .fillModeNonSolid = features.features.fillModeNonSolid,
+                .alphaToOne = features.features.alphaToOne,
+                .occlusionQueryPrecise = features.features.occlusionQueryPrecise,
+                .sampleCounts = sampleLimits->framebufferColorSampleCounts & sampleLimits->framebufferDepthSampleCounts &
+                                sampleLimits->framebufferStencilSampleCounts & sampleLimits->sampledImageColorSampleCounts &
+                                sampleLimits->sampledImageDepthSampleCounts,
+                .depthResolveModes = properties12.supportedDepthResolveModes,
+                .stencilResolveModes = properties12.supportedStencilResolveModes,
+                .independentResolve = properties12.independentResolve,
+                .argumentBuffers = supportsArgumentBuffers(&features12) && features.features.shaderInt64,
                 .computeSubgroupSize = computeSubgroupSize,
                 .subgroupExtendedTypes = features12.shaderSubgroupExtendedTypes,
             };
@@ -303,6 +346,19 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         .shaderFloat16 = _features.shaderFloat16,
         .shaderInt8 = _features.shaderInt8,
         .shaderSubgroupExtendedTypes = _features.subgroupExtendedTypes,  // half·short의 SIMD 함수(WI-27.003)
+        // argument buffer(WI-30.010)
+        .bufferDeviceAddress = _features.argumentBuffers,
+        .runtimeDescriptorArray = _features.argumentBuffers,
+        .descriptorBindingPartiallyBound = _features.argumentBuffers,
+        .descriptorBindingUpdateUnusedWhilePending = _features.argumentBuffers,
+        .descriptorBindingSampledImageUpdateAfterBind = _features.argumentBuffers,
+        .descriptorBindingStorageImageUpdateAfterBind = _features.argumentBuffers,
+        .descriptorBindingUniformTexelBufferUpdateAfterBind = _features.argumentBuffers,
+        .descriptorBindingStorageTexelBufferUpdateAfterBind = _features.argumentBuffers,
+        .shaderSampledImageArrayNonUniformIndexing = _features.argumentBuffers,
+        .shaderStorageImageArrayNonUniformIndexing = _features.argumentBuffers,
+        .shaderUniformTexelBufferArrayNonUniformIndexing = _features.argumentBuffers,
+        .shaderStorageTexelBufferArrayNonUniformIndexing = _features.argumentBuffers,
     };
     const VkPhysicalDeviceVulkan11Features features11 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -321,6 +377,12 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         .sampleRateShading = _features.sampleRateShading,
         .drawIndirectFirstInstance = _features.drawIndirectFirstInstance,
         .depthBiasClamp = _features.depthBiasClamp,
+        .textureCompressionBC = _features.textureCompressionBC,
+        .imageCubeArray = _features.imageCubeArray,
+        .depthClamp = _features.depthClamp,
+        .fillModeNonSolid = _features.fillModeNonSolid,
+        .alphaToOne = _features.alphaToOne,
+        .occlusionQueryPrecise = _features.occlusionQueryPrecise,
     };
     const VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -445,6 +507,21 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
     return _supportsGraphics;
 }
 
+- (VVMetalResourceHeap *)resourceHeap
+{
+    if (!_features.argumentBuffers || _deviceLost) {
+        return nil;
+    }
+    os_unfair_lock_lock(&_resourceHeapLock);
+    if (_resourceHeap == nil && !_resourceHeapFailed) {
+        _resourceHeap = [[VVMetalResourceHeap alloc] initWithVulkan:self];
+        _resourceHeapFailed = _resourceHeap == nil;
+    }
+    VVMetalResourceHeap *heap = _resourceHeap;
+    os_unfair_lock_unlock(&_resourceHeapLock);
+    return heap;
+}
+
 - (VVMetalVulkanFeatures)features
 {
     return _features;
@@ -474,6 +551,18 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
     return properties.optimalTilingFeatures;
 }
 
+- (VkSampleCountFlags)sampleCountsForFormat:(VkFormat)format usage:(VkImageUsageFlags)usage flags:(VkImageCreateFlags)flags
+{
+    PFN_vkGetPhysicalDeviceImageFormatProperties get =
+        (PFN_vkGetPhysicalDeviceImageFormatProperties)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceImageFormatProperties");
+    VkImageFormatProperties properties;
+    if (get == NULL ||
+        get(_physicalDevice, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &properties) != VK_SUCCESS) {
+        return 0;
+    }
+    return properties.sampleCounts;
+}
+
 - (BOOL)deviceLost
 {
     return _deviceLost;
@@ -499,6 +588,7 @@ typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
         if (_deviceWaitIdle != NULL) {
             _deviceWaitIdle(_device);
         }
+        [_resourceHeap destroy];
         _destroyDevice(_device, NULL);
     }
     if (_instance != VK_NULL_HANDLE && _destroyInstance != NULL) {

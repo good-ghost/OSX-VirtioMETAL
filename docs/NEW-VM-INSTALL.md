@@ -8,7 +8,7 @@ VirtioVGA 0.9.0부터는 설치 패키지(`VirtioVGA-<버전>.pkg`)로 설치합
 
 | 항목 | 조건 |
 | ---- | ---- |
-| 게스트 | Intel(x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 26.7.3 `25G342`(0.14.0부터, 빌드별 차이는 [INSTALL.md](INSTALL.md#지원-macos-빌드)) |
+| 게스트 | Intel(x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342`, 26.7.4 `25G429`(0.14.0부터, 15.8.4·26.7.4는 0.16.0부터, 빌드별 차이는 [INSTALL.md](INSTALL.md#지원-macos-빌드)) |
 | 호스트 | QEMU/KVM(OSX-KVM). 디스플레이 장치가 `-device virtio-vga`(또는 `virtio-vga-gl`)여야 합니다 |
 | 부트로더 | OpenCore. 확인한 버전: 1.0.6. `Misc > Security > SecureBootModel`은 `Disabled`를 권합니다 |
 | 권한 | 게스트의 관리자 계정(sudo) |
@@ -167,7 +167,18 @@ sudo shutdown -r now
 sudo "/Library/Application Support/VirtioVGA/uninstall.sh"
 ```
 
-순서대로 OpenCore의 보조 kext를 끄고(백업 후 `Enabled false`), 에이전트와 본 드라이버를 지운 뒤 보조 kernel collection을 다시 만듭니다. 끝나면 재부팅합니다. 보조 kext만 남고 본 드라이버가 없으면 기존 화면 드라이버도 막혀 화면이 나오지 않으므로, 손으로 지우지 말고 이 스크립트를 써 주세요. 제거 스크립트의 보조 kernel collection 재생성 단계는 아직 실제로 실행해 보지 않았습니다.
+순서대로 OpenCore의 보조 kext를 끄고(백업 후 `Enabled false`), 에이전트와 본 드라이버를 지운 뒤 보조 kernel collection을 다시 만듭니다. 끝나면 재부팅합니다. 보조 kext만 남고 본 드라이버가 없으면 기존 화면 드라이버도 막혀 화면이 나오지 않으므로, 손으로 지우지 말고 이 스크립트를 써 주세요. 13·14·15·26에서 이 절차를 실행해 정상 부팅을 확인했습니다(WI-30.011).
+
+제거한 뒤에도 남는 것은 다음과 같습니다. 그대로 두어도 부팅에 영향이 없었습니다.
+
+| 남는 것 | 설명 |
+| ------- | ---- |
+| EFI의 `OC/Kexts/VirtioVGANdrvBlocker.kext`와 `config.plist`의 항목 | `Enabled false`라 올라오지 않습니다. 다시 설치하면 이 항목을 켭니다 |
+| EFI의 `config.plist` 백업 | 설정을 바꿀 때마다 만든 사본입니다 |
+| boot-args의 `vvideo_3d=1 vvideo_metal=1` | Metal 장치를 쓰려고 넣은 경우입니다. 드라이버가 없으면 읽는 곳이 없습니다 |
+| `/Library/GPUBundles/VirtioMetal.bundle`, `/Library/Application Support/VirtioMetal` | Metal 번들을 따로 설치한 경우입니다. 지우는 방법은 [METAL.md](METAL.md)에 있습니다 |
+
+14에서는 제거하고 처음 부팅한 직후에 `pkgutil`을 실행하면 macOS 커널이 패닉으로 재시작할 때가 있습니다. 재시작한 뒤에는 정상입니다([INSTALL.md §8](INSTALL.md)).
 
 ## 10. 0.9.0 이전 버전에서 올리기
 

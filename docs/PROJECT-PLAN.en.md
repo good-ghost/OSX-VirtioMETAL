@@ -51,7 +51,8 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P27   | Compute usability, tool polish, shader resumption, new macOS build survey | 12 | 17.0 | 325.0 | **v0.13.0**: atomics and SIMD-group functions, allowing apps opened from Finder, tools on a boot with the driver off, remaining shader features, a new macOS build survey (widening support is the user's decision), then `main` merge and `v0.13.0` WI-27.007 cancelled (2 man-days, user decision 2026-12-10) — done (2026-12-11, `v0.13.0`, no binary release. Support for 13, 14, 15 and 26 in P28) |
 | P28   | Supported build expansion and install and screen defect fixes | 13 | 18.5 | 343.5 | **v0.14.0**: support for four builds (13, 14, 15, 26; Q-31 if blocked), fixes for the boot screen hold and the pkg install on a new VM, fewer unsubmitted command buffers with the switch on, per-build regressions, then `main` merge and `v0.14.0` — done (2026-12-12, `v0.14.0`, no binary release) |
 | P29   | Wider switch, mapping failures and performance, allowed-app compatibility, remaining defects | 19 | 27.5 | 371.0 | **v0.15.0**: per-build switch-on tests to open compositing on 13, 14 and 26 (Q-32), mapping failures and screen processing time with the switch on (Q-33), allowed-app compatibility (`supportsFamily:`, reflection, non-uniform threadgroups, Q-34), the disappearing 1:1 mode, the 13/14 default device, S3 on 26 and a script for adding builds, then `main` merge and `v0.15.0` — done (2026-12-14, `v0.15.0`, no binary release) |
-| Total |                      | 224   | 371.0   |       |                                            |
+| P30   | More Metal features for apps, shutdown hang, GPU job latency, installation and maintenance | 16 | 24.5 | 395.5 | **v0.16.0**: restart hang rate and VM configuration comparison (Q-35), QEMU 11 comparison (Q-36) and lower completion latency, BC textures, cube arrays, MSAA, occlusion queries and argument buffers (Q-37), uninstall and settings pane check, new macOS builds (Q-38), distribution decision (Q-39), then `main` merge and `v0.16.0` — done (2026-12-15, `v0.16.0`, no binary release. The QEMU 11 comparison WI-30.003 is deferred) |
+| Total |                      | 240   | 395.5   |       |                                            |
 
 ## 3. Working rules
 
@@ -1099,6 +1100,63 @@ This phase handles what remains after v0.14.0 in four branches (user choice 2026
   - [X] All regressions have 0 failures; on every allowed build the switch shows no panics, WindowServer crashes, boot logo defects or unsubmitted command buffers; performance is no worse than v0.14.0; and the end state is M7 on each VM (AC-19, 21, 22, REQ-130, 131, NFR-025, 026) — 2026-12-14: installed the distribution of commit `00450af` on four VMs; regressions 20/20; with the switch on, 13, 14 and 15 had 0 red or cyan boot logo pixels, 0 failures in 20 mode switches, three good display sleeps, 0 new panics or crashes and 0 unsubmitted. App and 8-bit video screens on 15 were checked too. Against the v0.14.0 bundle the average GPU time during mode switches went from 4.3-5.2 to 1.9-2.2 ms; idle and app performance are the same (bundle only). All four VMs are back at M7 (MA-143)
 - WI-29.017
   - [X] Regressions pass with the 0.15.0 build, `main` and `v0.15.0` are in the development and public repositories, and the public release has notes only (REQ-124) — 2026-12-14: kext and helper kext `Info.plist` 0.15.0 (the bundle, settings pane, package and distribution follow). README, SECURITY and METAL (ko/en) versions and the P29 stage. 181 unit tests, converter (81 unit, 163 spirv-val, 91 kernel, 28 render), and regressions 20/20 after installing 0.15.0 on four VMs, 0 failures. The shutdown hang on 26 was confirmed to be on the `AppleSMC` side and listed as a known limitation (MA-144). `main` merge and `v0.15.0` tag, public copy, tag and notes-only GitHub release in the public repository (user: "do all of it")
+  - Publication record (2026-12-14): public copy commit `a40a56f` on the public repository `main` (154 files, privacy check and 0 broken links, no binaries) and the annotated tag `v0.15.0`. GitHub release `OSX-VirtioMETAL 0.15.0` published with notes only (Korean/English, no binaries, Latest, all links in the notes open). Tags and releases `v0.11.0` to `v0.14.0` unchanged
+
+### P30. More Metal features for apps, shutdown hang, GPU job latency, installation and maintenance
+
+This phase handles what remains after v0.15.0 in four branches (user choice 2026-12-14: "more Metal features for apps", "fix the shutdown and restart hang", "reduce GPU job latency", "installation, distribution and maintenance", REQUIREMENT v4.25). It compares the occasional shutdown and restart hang (`AppleSMC`) across VM configurations and decides the response (Q-35), compares whether GPU completion is faster on QEMU 11 (Q-36), and reduces waits on the guest side. Allowed apps get BC compressed textures, cube arrays, MSAA, occlusion queries and argument buffers (Q-37). After checking uninstall, the settings pane and new macOS builds (Q-38) and reviewing binary distribution again (Q-39), it ends with `v0.16.0` (**v0.16.0**). Details are in phases/PHASE-PLAN-30.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [X]    | WI-30.001 | Shutdown hang: reproduction tool and baseline rate | 1 |
+| [X]    | WI-30.002 | Hang by configuration and response (Q-35) | 1.5 |
+| [ ]    | WI-30.003 | Trial run on QEMU 11 and completion latency (Q-36) | 1.5 |
+| [X]    | WI-30.004 | Reduce completion latency | 2 |
+| [X]    | WI-30.005 | App features: baseline tests and design (Q-37) | 1 |
+| [X]    | WI-30.006 | Compressed textures, cube arrays, texture buffers, depth clamp, line fill | 2.5 |
+| [X]    | WI-30.007 | MSAA rendering and resolve | 2 |
+| [X]    | WI-30.008 | Occlusion queries and the parallel render encoder | 1.5 |
+| [X]    | WI-30.009 | Converter: argument buffers | 2.5 |
+| [X]    | WI-30.010 | Bundle: argument encoder and resource usage | 2.5 |
+| [X]    | WI-30.011 | Uninstall and settings pane check | 1 |
+| [X]    | WI-30.012 | Adding a new macOS build (Q-38) | 1.5 |
+| [X]    | WI-30.013 | Binary distribution reviewed again (Q-39) | 0.5 |
+| [X]    | WI-30.014 | Documentation update | 1 |
+| [X]    | WI-30.015 | Integrated retest | 2 |
+| [X]    | WI-30.016 | Release: 0.16.0, `main` merge, `v0.16.0`, public repository | 0.5 |
+
+- WI-30.001
+  - [X] One script reports the number of restarts, hangs and a stack summary; METAL-ANALYSIS has the baseline rates on 26 and 14 and the rate without our driver (REQ-134, NFR-008) — 2026-12-14
+- WI-30.002
+  - [X] Each configuration has its restart and hang counts, the response (guidance for changing the configuration, or keeping the known limitation) is decided in Q-35, and INSTALL reflects it (REQ-134) — 2026-12-15
+- WI-30.003
+  - [ ] METAL-ANALYSIS has completion latency, unmap time and regression results for both versions, and Q-36 decides whether to move the host to the newer QEMU (REQ-135, R-30)
+- WI-30.004
+  - [X] Round-trip times of a single dispatch before and after are recorded on four builds, they are lower than v0.15.0 on 13 and 14, idle kernel_task CPU does not rise by more than 0.5 points over v0.15.0, and regressions have 0 failures (REQ-135, NFR-004, NFR-026) — 2026-12-15
+- WI-30.005
+  - [X] METAL-DESIGN has the scope, tests and needed Vulkan features of each item, and Q-37 decides the argument buffer approach (REQ-136, NFR-020) — 2026-12-15
+- WI-30.006
+  - [X] New tests for each format and type match the reference values, `mtlcompat` reports BC, cube arrays and texture buffers as working, and converter tests and regressions on four builds have 0 failures (REQ-136, NFR-019) — 2026-12-15
+- WI-30.007
+  - [X] 4x rendering and resolve match the reference image, `mtlcompat` reports MSAA as working, and regressions have 0 failures (REQ-136, NFR-019) — 2026-12-15
+- WI-30.008
+  - [X] Visibility results match the expected values, an image recorded from several threads matches one drawn by a single encoder, and regressions have 0 failures (REQ-136) — 2026-12-15
+- WI-30.009
+  - [X] Test shaders convert and pass `spirv-val`, results on RADV match the reference, out-of-scope input ends with an error, and converter tests have 0 failures (REQ-136, NFR-019, NFR-020) — 2026-12-15
+- WI-30.010
+  - [X] Compute and render results using argument buffers that hold buffers, textures and samplers match the reference, `mtlcompat` reports argument buffers as working, and regressions on four builds have 0 failures (REQ-136) — 2026-12-15
+- WI-30.011
+  - [X] On four builds the files left after uninstalling match the documentation and the VM boots normally, and captures of the settings pane show no defects (REQ-137, NFR-010) — 2026-12-15
+- WI-30.012
+  - [X] METAL-ANALYSIS has the check results of the chosen builds and those that pass are in the supported list. If there is no new build or none is chosen, that is recorded (REQ-137, NFR-022) — 2026-12-15. Added 15.8.4 `24H326` and 26.7.4 `25G429`; compositing allowed only on `24H326`
+- WI-30.013
+  - [X] The updated decision document exists and the user decision (Q-39) is recorded with its date (REQ-124, REQ-137, R-15, R-21) — 2026-12-15. A (source only), WI-30.013
+- WI-30.014
+  - [X] Supported features and limitations in the docs match the test results, and the public copy has 0 broken links (REQ-128) — 2026-12-15
+- WI-30.015
+  - [X] All regressions have 0 failures; on every allowed build the switch shows no panics, WindowServer crashes, boot logo defects or unsubmitted command buffers; performance is no worse than v0.15.0; and the end state is M7 on each VM (AC-19, AC-21, AC-22, NFR-025, NFR-026) — 2026-12-15. MA-152
+- WI-30.016
+  - [X] Regressions pass with the 0.16.0 build, `main` and `v0.16.0` are in the development and public repositories, and the public release follows the Q-39 decision (REQ-124) — 2026-12-15: kext and helper kext `Info.plist` 0.16.0 (bundle, settings pane, package and distribution follow). README and SECURITY (ko/en) version and the P30 row. 184 unit tests, converter kernels 91 and render 28, regressions on six builds after installing 0.16.0 with 0 failures. `main` merge and `v0.16.0` tag, public repository copy, tag and a notes-only GitHub release (user: "전부 진행")
 
 ## 5. Requirements traceability
 
@@ -1197,26 +1255,30 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-121  | S    | WI-25.001, WI-25.002, WI-25.005, WI-25.006 |
 | REQ-122  | S    | WI-25.003, WI-25.005, WI-25.006 |
 | REQ-123  | S    | WI-25.004, WI-25.005 |
-| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012, WI-27.012, WI-28.002, WI-28.011, WI-28.013 |
+| REQ-124  | S    | WI-26.009, WI-26.010, WI-26.012, WI-27.012, WI-28.002, WI-28.011, WI-28.013, WI-30.013, WI-30.016 |
 | REQ-125  | S    | WI-27.004 |
 | REQ-126  | C    | WI-27.005 |
 | REQ-127  | S    | WI-27.009, WI-27.010 |
-| REQ-128  | S    | WI-28.004, WI-28.005, WI-28.006, WI-28.007, WI-28.008, WI-28.009, WI-28.010, WI-28.011 |
+| REQ-128  | S    | WI-28.004, WI-28.005, WI-28.006, WI-28.007, WI-28.008, WI-28.009, WI-28.010, WI-28.011, WI-30.014 |
 | REQ-129  | S    | WI-28.003, WI-28.012 |
 | REQ-130  | S    | WI-29.001, WI-29.002, WI-29.003, WI-29.004, WI-29.004b, WI-29.015, WI-29.016 |
 | REQ-131  | S    | WI-29.005, WI-29.006, WI-29.007, WI-29.016 |
 | REQ-132  | S    | WI-29.008, WI-29.009, WI-29.010, WI-29.010b, WI-29.011, WI-29.015 |
 | REQ-133  | C    | WI-29.012, WI-29.013, WI-29.014, WI-29.015 |
+| REQ-134  | S    | WI-30.001, WI-30.002, WI-30.015 |
+| REQ-135  | S    | WI-30.003, WI-30.004, WI-30.015 |
+| REQ-136  | S    | WI-30.005, WI-30.006, WI-30.007, WI-30.008, WI-30.009, WI-30.010, WI-30.015 |
+| REQ-137  | C    | WI-30.011, WI-30.012, WI-30.013 |
 | NFR-001  |      | WI-4.003, WI-5.001              |
 | NFR-002  |      | WI-5.002                        |
 | NFR-003  |      | WI-5.003                        |
-| NFR-004  |      | WI-4.004, WI-5.004              |
+| NFR-004  |      | WI-4.004, WI-5.004, WI-30.004 |
 | NFR-005  |      | WI-5.004                        |
 | NFR-006  |      | WI-1.002, WI-2.002, WI-3.003, WI-5.005 |
 | NFR-007  |      | WI-5.005                        |
-| NFR-008  |      | WI-5.006, WI-28.005, WI-28.006 |
+| NFR-008  |      | WI-5.006, WI-28.005, WI-28.006, WI-30.001 |
 | NFR-009  |      | WI-5.006                        |
-| NFR-010  |      | WI-0.006                        |
+| NFR-010  |      | WI-0.006, WI-30.011 |
 | NFR-011  |      | WI-0.008                        |
 | NFR-012  |      | WI-0.008, WI-5.009              |
 | NFR-013  |      | WI-0.004                        |
@@ -1225,14 +1287,14 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | NFR-016  |      | WI-8.004                        |
 | NFR-017  |      | WI-7.008, WI-8.004              |
 | NFR-018  |      | WI-10.004, WI-13.003 |
-| NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001, WI-26.007, WI-26.008, WI-27.002, WI-27.003, WI-27.007, WI-27.008, WI-29.010 |
-| NFR-020  |      | WI-9.001, WI-14.005b, WI-23.002, WI-23.003, WI-29.004b |
+| NFR-019  |      | WI-10.002, WI-12.007, WI-13.002, WI-16.002, WI-17.003, WI-18.001, WI-26.007, WI-26.008, WI-27.002, WI-27.003, WI-27.007, WI-27.008, WI-29.010, WI-30.006, WI-30.007, WI-30.009 |
+| NFR-020  |      | WI-9.001, WI-14.005b, WI-23.002, WI-23.003, WI-29.004b, WI-30.005, WI-30.009 |
 | NFR-021  |      | WI-9.005, WI-12.001, WI-12.001b |
-| NFR-022  |      | WI-11.002, WI-27.009, WI-27.010, WI-28.007, WI-29.004, WI-29.014 |
+| NFR-022  |      | WI-11.002, WI-27.009, WI-27.010, WI-28.007, WI-29.004, WI-29.014, WI-30.012 |
 | NFR-023  |      | WI-13.003 |
 | NFR-024  |      | WI-12.001 |
-| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011, WI-27.011, WI-28.010, WI-28.012, WI-29.002, WI-29.003, WI-29.004, WI-29.016 |
-| NFR-026  |      | WI-14.004, WI-14.007, WI-14.008, WI-26.003, WI-26.004, WI-26.005, WI-26.011, WI-26.013, WI-28.003, WI-28.012, WI-29.006, WI-29.007, WI-29.016 |
+| NFR-025  |      | WI-14.001, WI-14.004, WI-16.001, WI-16.004, WI-17.004, WI-18.002, WI-19.003, WI-20.002, WI-20.004, WI-21.001, WI-21.004, WI-22.004, WI-23.001, WI-23.002, WI-23.004, WI-23.006, WI-24.001, WI-24.003, WI-24.004, WI-24.005, WI-26.001, WI-26.002, WI-26.011, WI-27.011, WI-28.010, WI-28.012, WI-29.002, WI-29.003, WI-29.004, WI-29.016, WI-30.015 |
+| NFR-026  |      | WI-14.004, WI-14.007, WI-14.008, WI-26.003, WI-26.004, WI-26.005, WI-26.011, WI-26.013, WI-28.003, WI-28.012, WI-29.006, WI-29.007, WI-29.016, WI-30.004, WI-30.015 |
 
 ## 6. Technical points found during planning
 

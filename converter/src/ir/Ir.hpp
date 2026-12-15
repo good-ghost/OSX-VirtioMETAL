@@ -144,6 +144,8 @@ enum class ArgumentRole {
     FragmentPosition,  // air.position
     FrontFacing,       // air.front_facing
     PointCoord,        // air.point_coord (WI-16.003)
+    SampleId,          // air.sample_id (WI-30.007)
+    SampleMaskIn,      // air.sample_mask_in (WI-30.007)
     FragmentInput,     // air.fragment_input: 정점 출력과 varying 이름으로 이어짐
     // 텍스처·샘플러(WI-15.005)
     Texture,           // air.texture: locationIndex = [[texture(n)]], textureAccess, argTypeName = "texture2d<float, sample>" 등
@@ -170,6 +172,11 @@ struct StructMember {
     uint32_t arrayLength = 0;  // 0이면 배열이 아님
     uint32_t parent = kTopLevel;  // 바깥 필드의 (목록 번호 + 1), 맨 위면 0
     bool isStruct = false;     // 안쪽 필드가 이어진다
+    // argument buffer의 자리(air.indirect_argument, WI-30.009)
+    enum class Indirect { None, Buffer, Texture, Sampler, Constant, Struct, Other };
+    Indirect indirect = Indirect::None;
+    uint32_t indirectIndex = 0;  // [[id(n)]]의 n. 안쪽 필드는 바깥 필드의 번호부터 센 값
+    uint32_t indirectCount = 0;  // 이어지는 번호 수(텍스처 배열 등)
 };
 
 struct Argument {
@@ -189,6 +196,7 @@ struct Argument {
     Interpolation interpolation = Interpolation::Perspective;
     Sampling sampling = Sampling::Center;
     bool unused = false;         // air.arg_unused
+    bool indirect = false;       // air.indirect_buffer: argument buffer(WI-30.009)
     TextureAccess textureAccess = TextureAccess::Sample;  // Texture
 };
 
@@ -199,6 +207,7 @@ enum class OutputRole {
     RenderTarget,  // air.render_target n, index: 색 첨부 n(index는 이중 소스 혼합 번호)
     PointSize,     // air.point_size (정점, WI-16.003)
     Depth,         // air.depth (조각, WI-29.010b). 비교 방향(any·greater·less)은 힌트라 쓰지 않는다
+    SampleMask,    // air.sample_mask (조각, WI-30.007)
     Other,         // 그 밖(깊이, 점 크기 등). attribute에 이름을 남김
 };
 

@@ -4,6 +4,8 @@
 // 단계별(set 0 정점, set 1 조각)이고 binding 배치는 변환 결과를 따른다(§5.6). 파이프라인은 Vulkan 1.3 동적 렌더링으로 만들고
 // 렌더 인코더가 바꾸는 상태(뷰포트, 가위, 컬링, 감기, 토폴로지, 깊이·스텐실, 혼합 상수)는 동적 상태로 둔다.
 #import "VVMetalRenderPipeline.h"
+
+#import "VVMetalResourceHeap.h"
 #import "VVMetalTrace.h"
 
 #import <objc/message.h>
@@ -89,6 +91,11 @@ static NSString *missingCapability(const uint32_t *words, size_t count, VVMetalV
                 {56, f.storageImageWriteWithoutFormat, "shaderStorageImageWriteWithoutFormat"},
                 {42, f.shaderResourceMinLod, "shaderResourceMinLod"},
                 {35, f.sampleRateShading, "sampleRateShading"},
+                {34, f.imageCubeArray, "imageCubeArray"},
+                {5301, f.argumentBuffers, "argument buffers (shaderNonUniform)"},
+                {5302, f.argumentBuffers, "argument buffers (runtimeDescriptorArray)"},
+                {5347, f.argumentBuffers, "argument buffers (bufferDeviceAddress)"},
+                {45, f.imageCubeArray, "imageCubeArray (sampled)"},
                 {4427, f.shaderDrawParameters, "shaderDrawParameters"},
             };
             for (size_t n = 0; n < sizeof needs / sizeof needs[0]; n++) {
@@ -188,10 +195,12 @@ static VkPrimitiveTopology topologyForClass(MTLPrimitiveTopologyClass topologyCl
     return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 
-// _variants 색인: 점 0, 선 1, 삼각형 2
-static int variantIndex(VkPrimitiveTopology topologyClass)
+// _variants 색인: 묶음(점 0, 선 1, 삼각형 2) + 선으로 채우기 3 + 깊이 clamp 6
+enum { kVariantCount = 12 };
+static int variantIndex(VkPrimitiveTopology topologyClass, VVMetalRasterMode raster)
 {
-    return topologyClass == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 0 : topologyClass == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 1 : 2;
+    const int topology = topologyClass == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 0 : topologyClass == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 1 : 2;
+    return topology + (raster.lines ? 3 : 0) + (raster.depthClamp ? 6 : 0);
 }
 
 #ifdef VV_DEBUG
@@ -231,6 +240,9 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
     VkPipeline _pipeline;
     NSMutableData *_bindings[VVMetalStageCount];  // VVMetalShaderBinding 배열
     NSMutableArray<VVMetalSamplerState *> *_immutableSamplers;
+    uint32_t _sampleCount;
+    BOOL _usesResourceHeap;
+    BOOL _alphaToOne;
     VkPrimitiveTopology _topologyClass;
     BOOL _topologyClassSpecified;
 #ifdef VV_DEBUG
@@ -238,7 +250,7 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
 #endif
     // 묶음을 지정하지 않은 파이프라인의 변형(점·선·삼각형, 색인 = VkPrimitiveTopology 묶음 0·1·3을 0·1·2로). 만든 뒤에도
     // 변형을 만들 수 있게 생성 상태를 남긴다(WI-19.002).
-    VkPipeline _variants[3];
+    VkPipeline _variants[kVariantCount];  // 래스터 설정의 변형도 여기에 둔다(WI-30.006)
     os_unfair_lock _variantLock;
     VkVertexInputAttributeDescription _attributes[32];
     VkVertexInputBindingDescription _inputBindings[VVMetalMaxVertexBuffers];
@@ -347,6 +359,7 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
         VVMetalDumpFailedFunction(function.name, bitcode, @"converted; dumped on request (VVMETAL_DUMP_FUNCTIONS)");
     }
 #endif
+    _usesResourceHeap = _usesResourceHeap || converted.uses_resource_heap != 0;
     NSError *failure = nil;
     NSString *missing = missingCapability(converted.words, converted.word_count, _vulkan);
     if (missing != nil) {
@@ -424,22 +437,7 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     VkSampler immutable[count > 0 ? count : 1];
     const VkShaderStageFlags stageFlag = stage == VVMetalStageVertex ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
     for (size_t i = 0; i < count; i++) {
-        VkDescriptorType type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        switch (bindings[i].kind) {
-        case VVAIR2SPV_BINDING_BUFFER:
-            type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            break;
-        case VVAIR2SPV_BINDING_SAMPLED_IMAGE:
-            type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            break;
-        case VVAIR2SPV_BINDING_STORAGE_IMAGE:
-            type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            break;
-        case VVAIR2SPV_BINDING_SAMPLER:
-        case VVAIR2SPV_BINDING_CONSTANT_SAMPLER:
-            type = VK_DESCRIPTOR_TYPE_SAMPLER;
-            break;
-        }
+        const VkDescriptorType type = VVMetalDescriptorType(&bindings[i]);
         layout[i] = (VkDescriptorSetLayoutBinding){
             .binding = bindings[i].binding, .descriptorType = type, .descriptorCount = 1, .stageFlags = stageFlag};
         if (bindings[i].kind == VVAIR2SPV_BINDING_CONSTANT_SAMPLER) {
@@ -452,8 +450,7 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
             immutable[i] = sampler.sampler;
             layout[i].pImmutableSamplers = &immutable[i];
         } else {
-            const VVMetalShaderBinding record = {bindings[i].binding, bindings[i].kind, bindings[i].index,
-                                                bindings[i].requires_normalized_coordinates != 0};
+            const VVMetalShaderBinding record = VVMetalShaderBindingOf(&bindings[i]);
             [_bindings[stage] appendBytes:&record length:sizeof record];
         }
     }
@@ -479,9 +476,15 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     if (d == nil || d.vertexFunction == nil) {
         return pipelineError(MTLLibraryErrorCompileFailure, @"render pipeline without a vertex function");
     }
-    if (d.rasterSampleCount > 1) {
-        return pipelineError(MTLLibraryErrorUnsupported, @"multisample render pipelines are not supported yet");
+    const NSUInteger samples = MAX(d.rasterSampleCount, (NSUInteger)1);
+    if ((samples & (samples - 1)) != 0 || samples > 64 || (samples > 1 && (_vulkan.features.sampleCounts & samples) == 0)) {
+        return pipelineError(MTLLibraryErrorUnsupported, [NSString stringWithFormat:@"raster sample count %lu", (unsigned long)samples]);
     }
+    _sampleCount = (uint32_t)samples;
+    if (d.alphaToOneEnabled && !_vulkan.features.alphaToOne) {
+        return pipelineError(MTLLibraryErrorUnsupported, @"alpha to one");
+    }
+    _alphaToOne = d.alphaToOneEnabled;
     // 1. 정점 → 조각(정점의 varyings로 잇기)
     NSArray<NSString *> *varyings = nil;
     uint32_t vertexInputs = 0;
@@ -504,10 +507,15 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
             return failure;
         }
     }
+    VVMetalResourceHeap *heap = _usesResourceHeap ? _vulkan.resourceHeap : nil;
+    if (_usesResourceHeap && heap == nil) {
+        return pipelineError(MTLLibraryErrorInternal, @"argument buffer descriptor arrays not created");
+    }
+    const VkDescriptorSetLayout sets[VVMetalHeapDescriptorSet + 1] = {_setLayouts[VVMetalStageVertex], _setLayouts[VVMetalStageFragment], heap.layout};
     const VkPipelineLayoutCreateInfo layoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = VVMetalStageCount,
-        .pSetLayouts = _setLayouts,
+        .setLayoutCount = heap != nil ? VVMetalHeapDescriptorSet + 1 : VVMetalStageCount,
+        .pSetLayouts = sets,
     };
     VkResult result = ((PFN_vkCreatePipelineLayout)[_vulkan deviceProcAddr:"vkCreatePipelineLayout"])(_vulkan.device, &layoutInfo, NULL,
                                                                                                     &_pipelineLayout);
@@ -577,7 +585,7 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
             continue;
         }
         VVMetalFormatInfo info;
-        if (!VVMetalFormatLookup(color.pixelFormat, &info) || info.aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+        if (!VVMetalFormatLookup(color.pixelFormat, &info) || info.aspects != VK_IMAGE_ASPECT_COLOR_BIT || info.compressed) {
             return pipelineError(MTLLibraryErrorUnsupported,
                                  [NSString stringWithFormat:@"color attachment %u pixel format %lu", i, (unsigned long)color.pixelFormat]);
         }
@@ -631,17 +639,17 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     _topologyClassSpecified = d.inputPrimitiveTopology != MTLPrimitiveTopologyClassUnspecified;
     _rasterizerDiscard = !d.rasterizationEnabled;
     _alphaToCoverage = d.alphaToCoverageEnabled;
-    result = [self createPipelineWithTopology:_topologyClass pipeline:&_pipeline];
+    result = [self createPipelineWithTopology:_topologyClass raster:(VVMetalRasterMode){NO, NO} pipeline:&_pipeline];
     if (result != VK_SUCCESS) {
         _pipeline = VK_NULL_HANDLE;
         return pipelineError(MTLLibraryErrorInternal, [NSString stringWithFormat:@"vkCreateGraphicsPipelines %d", result]);
     }
-    _variants[variantIndex(_topologyClass)] = _pipeline;
+    _variants[variantIndex(_topologyClass, (VVMetalRasterMode){NO, NO})] = _pipeline;
     return nil;
 }
 
 // buildFromDescriptor:가 남긴 상태(셰이더, layout, 정점 입력, 혼합, 첨부 형식)로 VkPipeline 하나를 만든다.
-- (VkResult)createPipelineWithTopology:(VkPrimitiveTopology)topology pipeline:(VkPipeline *)pipeline
+- (VkResult)createPipelineWithTopology:(VkPrimitiveTopology)topology raster:(VVMetalRasterMode)mode pipeline:(VkPipeline *)pipeline
 {
     const BOOL hasFragment = _hasFragment;
     const VkPipelineShaderStageCreateInfo stages[2] = {
@@ -664,13 +672,15 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     const VkPipelineRasterizationStateCreateInfo raster = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .rasterizerDiscardEnable = _rasterizerDiscard,
-        .polygonMode = VK_POLYGON_MODE_FILL,
+        .polygonMode = mode.lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
+        .depthClampEnable = mode.depthClamp,  // 켜면 깊이 방향으로 자르지 않고 뷰포트 깊이 범위로 맞춘다
         .lineWidth = 1.0f,
     };
     const VkPipelineMultisampleStateCreateInfo multisample = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        .rasterizationSamples = (VkSampleCountFlagBits)_sampleCount,
         .alphaToCoverageEnable = _alphaToCoverage,
+        .alphaToOneEnable = _alphaToOne,
     };
     const VkPipelineDepthStencilStateCreateInfo depthStencil = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     const VkPipelineColorBlendStateCreateInfo blend = {
@@ -720,22 +730,22 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
                                                                                                 NULL, pipeline);
 }
 
-- (VkPipeline)pipelineForTopologyClass:(VkPrimitiveTopology)topologyClass reason:(NSString **)reason
+- (VkPipeline)pipelineForTopologyClass:(VkPrimitiveTopology)topologyClass raster:(VVMetalRasterMode)raster reason:(NSString **)reason
 {
-    if (topologyClass == _topologyClass) {
+    if (topologyClass == _topologyClass && !raster.lines && !raster.depthClamp) {
         return _pipeline;
     }
-    if (_topologyClassSpecified) {
+    if (_topologyClassSpecified && topologyClass != _topologyClass) {
         *reason = @"does not match the pipeline's topology class";
         return VK_NULL_HANDLE;
     }
     // 변형 생성은 드물어(묶음마다 한 번) 잠금 안에서 만든다. 같은 파이프라인을 쓰는 다른 인코더만 잠시 기다린다.
-    const int index = variantIndex(topologyClass);
+    const int index = variantIndex(topologyClass, raster);
     os_unfair_lock_lock(&_variantLock);
     VkPipeline variant = _variants[index];
     VkResult result = VK_SUCCESS;
     if (variant == VK_NULL_HANDLE && !_vulkan.deviceLost) {
-        result = [self createPipelineWithTopology:topologyClass pipeline:&variant];
+        result = [self createPipelineWithTopology:topologyClass raster:raster pipeline:&variant];
         _variants[index] = result == VK_SUCCESS ? variant : VK_NULL_HANDLE;
     }
     os_unfair_lock_unlock(&_variantLock);
@@ -764,7 +774,7 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     }
     const VkDevice device = _vulkan.device;
     // _pipeline은 _variants 중 하나다
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < kVariantCount; i++) {
         if (_variants[i] != VK_NULL_HANDLE) {
             ((PFN_vkDestroyPipeline)[_vulkan deviceProcAddr:"vkDestroyPipeline"])(device, _variants[i], NULL);
         }
@@ -783,6 +793,16 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
 }
 
 #pragma mark 내부 접근
+
+- (BOOL)usesResourceHeap
+{
+    return _usesResourceHeap;
+}
+
+- (uint32_t)sampleCount
+{
+    return _sampleCount;
+}
 
 - (VkPipeline)pipeline
 {

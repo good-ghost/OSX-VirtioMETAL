@@ -23,7 +23,8 @@
 static const VkBufferUsageFlags kBufferUsage =
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;  // Metal 버퍼는 용도를 정하지 않고 만들므로 쓸 수 있는 용도를 모두 켠다
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;  // Metal 버퍼는 용도를 정하지 않고 만들므로 쓸 수 있는 용도를 모두 켠다
 
 // 이 프로세스에서 살아 있는 버퍼 수(디버그 로그와 시험용). 원자적으로 센다.
 static _Atomic long gLiveBuffers;
@@ -395,7 +396,7 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
     const VkBufferCreateInfo bufferInfo = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = _length,
-        .usage = kBufferUsage,
+        .usage = kBufferUsage | (_vulkan.features.argumentBuffers ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
     VkResult result = createBuffer(device, &bufferInfo, NULL, &_buffer);
@@ -436,8 +437,11 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
     if (hostVisible) {
         VVMetalReclaimBeforeMapping(classBytes != 0 ? classBytes : requirements.size);
     }
+    const VkMemoryAllocateFlagsInfo addressable = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                                   .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     const VkMemoryAllocateInfo allocateInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = _vulkan.features.argumentBuffers ? &addressable : NULL,
         .allocationSize = classBytes != 0 ? classBytes : requirements.size,
         .memoryTypeIndex = typeIndex,
     };
@@ -580,9 +584,14 @@ static BOOL findMemoryType(const VkPhysicalDeviceMemoryProperties *memory, uint3
 }
 
 // buffer device address 기능은 켜지 않았다(argument buffer는 M7 범위 밖).
+// 셰이더가 argument buffer에서 읽어 쓰는 장치 주소(WI-30.010). 지원하지 않으면 0.
 - (uint64_t)gpuAddress
 {
-    return 0;
+    if (!_vulkan.features.argumentBuffers || _vulkan.deviceLost || _buffer == VK_NULL_HANDLE) {
+        return 0;
+    }
+    const VkBufferDeviceAddressInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = _buffer};
+    return ((PFN_vkGetBufferDeviceAddress)[_vulkan deviceProcAddr:"vkGetBufferDeviceAddress"])(_vulkan.device, &info);
 }
 
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range

@@ -3,9 +3,9 @@
 
 #include "../bundle/src/VVMetalBuilds.h"
 
-VV_TEST(metalBuilds_supportedListHasFourBuilds)
+VV_TEST(metalBuilds_supportedListHasTestedBuilds)
 {
-    for (const char *build : {"22H730", "23J631", "24H241", "25G342"}) {
+    for (const char *build : {"22H730", "23J631", "24H241", "24H326", "25G342", "25G429"}) {
         VV_EXPECT(VVMetalBuildInList(VV_METAL_SUPPORTED_BUILDS, build));
     }
     VV_EXPECT(!VVMetalBuildInList(VV_METAL_SUPPORTED_BUILDS, "24H999"));
@@ -14,12 +14,13 @@ VV_TEST(metalBuilds_supportedListHasFourBuilds)
 
 VV_TEST(metalBuilds_windowServerOnlyTestedBuilds)
 {
-    // Q-30 결정 C: 켬 조건 시험을 통과한 빌드만. 26(25G342)은 WindowServer 충돌이 남아 넣지 않는다(WI-29.004, MA-130).
-    for (const char *build : {"22H730", "23J631", "24H241"}) {
+    // Q-30 결정 C: 켬 조건 시험을 통과한 빌드만. 26(25G342·25G429)은 WindowServer 충돌이 남아 넣지 않는다(WI-29.004, MA-130, WI-30.012).
+    for (const char *build : {"22H730", "23J631", "24H241", "24H326"}) {
         VV_EXPECT(VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, build));
         VV_EXPECT(VVMetalWindowServerBuildAllowed(build, false, false));
     }
     VV_EXPECT(!VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, "25G342"));
+    VV_EXPECT(!VVMetalBuildInList(VV_METAL_WINDOWSERVER_BUILDS, "25G429"));
 }
 
 VV_TEST(metalBuilds_windowServerTestMarkerOnlyInDebug)

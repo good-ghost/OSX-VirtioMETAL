@@ -27,6 +27,7 @@ struct Binding {
     uint32_t index = 0;          // [[buffer(n)]]·[[texture(n)]]·[[sampler(n)]]의 n, ConstantSampler는 셰이더 안의 순번
     uint32_t dimension = 0;      // 이미지: 1·2·3, 큐브는 4
     bool arrayed = false;        // 이미지
+    bool multisampled = false;   // 이미지: 다중 표본(WI-30.007)
     bool requiresNormalizedCoordinates = false;  // Sampler: 정규 좌표로 보고 계산했다(상수가 아닌 텍셀 오프셋, WI-29.010b)
     uint64_t samplerState[2] = {0, 0};  // ConstantSampler: AIR의 상수 샘플러 값(decodeConstantSampler로 푼다)
 };
@@ -56,6 +57,8 @@ struct GenerateResult {
     uint32_t vertexInputMask = 0;   // 정점: [[attribute(n)]] 번호(비트 n)
     uint32_t renderTargetMask = 0;  // 조각: [[color(n)]] 번호(비트 n)
     std::vector<Binding> bindings;  // 버퍼·텍스처·샘플러(binding 순)
+    bool usesResourceHeap = false;     // set 2의 텍스처·샘플러 배열을 쓴다(argument buffer, WI-30.009)
+    bool usesBufferAddresses = false;  // argument buffer의 버퍼 주소를 쓴다
     bool usesGridConstants = false;  // 커널이 kGridConstantsBytes의 push constant를 읽는다(WI-29.010)
 };
 

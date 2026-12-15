@@ -103,6 +103,8 @@ const char *roleName(ArgumentRole role)
     case ArgumentRole::FragmentPosition: return "position";
     case ArgumentRole::FrontFacing: return "front_facing";
     case ArgumentRole::PointCoord: return "point_coord";
+    case ArgumentRole::SampleId: return "sample_id";
+    case ArgumentRole::SampleMaskIn: return "sample_mask";
     case ArgumentRole::FragmentInput: return "fragment_input";
     case ArgumentRole::Texture: return "texture";
     case ArgumentRole::Sampler: return "sampler";

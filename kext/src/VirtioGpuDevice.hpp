@@ -14,7 +14,8 @@
 //   MSI-X(기본): 소스가 3개 이상이면 벡터 0 config, 1 controlq, 2 cursorq. 1~2개면 셋 다 벡터 0을 같이 쓰고,
 //     인터럽트마다 config 이벤트와 두 큐를 모두 확인한다.
 //   INTx: 레거시(레벨) 소스가 있을 때만. 필터에서 ISR을 읽어(읽으면 지워짐) 원인을 저장하고 워크루프에서 처리한다.
-//   Poll: 디버그용이자 마지막 대체 수단. 타이머로 used 링과 config 이벤트를 확인한다.
+//   Poll: 마지막 대체 수단이자 13·14의 방식(MA-121). 타이머로 used 링과 config 이벤트를 확인한다. 장치가 쥔 명령이 있는
+//     동안만 1 ms마다 확인하고 없으면 10 ms로 돌아간다(WI-30.004).
 //   요청한 방식의 소스가 없으면 MSI-X → INTx → Poll 순으로 내려간다.
 // 모든 처리는 이 서비스의 워크루프에서 직렬화된다.
 //
@@ -308,6 +309,9 @@ private:
     void handleQueueEvent(unsigned queue);
     void handleConfigEvent();
     void handleSharedEvent();
+    void handlePendingQueues();
+    // 명령을 보낸 뒤 게이트 안에서 부른다. Poll 방식이면 확인 주기를 짧게 바꾸고, 아니면 아무 일도 하지 않는다.
+    void pollSoon();
 
     static void msixFired(OSObject *owner, IOInterruptEventSource *sender, int count);
     static bool intxFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
@@ -390,6 +394,8 @@ private:
 
     IOTimerEventSource *mStatusTimer = nullptr;
     IOTimerEventSource *mPollTimer = nullptr;
+    bool mPollBusy = false;  // 짧은 주기로 확인하는 중. 게이트 안에서만 바꾼다
+    vv::virtio::PollConfigPacer mPollPacer;
     IOTimerEventSource *mTestResetTimer = nullptr;
     bool mTestMuteControl = false;  // 시험: 복구 때까지 controlq를 알리지 않는다
     thread_call_t mDisplayQueryCall = nullptr;

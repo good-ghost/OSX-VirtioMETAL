@@ -775,8 +775,8 @@ static void test1D(id<MTLDevice> device, id<MTLCommandQueue> queue, uint32_t *se
 
 static void testRejections(id<MTLDevice> device)
 {
-    MTLTextureDescriptor *d = descriptor2D(MTLPixelFormatBC1_RGBA, 8, 8, MTLStorageModeShared);
-    check([device newTextureWithDescriptor:d] == nil, @"BC1 rejected (compressed formats are not in the format table)");
+    MTLTextureDescriptor *d = descriptor2D(MTLPixelFormatASTC_4x4_LDR, 8, 8, MTLStorageModeShared);
+    check([device newTextureWithDescriptor:d] == nil, @"ASTC rejected (only BC compressed formats are in the format table)");
     // A8Unorm은 표본용으로만(WI-15.007): 렌더 대상은 거절
     d = descriptor2D(MTLPixelFormatA8Unorm, 8, 8, MTLStorageModeShared);
     check([device newTextureWithDescriptor:d] != nil, @"A8Unorm sampled texture created");
@@ -795,8 +795,8 @@ static void testRejections(id<MTLDevice> device)
     check([device newTextureWithDescriptor:d] == nil, @"2D texture with depth 2 rejected");
     d = descriptor2D(MTLPixelFormatRGBA8Unorm, 8, 8, MTLStorageModePrivate);
     d.textureType = MTLTextureType2DMultisample;
-    d.sampleCount = 4;
-    check([device newTextureWithDescriptor:d] == nil, @"multisample texture rejected");
+    d.sampleCount = 3;  // 다중 표본 자체는 된다(WI-30.007, mtlfeature)
+    check([device newTextureWithDescriptor:d] == nil, @"multisample texture with 3 samples rejected");
     d = descriptor2D(MTLPixelFormatRGBA8Unorm, 8, 8, MTLStorageModeShared);
     d.mipmapLevelCount = 5;
     check([device newTextureWithDescriptor:d] == nil, @"too many mipmap levels rejected");

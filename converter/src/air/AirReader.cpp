@@ -450,6 +450,37 @@ constexpr size_t kMaxStructMembers = 4096;
 
 // air.struct_type_info: 필드마다 {i32 offset, i32 size, i32 배열 길이(0이면 배열 아님), !"형식", !"이름"}이 이어지고, 필드가 구조체면
 // 그 앞에 !"air.struct_type_info", !안쪽 목록이 온다(MA-136). 인자 정보(reflection)에만 쓰므로 모양이 다르면 거기까지만 읽는다.
+// argument buffer 필드의 [[id(n)]]: !{번호, "air.buffer"·"air.texture"·"air.sampler"·"air.indirect_constant", …, "air.location_index", n, 수, …}
+// 또는 안쪽 필드의 시작 번호(정수). 개발 VM의 시험 셰이더에서 관찰(MA-147).
+void readIndirectArgument(const llvm::MDOperand &operand, ir::StructMember &member)
+{
+    using Indirect = ir::StructMember::Indirect;
+    if (const std::optional<uint32_t> base = asUint(operand)) {
+        member.indirect = Indirect::Struct;
+        member.indirectIndex = *base;
+        return;
+    }
+    const auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    const llvm::MDString *role = node != nullptr && node->getNumOperands() > 1 ? asString(node->getOperand(1)) : nullptr;
+    if (role == nullptr) {
+        return;
+    }
+    const llvm::StringRef name = role->getString();
+    member.indirect = name == "air.buffer" || name == "air.indirect_buffer" ? Indirect::Buffer
+                      : name == "air.texture"                              ? Indirect::Texture
+                      : name == "air.sampler"                              ? Indirect::Sampler
+                      : name == "air.indirect_constant"                    ? Indirect::Constant
+                                                                           : Indirect::Other;
+    for (unsigned i = 2; i + 2 < node->getNumOperands(); ++i) {
+        const llvm::MDString *key = asString(node->getOperand(i));
+        if (key != nullptr && key->getString() == "air.location_index") {
+            member.indirectIndex = asUint(node->getOperand(i + 1)).value_or(0);
+            member.indirectCount = asUint(node->getOperand(i + 2)).value_or(1);
+            return;
+        }
+    }
+}
+
 void readStructMembers(const llvm::MDNode *node, uint32_t parent, uint32_t depth, std::vector<ir::StructMember> &out)
 {
     constexpr unsigned kFieldOperands = 5;
@@ -481,6 +512,11 @@ void readStructMembers(const llvm::MDNode *node, uint32_t parent, uint32_t depth
         member.parent = parent;
         i += kFieldOperands;
         member.isStruct = inner != nullptr;
+        const llvm::MDString *next = i + 1 < node->getNumOperands() ? asString(node->getOperand(i)) : nullptr;
+        if (next != nullptr && next->getString() == "air.indirect_argument") {
+            readIndirectArgument(node->getOperand(i + 1), member);
+            i += 2;
+        }
         out.push_back(member);
         if (inner != nullptr) {
             readStructMembers(inner, static_cast<uint32_t>(out.size()), depth + 1, out);
@@ -515,7 +551,10 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
         }
         ir::Argument &arg = out[*index];
         const std::string role = meaning->getString().str();
-        if (role == "air.buffer") {
+        if (role == "air.indirect_buffer") {
+            arg.role = ir::ArgumentRole::Buffer;  // 내용은 보통 구조체이고, 포인터 자리는 변환기가 주소·번호로 읽는다(WI-30.009)
+            arg.indirect = true;
+        } else if (role == "air.buffer") {
             arg.role = ir::ArgumentRole::Buffer;
         } else if (role == "air.thread_position_in_grid") {
             arg.role = ir::ArgumentRole::ThreadPositionInGrid;
@@ -549,6 +588,10 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
             arg.role = ir::ArgumentRole::QuadgroupsPerThreadgroup;
         } else if (role == "air.point_coord") {
             arg.role = ir::ArgumentRole::PointCoord;
+        } else if (role == "air.sample_id") {
+            arg.role = ir::ArgumentRole::SampleId;
+        } else if (role == "air.sample_mask_in") {
+            arg.role = ir::ArgumentRole::SampleMaskIn;
         } else if (role == "air.vertex_id") {
             arg.role = ir::ArgumentRole::VertexId;
         } else if (role == "air.instance_id") {
@@ -667,6 +710,8 @@ bool Reader::readOutputMetadata(const llvm::MDNode *entry)
             output.role = ir::OutputRole::PointSize;
         } else if (role == "air.depth") {
             output.role = ir::OutputRole::Depth;
+        } else if (role == "air.sample_mask") {
+            output.role = ir::OutputRole::SampleMask;
         } else if (role == "air.render_target") {
             const std::optional<uint32_t> target = node->getNumOperands() > 1 ? asUint(node->getOperand(1)) : std::nullopt;
             const std::optional<uint32_t> index = node->getNumOperands() > 2 ? asUint(node->getOperand(2)) : std::nullopt;

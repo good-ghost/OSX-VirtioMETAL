@@ -1,7 +1,7 @@
 # 회귀 묶음(tests/metal/regkit-run.sh)의 기준 결과 (WI-29.014). 형식: <이름> | <결과 줄에서 찾을 글자>
 # 빌드와 관계없이 같아야 한다(WI-28.010의 네 빌드 표, 그 뒤 시험은 WI-29.007~011). 시험을 늘리면 이 파일도 고친다.
 # 이름과 명령은 regkit-run.sh의 run_regression에 있다. air는 런타임 컴파일로 꺼낸 시험 셰이더 함수 수.
-air | functions=83
+air | functions=98
 mtlcount | devices=1
 mtlcompute | checks=604 failures=0
 mtlcompute-random | checks=221 failures=0
@@ -21,3 +21,4 @@ mtlevent | checks=23 failures=0
 mtlgrid | checks=48 failures=0
 mtlreach | checks=77 failures=0
 mtlgraph | checks=11 failures=0
+mtlfeature | checks=277 failures=0

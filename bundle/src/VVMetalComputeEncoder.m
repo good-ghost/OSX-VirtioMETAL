@@ -5,6 +5,8 @@
 // VVMetalRecording이 넣는다. dispatchType이 concurrent여도 명령 사이에 장벽을 넣으므로 serial과 같게 동작한다.
 #import "VVMetalComputeEncoder.h"
 
+#import "VVMetalResourceHeap.h"
+
 #import "VVMetalComputePipeline.h"
 #import "VVMetalGridSplit.h"
 #import "VVMetalPolicy.h"
@@ -68,6 +70,8 @@ static const NSUInteger kMinUploadAlignment = 16;
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerDescriptorPool * VVMetalArgumentSlotCount},
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSetsPerDescriptorPool * kImagesPerSet},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSetsPerDescriptorPool * kImagesPerSet},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kSetsPerDescriptorPool * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, kSetsPerDescriptorPool * 2},
         {VK_DESCRIPTOR_TYPE_SAMPLER, kSetsPerDescriptorPool * kImagesPerSet},
     };
     const VkDescriptorPoolCreateInfo info = {
@@ -470,6 +474,10 @@ static const NSUInteger kMinUploadAlignment = 16;
     }
     const VkCommandBuffer commandBuffer = _recording.commandBuffer;
     _bindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline.pipelineLayout, 0, 1, &set, 0, NULL);
+    if (_pipeline.usesResourceHeap) {
+        const VkDescriptorSet heapSet = _vulkan.resourceHeap.descriptorSet;
+        _bindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline.pipelineLayout, VVMetalHeapDescriptorSet, 1, &heapSet, 0, NULL);
+    }
     if (_pipeline.usesGridConstants) {
         VVMetalGridConstants constants = {{0}, {0}};
         for (uint32_t axis = 0; threads != NULL && axis < 3; axis++) {
@@ -511,6 +519,7 @@ static const NSUInteger kMinUploadAlignment = 16;
         return nil;
     }
     VkDescriptorImageInfo infos[count];
+    VkBufferView texelViews[count];
     VkWriteDescriptorSet writes[count];
     for (NSUInteger i = 0; i < count; i++) {
         const VVMetalShaderBinding b = bindings[i];
@@ -537,6 +546,20 @@ static const NSUInteger kMinUploadAlignment = 16;
         }
         if (![texture useInRecording:_recording write:storage]) {
             return [NSString stringWithFormat:@"texture %u upload failed", b.index];
+        }
+        NSString *mismatch = [texture mismatchWithBinding:b];
+        if (mismatch != nil) {
+            return [NSString stringWithFormat:@"texture %u %@", b.index, mismatch];
+        }
+        if (b.texelBuffer) {
+            texelViews[i] = texture.texelBufferView;
+            if (texelViews[i] == VK_NULL_HANDLE) {
+                return [NSString stringWithFormat:@"texture %u has no texel buffer view", b.index];
+            }
+            writes[i].pImageInfo = NULL;
+            writes[i].pTexelBufferView = &texelViews[i];
+            writes[i].descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            continue;
         }
         const VkImageView view = storage ? texture.storageView : texture.sampledView;
         if (view == VK_NULL_HANDLE) {
@@ -650,20 +673,40 @@ static const NSUInteger kMinUploadAlignment = 16;
 }
 
 // 자원은 dispatch가 기록에 붙잡으므로 따로 알릴 필요가 없다(힙은 범위 밖).
+// argument buffer로 쓰는 자원(WI-30.010): 완료까지 붙잡고, IOSurface·버퍼를 감싼 텍스처는 올리기·되돌리기를 연결한다.
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
+    if (![self canRecord:"useResource"] || resource == nil) {
+        return;
+    }
+    if ([(id)resource isKindOfClass:[VVMetalTexture class]]) {
+        if (![(VVMetalTexture *)resource useInRecording:_recording write:(usage & MTLResourceUsageWrite) != 0]) {
+            [self fail:@"useResource: texture upload failed"];
+        }
+    } else {
+        [_recording retainObject:resource];
+    }
 }
 
 - (void)useResources:(const id<MTLResource> _Nonnull[_Nonnull])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
 {
+    for (NSUInteger i = 0; i < count; i++) {
+        [self useResource:resources[i] usage:usage];
+    }
 }
 
 - (void)useHeap:(id<MTLHeap>)heap
 {
+    if ([self canRecord:"useHeap"] && heap != nil) {
+        [_recording retainObject:heap];
+    }
 }
 
 - (void)useHeaps:(const id<MTLHeap> _Nonnull[_Nonnull])heaps count:(NSUInteger)count
 {
+    for (NSUInteger i = 0; i < count; i++) {
+        [self useHeap:heaps[i]];
+    }
 }
 
 #pragma mark 지원하지 않는 명령 (M7 범위 밖)

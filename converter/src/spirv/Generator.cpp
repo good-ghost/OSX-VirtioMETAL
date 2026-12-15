@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -59,6 +60,9 @@ constexpr uint32_t kDefaultThreadgroupWords = 1;
 constexpr uint32_t kComputeDescriptorSet = 0;
 constexpr uint32_t kVertexDescriptorSet = 0;
 constexpr uint32_t kFragmentDescriptorSet = 1;
+// argument buffer의 텍스처·샘플러 배열(WI-30.009, METAL-DESIGN §5.11). 번호는 argument buffer의 8바이트 자리에 있다.
+constexpr uint32_t kHeapDescriptorSet = 2;
+enum class HeapBinding : uint32_t { SampledImage = 0, StorageImage = 1, Sampler = 2, UniformTexelBuffer = 3, StorageTexelBuffer = 4 };
 // [[attribute(n)]]·[[color(n)]] 번호 상한(마스크 비트 수)
 constexpr uint32_t kMaxInterfaceSlots = 31;
 constexpr uint32_t kWordBytes = 4;
@@ -86,6 +90,8 @@ struct PointerValue {
     Offset offset;
     uint32_t selector = 0;  // 기준 메모리가 여럿인 포인터: 고른 mBases 번호를 담은 uint 값의 id
 };
+
+constexpr uint32_t kDeriveFirstElement = 4;  // PendingLoad.derive: 배열의 첫 원소([[sample_mask]], WI-30.007)
 
 // 입구 블록에서 읽을 인자 값. compute 내장 변수는 uvec3에서 꺼내고(direct = false, variable 0이면 threadgroup 크기 spec 상수),
 // 정점·조각 입력은 변수를 그대로 읽는다(direct = true).
@@ -115,6 +121,8 @@ public:
     const std::vector<std::string> &varyings() const { return mVaryings; }
     const std::vector<Binding> &bindings() const { return mBindings; }
     bool usesGridConstants() const { return mGridConstants != 0; }
+    bool usesResourceHeap() const { return !mHeapVariables.empty(); }
+    bool usesBufferAddresses() const { return mPhysicalAddresses; }
     uint32_t vertexInputMask() const { return mVertexInputMask; }
     uint32_t renderTargetMask() const { return mRenderTargetMask; }
 
@@ -252,6 +260,8 @@ private:
         bool arrayed = false;
         TexelKind texel = TexelKind::Float;
         bool depth = false;  // depth2d·depth2d_array(WI-27.008): OpTypeImage Depth 1, 값은 float 하나
+        bool multisampled = false;  // texture2d_ms·depth2d_ms(WI-30.007)
+        bool fromHeap = false;      // argument buffer에서 번호로 꺼낸 텍스처: variable은 OpAccessChain 결과(WI-30.009)
     };
     uint32_t signedIntType();
     uint32_t texelVectorType(TexelKind texel);
@@ -263,12 +273,29 @@ private:
     uint32_t samplerType();
     uint32_t constantSampler(uint32_t constantIndex);
     const TextureVariable &textureOf(const ir::ValueRef &ref, const char *call);
+    uint32_t imageTypeOf(const TextureVariable &texture);
+    uint32_t loadImage(const TextureVariable &texture);
+    // argument buffer(WI-30.009)
+    const TextureVariable &heapTexture(uint32_t load, const std::string &call);
+    uint32_t heapElement(HeapBinding binding, uint32_t elementType, uint32_t load);
+    bool readsResourcePointer(uint32_t index) const;
+    bool isPhysical(const std::pair<ir::ValueKind, uint32_t> &root) const;
+    bool executesBefore(uint32_t earlier, uint32_t later);
+    void emitPhysicalPointer(const ir::Instruction &in, uint32_t index);
+    std::map<uint32_t, uint32_t> mPhysicalBases;    // 포인터를 읽는 명령 번호 → mBases 번호
+    std::map<uint32_t, uint32_t> mSlotWords;        // 그 명령이 읽은 자리의 아래 워드(텍스처·샘플러 번호)
+    mutable std::set<uint32_t> mResourceVisit;      // readsResourcePointer의 재귀 막기
+    std::deque<TextureVariable> mHeapTextures;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> mHeapVariables;  // (binding, 원소 형식) → 배열 변수
+    std::optional<cfg::Analysis> mFlow;
+    bool mPhysicalAddresses = false;
     uint32_t loadSampler(const ir::ValueRef &ref, const char *call);
     bool isZeroConstant(const ir::ValueRef &ref) const;
     bool isOddWidthInt(ir::TypeId typeId) const;
     // AIR v28 읽기 형식(@air.get_read_sampler 샘플러와 오프셋 인자)을 v27 인자 배치로 맞춘다(WI-28.008).
     std::vector<ir::ValueRef> readOperands(const ir::Instruction &in, size_t legacyCount, size_t samplerAt, size_t offsetAt) const;
     bool isReadSampler(const ir::ValueRef &ref) const;
+    std::vector<ir::ValueRef> withoutReadSampler(const ir::Instruction &in) const;
     bool constantBool(const ir::ValueRef &ref, const std::string &call) const;
     uint32_t toUint32(const ir::ValueRef &ref);
     // 텍스처 호출 이름에 있는 종류(WI-29.010b): texture_1d·1d_array·2d·2d_array·3d·cube, depth_2d·2d_array·cube
@@ -276,6 +303,7 @@ private:
         Dim dim = Dim::Dim2D;
         bool arrayed = false;
         bool depth = false;
+        bool multisampled = false;
     };
     static std::optional<TextureKind> textureKindOf(const std::string &callee, const std::string &verb);
     const TextureVariable &textureOfKind(const ir::ValueRef &ref, const std::string &call, const TextureKind &kind);
@@ -286,6 +314,8 @@ private:
     void emitSample(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
     void emitGather(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
     void emitTextureRead(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
+    void emitMultisampleRead(const ir::Instruction &in, uint32_t index, const TextureKind &kind);
+    ir::TypeId sampleMaskType();
     void emitSampleGrad(const ir::Instruction &in, uint32_t index);
     void emitDepthSample(const ir::Instruction &in, uint32_t index, bool compare, bool arrayed);
     void emitDepthRead(const ir::Instruction &in, uint32_t index);
@@ -1465,6 +1495,8 @@ void Generator::setupArguments()
         case ir::ArgumentRole::FragmentPosition:
         case ir::ArgumentRole::FrontFacing:
         case ir::ArgumentRole::PointCoord:
+        case ir::ArgumentRole::SampleId:
+        case ir::ArgumentRole::SampleMaskIn:
         case ir::ArgumentRole::FragmentInput:
             setupGraphicsInput(i);
             break;
@@ -1502,7 +1534,13 @@ void Generator::emitArgumentLoads()
                 op(Op::IMul, {uintType, xyz, xy, parts[2]});
                 op(Op::ShiftRightLogical, {uintType, loaded, xyz, uintId(2)});
             } else {
-                op(Op::Load, {type(narrow || derive != 0 ? mUint : arg.type), loaded, variable});
+                op(Op::Load, {derive == kDeriveFirstElement ? type(sampleMaskType()) : type(narrow || derive != 0 ? mUint : arg.type), loaded,
+                              variable});
+                if (derive == kDeriveFirstElement) {
+                    const uint32_t first = mWriter.newId();
+                    op(Op::CompositeExtract, {uintType, first, loaded, 0});
+                    loaded = first;
+                }
                 if (derive == 1 || derive == 2) {
                     const uint32_t derived = mWriter.newId();
                     op(derive == 1 ? Op::BitwiseAnd : Op::ShiftRightLogical,
@@ -1961,6 +1999,8 @@ void Generator::collectRoots(ir::ValueRef ref, RootVisit &visit, PointerRoots &o
     case ir::Opcode::Load:
         if (const std::optional<LocalSlot> slot = localSlot(in.operands.at(0))) {
             collectSlotRoots(*slot, visit, out);
+        } else if (readsResourcePointer(ref.index)) {
+            out.roots.insert({ref.kind, ref.index});  // argument buffer의 자리에서 읽은 것: 읽는 명령 자체가 뿌리다
         } else {
             opaque("pointer read from memory");
         }
@@ -1975,6 +2015,145 @@ void Generator::collectRoots(ir::ValueRef ref, RootVisit &visit, PointerRoots &o
     default:
         opaque("pointer from '" + in.opcodeName + "'");
     }
+}
+
+// 버퍼(argument buffer, 또는 그 안의 포인터가 가리키는 버퍼)의 한 자리에서 주소 공간 1·2의 포인터를 읽는 명령인지(WI-30.009).
+bool Generator::readsResourcePointer(uint32_t index) const
+{
+    const ir::Instruction &in = mFunction.instructions.at(index);
+    const ir::Type &t = irType(in.type);
+    if (in.opcode != ir::Opcode::Load || t.kind != ir::TypeKind::Pointer || (t.addressSpace != 1 && t.addressSpace != 2) ||
+        !mResourceVisit.insert(index).second) {
+        return false;
+    }
+    PointerRoots roots;
+    RootVisit visit;
+    collectRoots(in.operands.at(0), visit, roots);
+    mResourceVisit.erase(index);
+    if (roots.opaque || roots.roots.size() != 1) {
+        return false;
+    }
+    const auto &root = *roots.roots.begin();
+    if (root.first == ir::ValueKind::Argument) {
+        const ir::Argument &arg = mFunction.arguments.at(root.second);
+        return arg.role == ir::ArgumentRole::Buffer && (arg.addressSpace == 1 || arg.addressSpace == 2);
+    }
+    return isPhysical(root);
+}
+
+bool Generator::isPhysical(const std::pair<ir::ValueKind, uint32_t> &root) const
+{
+    return root.first == ir::ValueKind::Instruction && mFunction.instructions.at(root.second).opcode == ir::Opcode::Load;
+}
+
+// earlier가 later를 실행하기 전에 늘 실행되는지(지배)
+bool Generator::executesBefore(uint32_t earlier, uint32_t later)
+{
+    if (!mFlow) {
+        mFlow = cfg::analyze(mFunction);
+    }
+    uint32_t blocks[2] = {cfg::kNone, cfg::kNone};
+    size_t positions[2] = {0, 0};
+    for (uint32_t b = 0; b < mFunction.blocks.size(); ++b) {
+        const std::vector<uint32_t> &list = mFunction.blocks[b].instructions;
+        for (size_t i = 0; i < list.size(); ++i) {
+            for (int k = 0; k < 2; ++k) {
+                if (list[i] == (k == 0 ? earlier : later)) {
+                    blocks[k] = b;
+                    positions[k] = i;
+                }
+            }
+        }
+    }
+    if (blocks[0] == cfg::kNone || blocks[1] == cfg::kNone) {
+        return false;
+    }
+    return blocks[0] == blocks[1] ? positions[0] < positions[1] : mFlow->dominates(blocks[0], blocks[1]);
+}
+
+// 자리(8바이트)를 읽는다. 버퍼면 64비트 장치 주소, 텍스처·샘플러면 아래 워드가 배열 번호다. 어느 쪽인지는 쓰는 쪽이 안다.
+void Generator::emitPhysicalPointer(const ir::Instruction &in, uint32_t index)
+{
+    const PointerValue slot = pointerOf(in.operands.at(0));
+    const uint32_t low = loadWord(slot, wordIndexAt(slot, 0)), high = loadWord(slot, wordIndexAt(slot, 1));
+    mSlotWords[index] = low;
+    const uint32_t pair = mWriter.newId();
+    op(Op::CompositeConstruct, {type(mUint2), pair, low, high});
+    const uint32_t base = mPhysicalBases.at(index);
+    op(Op::Bitcast, {scalarType(ir::TypeKind::Int, 64), mBases.at(base).variable, pair});
+    mPointers[index] = {base, {}, 0};
+}
+
+// argument buffer의 텍스처·샘플러 배열에서 원소 하나를 가리키는 포인터. 번호는 스레드마다 다를 수 있다.
+uint32_t Generator::heapElement(HeapBinding binding, uint32_t elementType, uint32_t load)
+{
+    const auto key = std::make_pair(static_cast<uint32_t>(binding), elementType);
+    auto found = mHeapVariables.find(key);
+    if (found == mHeapVariables.end()) {
+        mCapabilities.insert(Capability::RuntimeDescriptorArray);
+        mCapabilities.insert(Capability::ShaderNonUniform);
+        const uint32_t array = mWriter.newId(), variable = mWriter.newId();
+        mWriter.emit(Section::TypesConstantsGlobals, Op::TypeRuntimeArray, {array, elementType});
+        mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
+                     {pointerType(StorageClass::UniformConstant, array), variable, static_cast<uint32_t>(StorageClass::UniformConstant)});
+        decorate(variable, Decoration::DescriptorSet, {kHeapDescriptorSet});
+        decorate(variable, Decoration::Binding, {static_cast<uint32_t>(binding)});
+        mInterface.push_back(variable);
+        found = mHeapVariables.emplace(key, variable).first;
+    }
+    const uint32_t element = mWriter.newId();
+    op(Op::AccessChain, {pointerType(StorageClass::UniformConstant, elementType), element, found->second, mSlotWords.at(load)});
+    decorate(element, Decoration::NonUniform);
+    return element;
+}
+
+// argument buffer에서 읽은 텍스처. 형식은 부르는 함수의 이름(종류, 원소의 부호)과 읽기·쓰기에서 정한다. 텍스처의 번호는 표본
+// 이미지와 저장 이미지 배열에서 같으므로(번들이 같은 번호에 넣음) 크기 조회는 늘 표본 이미지로 한다.
+const Generator::TextureVariable &Generator::heapTexture(uint32_t load, const std::string &call)
+{
+    std::optional<TextureKind> kind;
+    for (const char *verb : {"sample", "sample_compare", "gather", "gather_compare", "read", "write", "get_width", "get_height", "get_depth", "get_array_size",
+                             "get_num_mip_levels", "get_num_samples", "is_null", "fence"}) {
+        if (!kind) {
+            kind = textureKindOf(call, verb);
+        }
+    }
+    if (!kind && call.rfind("air.sample_texture_2d_grad.", 0) == 0) {
+        kind = TextureKind{};
+    }
+    if (!kind) {
+        unsupported(call + " with a texture from an argument buffer");
+    }
+    TextureVariable texture;
+    texture.dim = kind->dim;
+    texture.arrayed = kind->arrayed;
+    texture.depth = kind->depth;
+    texture.multisampled = kind->multisampled;
+    texture.texel = call.find(".u.") != std::string::npos ? TexelKind::Uint : call.find(".s.") != std::string::npos ? TexelKind::Int : TexelKind::Float;
+    texture.storage = call.rfind("air.write_", 0) == 0;
+    texture.fromHeap = true;
+    const bool buffer = texture.dim == Dim::Buffer;
+    if (texture.storage) {
+        mCapabilities.insert(buffer ? Capability::StorageTexelBufferArrayNonUniformIndexing : Capability::StorageImageArrayNonUniformIndexing);
+    } else {
+        mCapabilities.insert(buffer ? Capability::UniformTexelBufferArrayNonUniformIndexing : Capability::SampledImageArrayNonUniformIndexing);
+    }
+    texture.imageType = imageTypeOf(texture);
+    const HeapBinding binding = buffer ? (texture.storage ? HeapBinding::StorageTexelBuffer : HeapBinding::UniformTexelBuffer)
+                                       : (texture.storage ? HeapBinding::StorageImage : HeapBinding::SampledImage);
+    texture.variable = heapElement(binding, texture.imageType, load);
+    mHeapTextures.push_back(texture);
+    return mHeapTextures.back();
+}
+
+uint32_t Generator::loadImage(const TextureVariable &texture)
+{
+    const uint32_t image = mWriter.newId();
+    op(Op::Load, {texture.imageType, image, texture.variable});
+    if (texture.fromHeap) {
+        decorate(image, Decoration::NonUniform);
+    }
+    return image;
 }
 
 // 지역 변수의 한 자리에 들어갈 수 있는 포인터들(자리를 모르는 쓰기는 어느 자리로도 본다).
@@ -2041,6 +2220,20 @@ std::optional<uint32_t> Generator::baseOfRoot(const std::pair<ir::ValueKind, uin
         const auto found = mArgumentBase.find(root.second);
         return found == mArgumentBase.end() ? std::nullopt : std::optional<uint32_t>(found->second);
     }
+    if (isPhysical(root)) {
+        const auto found = mPhysicalBases.find(root.second);
+        if (found != mPhysicalBases.end()) {
+            return found->second;
+        }
+        mPhysicalAddresses = true;
+        mCapabilities.insert(Capability::PhysicalStorageBufferAddresses);
+        PointerBase base;
+        base.storage = StorageClass::PhysicalStorageBuffer;
+        base.variable = mWriter.newId();  // 64비트 주소 값의 id(emitPhysicalPointer가 만든다)
+        base.name = "argument buffer pointer";
+        mBases.push_back(base);
+        return mPhysicalBases[root.second] = static_cast<uint32_t>(mBases.size() - 1);
+    }
     if (root.first == ir::ValueKind::Instruction) {
         return mAllocaBase.at(root.second);
     }
@@ -2103,6 +2296,9 @@ std::optional<uint32_t> Generator::baseOfRoots(const PointerRoots &roots, const 
         return bases[0];
     }
     for (const auto &root : roots.roots) {
+        if (isPhysical(root)) {
+            unsupported(context + " (choosing between a pointer from an argument buffer and other memory)");
+        }
         if (root.first == ir::ValueKind::Argument && mFunction.arguments.at(root.second).addressSpace != 3) {
             mOptionalBufferMask |= 1u << mFunction.arguments[root.second].locationIndex.value_or(0);
         }
@@ -2209,12 +2405,20 @@ void Generator::emitPointerInstruction(const ir::Instruction &in, uint32_t index
         break;
     }
     case ir::Opcode::Load: {
+        if (isPhysical(*roots.roots.begin()) && roots.roots.begin()->second == index) {
+            emitPhysicalPointer(in, index);
+            break;
+        }
         // 지역 변수에 넣어 둔 포인터: 첫 워드가 오프셋, 둘째 워드가 기준 메모리다(emitPointerStore)
         const PointerValue slot = pointerOf(in.operands.at(0));
         mPointers[index] = {*base, {false, 0, loadWord(slot, wordIndexAt(slot, 0))}, several ? loadWord(slot, wordIndexAt(slot, 1)) : 0};
         break;
     }
     case ir::Opcode::Phi: {
+        if (isPhysical(*roots.roots.begin()) && !executesBefore(roots.roots.begin()->second, index)) {
+            // 반복의 앞 회차에서 읽은 주소가 섞일 수 있다(연결 목록 따라가기 등). 주소는 값으로 합치지 않으므로 받지 않는다
+            unsupported(context + " of a pointer read from memory in a loop");
+        }
         const uint32_t merged = mPhiOffsets.at(index), selector = several ? mPhiSelectors.at(index) : 0;
         std::vector<uint32_t> operands = {wordType(), merged}, selectors = {wordType(), selector};
         for (size_t i = 0; i < in.operands.size(); ++i) {
@@ -2294,6 +2498,17 @@ void Generator::emitPointerCompare(const ir::Instruction &in, uint32_t result)
     }
     if (!root || !baseOfRoot(*root)) {
         known(!root || (rootA && rootB));  // 둘 다 null, 또는 묶인 텍스처·샘플러(null이 아님)
+        return;
+    }
+    if (isPhysical(*root) && (!rootA || !rootB)) {
+        // argument buffer의 빈 자리는 실행 중에야 안다: 주소가 0인지 본다
+        const uint32_t address = mBases.at(*baseOfRoot(*root)).variable, words = mWriter.newId(), low = mWriter.newId(), high = mWriter.newId(),
+                       any = mWriter.newId();
+        op(Op::Bitcast, {type(mUint2), words, address});
+        op(Op::CompositeExtract, {wordType(), low, words, 0});
+        op(Op::CompositeExtract, {wordType(), high, words, 1});
+        op(Op::BitwiseOr, {wordType(), any, low, high});
+        op(equal ? Op::IEqual : Op::INotEqual, {type(in.type), result, any, uintId(0)});
         return;
     }
     const uint32_t left = pointerOffset(a, false), right = pointerOffset(b, false);
@@ -2534,7 +2749,12 @@ uint32_t Generator::loadWord(const PointerValue &pointer, uint32_t wordIndex)
 {
     const uint32_t word = mWriter.newId();
     if (mBases.at(pointer.base).choices.empty()) {
-        op(Op::Load, {wordType(), word, wordPointer(pointer, wordIndex)});
+        const uint32_t source = wordPointer(pointer, wordIndex);
+        if (mBases.at(pointer.base).storage == StorageClass::PhysicalStorageBuffer) {
+            op(Op::Load, {wordType(), word, source, kMemoryAccessAligned, kWordBytes});
+        } else {
+            op(Op::Load, {wordType(), word, source});
+        }
     } else {
         op(Op::FunctionCall, {wordType(), word, choiceHelper(pointer.base, false), pointer.selector, wordIndex});
     }
@@ -2544,7 +2764,12 @@ uint32_t Generator::loadWord(const PointerValue &pointer, uint32_t wordIndex)
 void Generator::storeWord(const PointerValue &pointer, uint32_t wordIndex, uint32_t word)
 {
     if (mBases.at(pointer.base).choices.empty()) {
-        op(Op::Store, {wordPointer(pointer, wordIndex), word});
+        const uint32_t target = wordPointer(pointer, wordIndex);
+        if (mBases.at(pointer.base).storage == StorageClass::PhysicalStorageBuffer) {
+            op(Op::Store, {target, word, kMemoryAccessAligned, kWordBytes});
+        } else {
+            op(Op::Store, {target, word});
+        }
     } else {
         op(Op::FunctionCall, {scalarType(ir::TypeKind::Void, 0), mWriter.newId(), choiceHelper(pointer.base, true), pointer.selector, wordIndex, word});
     }
@@ -2626,7 +2851,15 @@ uint32_t Generator::wordPointer(const PointerValue &pointer, uint32_t wordIndex)
         unsupported("atomic or 8- and 16-bit store through a pointer that may refer to " + std::to_string(base.choices.size()) + " different resources");
     }
     const uint32_t result = mWriter.newId();
-    if (base.storage == StorageClass::StorageBuffer) {
+    if (base.storage == StorageClass::PhysicalStorageBuffer) {
+        // 바이트 오프셋은 32비트로 계산하므로 부호를 살려 넓힌다(포인터 앞쪽 접근, ±2 GiB)
+        const uint32_t wide = scalarType(ir::TypeKind::Int, 64);
+        const uint32_t bytes = mWriter.newId(), extended = mWriter.newId(), address = mWriter.newId();
+        op(Op::ShiftLeftLogical, {wordType(), bytes, wordIndex, uintId(2)});
+        op(Op::SConvert, {wide, extended, bytes});
+        op(Op::IAdd, {wide, address, base.variable, extended});
+        op(Op::ConvertUToPtr, {pointerType(StorageClass::PhysicalStorageBuffer, wordType()), result, address});
+    } else if (base.storage == StorageClass::StorageBuffer) {
         op(Op::AccessChain, {pointerType(StorageClass::StorageBuffer, wordType()), result, base.variable, uintId(0), wordIndex});
     } else {
         // threadgroup·지역 변수: 워드 배열의 원소
@@ -2725,7 +2958,8 @@ uint32_t Generator::knownAlignment(const PointerValue &pointer, uint32_t alignme
     constexpr uint32_t kVariableAlignment = 16;
     const PointerBase &base = mBases.at(pointer.base);
     const uint32_t declared = std::max(alignment, 1u);
-    if (!pointer.offset.isConstant || !base.choices.empty() || base.storage == StorageClass::StorageBuffer) {
+    if (!pointer.offset.isConstant || !base.choices.empty() || base.storage == StorageClass::StorageBuffer ||
+        base.storage == StorageClass::PhysicalStorageBuffer) {
         return declared;
     }
     return std::max(declared, alignmentAt(kVariableAlignment, pointer.offset.constant));
@@ -3007,6 +3241,9 @@ uint32_t Generator::builtinInputVariable(BuiltIn builtIn, ir::TypeId typeId)
     }
     const uint32_t variable = interfaceVariable(StorageClass::Input, typeId);
     decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(builtIn)});
+    if (builtIn == BuiltIn::SampleId || builtIn == BuiltIn::SampleMask) {
+        decorate(variable, Decoration::Flat);  // 조각 단계의 정수 입력(VUID-StandaloneSpirv-Flat-04744)
+    }
     mGraphicsBuiltins[builtIn] = {variable, typeId};
     return variable;
 }
@@ -3034,6 +3271,7 @@ void Generator::setupGraphicsInput(uint32_t index)
     bool narrow = false;
     const bool float4 = t.kind == ir::TypeKind::Vector && t.count == 4 && scalar.kind == ir::TypeKind::Float && scalar.bits == 32;
     uint32_t variable = 0;
+    uint32_t derive = 0;
     switch (arg.role) {
     case ir::ArgumentRole::VertexId:
     case ir::ArgumentRole::InstanceId:
@@ -3082,6 +3320,21 @@ void Generator::setupGraphicsInput(uint32_t index)
         requireType(t.kind == ir::TypeKind::Vector && t.count == 2 && scalar.kind == ir::TypeKind::Float && scalar.bits == 32, "float2");
         variable = builtinInputVariable(BuiltIn::PointCoord, arg.type);
         break;
+    case ir::ArgumentRole::SampleId:
+        // 표본 번호를 읽으면 Metal도 Vulkan도 조각 함수를 표본마다 실행한다(WI-30.007).
+        requireStage(!vertex);
+        requireType(uintScalar || ushortScalar, "uint or ushort");
+        mCapabilities.insert(Capability::SampleRateShading);
+        variable = builtinInputVariable(BuiltIn::SampleId, mUint);
+        narrow = ushortScalar;
+        break;
+    case ir::ArgumentRole::SampleMaskIn:
+        // Vulkan의 SampleMask는 uint 배열이다. 표본은 많아야 8개라 첫 원소만 쓴다.
+        requireStage(!vertex);
+        requireType(uintScalar, "uint");
+        variable = builtinInputVariable(BuiltIn::SampleMask, sampleMaskType());
+        derive = kDeriveFirstElement;
+        break;
     case ir::ArgumentRole::FragmentInput: {
         requireStage(!vertex);
         requireType(isNumeric(scalar), "a numeric scalar or vector");
@@ -3119,7 +3372,7 @@ void Generator::setupGraphicsInput(uint32_t index)
     default:
         unsupported(label + " (" + ir::roleName(arg.role) + ")");
     }
-    mPendingArgumentLoads.push_back({index, variable, true, narrow});
+    mPendingArgumentLoads.push_back({index, variable, true, narrow, derive});
 }
 
 // 반환값의 출력마다 Output 변수를 만든다. 반환 형식이 구조체면 필드 순서가 출력 목록 순서다(MA-61).
@@ -3173,6 +3426,12 @@ void Generator::setupOutputs()
             decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(BuiltIn::FragDepth)});
             mDepthOutput = true;
             break;
+        case ir::OutputRole::SampleMask:
+            require(!vertex, "sample mask output outside a fragment function");
+            require(t.kind == ir::TypeKind::Int && t.bits == 32, "expected uint");
+            variable = interfaceVariable(StorageClass::Output, sampleMaskType());
+            decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(BuiltIn::SampleMask)});
+            break;
         case ir::OutputRole::VertexOutput:
             require(vertex, "vertex output outside a vertex function");
             require(isNumeric(scalar), "expected a numeric scalar or vector");
@@ -3201,15 +3460,24 @@ void Generator::setupOutputs()
 void Generator::emitOutputStores(const ir::ValueRef &returnedRef)
 {
     const uint32_t returned = value(returnedRef);
+    // [[sample_mask]]는 원소 하나인 배열 변수에 넣는다
+    const auto stored = [&](size_t output, uint32_t id) {
+        if (mFunction.outputs.at(output).role != ir::OutputRole::SampleMask) {
+            return id;
+        }
+        const uint32_t array = mWriter.newId();
+        op(Op::CompositeConstruct, {type(sampleMaskType()), array, id});
+        return array;
+    };
     const ir::Type &returnType = irType(mFunction.returnType);
     if (returnType.kind != ir::TypeKind::Struct) {
-        op(Op::Store, {mOutputVariables.at(0), returned});
+        op(Op::Store, {mOutputVariables.at(0), stored(0, returned)});
         return;
     }
     for (uint32_t k = 0; k < mOutputVariables.size(); ++k) {
         const uint32_t part = mWriter.newId();
         op(Op::CompositeExtract, {type(returnType.fields.at(k)), part, returned, k});
-        op(Op::Store, {mOutputVariables[k], part});
+        op(Op::Store, {mOutputVariables[k], stored(k, part)});
     }
 }
 
@@ -3275,7 +3543,7 @@ uint32_t Generator::descriptorSet() const
 }
 
 // "texture2d<float, sample>" 같은 형식 이름에서 차원·배열 여부·원소 형식을 읽는다(MA-62).
-static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, std::string &element, bool &depth)
+static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, std::string &element, bool &depth, bool &multisampled)
 {
     const size_t open = name.find('<');
     if (open == std::string::npos) {
@@ -3290,8 +3558,16 @@ static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, s
         bool arrayed;
     } kinds[] = {{"texture1d", Dim::Dim1D, false},       {"texture1d_array", Dim::Dim1D, true},
                  {"texture2d", Dim::Dim2D, false},       {"texture2d_array", Dim::Dim2D, true},
-                 {"texture3d", Dim::Dim3D, false},       {"texturecube", Dim::Cube, false}};
+                 {"texture3d", Dim::Dim3D, false},       {"texturecube", Dim::Cube, false},
+                 {"texturecube_array", Dim::Cube, true},  {"texture_buffer", Dim::Buffer, false}};
     depth = false;
+    multisampled = kind == "texture2d_ms" || kind == "texture2d_ms_array" || kind == "depth2d_ms" || kind == "depth2d_ms_array";
+    if (multisampled) {  // WI-30.007
+        dim = Dim::Dim2D;
+        arrayed = kind.find("_array") != std::string::npos;
+        depth = kind[0] == 'd';
+        return !depth || element == "float";
+    }
     for (const auto &k : kinds) {
         if (kind == k.name) {
             dim = k.dim;
@@ -3309,6 +3585,43 @@ static bool parseTextureType(const std::string &name, Dim &dim, bool &arrayed, s
     return false;
 }
 
+// 텍스처의 OpTypeImage(같은 형식은 하나만 만든다)와 그 형식이 쓰는 기능
+uint32_t Generator::imageTypeOf(const TextureVariable &texture)
+{
+    const uint32_t sampled = texture.storage ? 2 : 1;
+    if (texture.dim == Dim::Dim1D) {
+        mCapabilities.insert(texture.storage ? Capability::Image1D : Capability::Sampled1D);
+    }
+    if (texture.dim == Dim::Cube && texture.arrayed) {
+        mCapabilities.insert(texture.storage ? Capability::ImageCubeArray : Capability::SampledCubeArray);  // WI-30.006
+    }
+    if (texture.dim == Dim::Buffer) {
+        mCapabilities.insert(texture.storage ? Capability::ImageBuffer : Capability::SampledBuffer);
+    }
+    if (texture.storage) {
+        mCapabilities.insert(Capability::StorageImageWriteWithoutFormat);
+    }
+    // 깊이 텍스처는 Depth 1인 다른 형식이다(비교 표본 OpImageSampleDref*가 요구). texel 자리에 구별 값을 더한다.
+    constexpr uint32_t kDepthKey = 16, kMultisampledKey = 32;
+    const auto key = std::make_tuple(static_cast<uint32_t>(texture.dim), texture.arrayed ? 1u : 0u, sampled,
+                                     static_cast<uint32_t>(texture.texel) + (texture.depth ? kDepthKey : 0u) +
+                                         (texture.multisampled ? kMultisampledKey : 0u));
+    const auto found = mImageTypes.find(key);
+    if (found != mImageTypes.end()) {
+        return found->second;
+    }
+    // 표본 형식은 float(32비트)다. half 텍스처도 Vulkan에서는 32비트로 읽고 결과를 좁힌다. 정수 텍스처는 32비트 정수이고,
+    // 부호는 이미지 형식(SINT·UINT)과 맞아야 하므로 int·short는 부호 있는 형식을 쓴다(WI-16.003).
+    const uint32_t sampledType = texture.texel == TexelKind::Float  ? type(mFloat)
+                                 : texture.texel == TexelKind::Uint ? type(mUint)
+                                                                    : signedIntType();
+    const uint32_t imageType = mWriter.newId();
+    mWriter.emit(Section::TypesConstantsGlobals, Op::TypeImage,
+                 {imageType, sampledType, static_cast<uint32_t>(texture.dim), texture.depth ? 1u : 0u,
+                  texture.arrayed ? 1u : 0u, texture.multisampled ? 1u : 0u, sampled, kImageFormatUnknown});
+    return mImageTypes[key] = imageType;
+}
+
 void Generator::setupTexture(uint32_t index)
 {
     const ir::Argument &arg = mFunction.arguments.at(index);
@@ -3318,8 +3631,9 @@ void Generator::setupTexture(uint32_t index)
     }
     TextureVariable texture;
     std::string element;
-    if (!parseTextureType(arg.argTypeName, texture.dim, texture.arrayed, element, texture.depth)) {
-        unsupported(label, "only texture1d, texture1d_array, texture2d, texture2d_array, texture3d, texturecube and depth2d(_array)<float>");
+    if (!parseTextureType(arg.argTypeName, texture.dim, texture.arrayed, element, texture.depth, texture.multisampled)) {
+        unsupported(label, "only texture1d, texture1d_array, texture2d, texture2d_array, texture3d, texturecube(_array), texture_buffer, "
+                           "texture2d_ms(_array), depth2d(_array)<float> and depth2d_ms(_array)<float>");
     }
     if (texture.depth && (arg.textureAccess == ir::TextureAccess::Write || arg.textureAccess == ir::TextureAccess::ReadWrite)) {
         unsupported(label, "depth textures are read or sampled only");
@@ -3334,35 +3648,13 @@ void Generator::setupTexture(uint32_t index)
         unsupported(label, "only float, half, int, uint, short and ushort textures");
     }
     texture.storage = arg.textureAccess == ir::TextureAccess::Write || arg.textureAccess == ir::TextureAccess::ReadWrite;
-    const uint32_t sampled = texture.storage ? 2 : 1;
-    if (texture.dim == Dim::Dim1D) {
-        mCapabilities.insert(texture.storage ? Capability::Image1D : Capability::Sampled1D);
+    if (texture.multisampled && texture.storage) {
+        unsupported(label, "multisample textures are read only");
     }
     if (arg.textureAccess == ir::TextureAccess::ReadWrite) {
         mCapabilities.insert(Capability::StorageImageReadWithoutFormat);
     }
-    if (texture.storage) {
-        mCapabilities.insert(Capability::StorageImageWriteWithoutFormat);
-    }
-    // 깊이 텍스처는 Depth 1인 다른 형식이다(비교 표본 OpImageSampleDref*가 요구). texel 자리에 구별 값을 더한다.
-    constexpr uint32_t kDepthKey = 16;
-    const auto key = std::make_tuple(static_cast<uint32_t>(texture.dim), texture.arrayed ? 1u : 0u, sampled,
-                                     static_cast<uint32_t>(texture.texel) + (texture.depth ? kDepthKey : 0u));
-    const auto found = mImageTypes.find(key);
-    if (found != mImageTypes.end()) {
-        texture.imageType = found->second;
-    } else {
-        // 표본 형식은 float(32비트)다. half 텍스처도 Vulkan에서는 32비트로 읽고 결과를 좁힌다. 정수 텍스처는 32비트 정수이고,
-        // 부호는 이미지 형식(SINT·UINT)과 맞아야 하므로 int·short는 부호 있는 형식을 쓴다(WI-16.003).
-        const uint32_t sampledType = texture.texel == TexelKind::Float  ? type(mFloat)
-                                     : texture.texel == TexelKind::Uint ? type(mUint)
-                                                                        : signedIntType();
-        texture.imageType = mWriter.newId();
-        mWriter.emit(Section::TypesConstantsGlobals, Op::TypeImage,
-                     {texture.imageType, sampledType, static_cast<uint32_t>(texture.dim), texture.depth ? 1u : 0u,
-                      texture.arrayed ? 1u : 0u, 0, sampled, kImageFormatUnknown});
-        mImageTypes[key] = texture.imageType;
-    }
+    texture.imageType = imageTypeOf(texture);
     texture.variable = mWriter.newId();
     mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
                  {pointerType(StorageClass::UniformConstant, texture.imageType), texture.variable,
@@ -3378,8 +3670,9 @@ void Generator::setupTexture(uint32_t index)
     record.binding = binding;
     record.kind = texture.storage ? BindingKind::StorageImage : BindingKind::SampledImage;
     record.index = *arg.locationIndex;
-    record.dimension = texture.dim == Dim::Cube ? 4 : static_cast<uint32_t>(texture.dim) + 1;
+    record.dimension = texture.dim == Dim::Buffer ? 5 : texture.dim == Dim::Cube ? 4 : static_cast<uint32_t>(texture.dim) + 1;
     record.arrayed = texture.arrayed;
+    record.multisampled = texture.multisampled;
     mBindings.push_back(record);
     mTextures[index] = texture;
 }
@@ -3474,6 +3767,9 @@ const Generator::TextureVariable &Generator::textureOf(const ir::ValueRef &origi
             return found->second;
         }
     }
+    if (isPhysical({ref.kind, ref.index}) && mSlotWords.count(ref.index) != 0) {
+        return heapTexture(ref.index, call);
+    }
     unsupported(std::string(call) + " with a texture operand that is not a texture argument");
 }
 
@@ -3488,6 +3784,11 @@ uint32_t Generator::loadSampler(const ir::ValueRef &original, const char *call)
         variable = mSamplers.at(ref.index);
     } else if (ref.kind == ir::ValueKind::Constant && mModule.constants.at(ref.index).kind == ir::ConstantKind::Global) {
         variable = constantSampler(ref.index);
+    } else if (isPhysical({ref.kind, ref.index}) && mSlotWords.count(ref.index) != 0) {
+        const uint32_t loaded = mWriter.newId();
+        op(Op::Load, {samplerType(), loaded, heapElement(HeapBinding::Sampler, samplerType(), ref.index)});
+        decorate(loaded, Decoration::NonUniform);
+        return loaded;
     } else {
         unsupported(std::string(call) + " with a sampler operand that is not a sampler");
     }
@@ -3660,7 +3961,11 @@ std::optional<Generator::TextureKind> Generator::textureKindOf(const std::string
         {"texture_1d", {Dim::Dim1D, false, false}}, {"texture_1d_array", {Dim::Dim1D, true, false}},
         {"texture_2d", {Dim::Dim2D, false, false}}, {"texture_2d_array", {Dim::Dim2D, true, false}},
         {"texture_3d", {Dim::Dim3D, false, false}}, {"texture_cube", {Dim::Cube, false, false}},
+        {"texture_cube_array", {Dim::Cube, true, false}},
         {"depth_2d", {Dim::Dim2D, false, true}},    {"depth_2d_array", {Dim::Dim2D, true, true}},
+        {"texture_buffer_1d", {Dim::Buffer, false, false}},
+        {"texture_2d_ms", {Dim::Dim2D, false, false, true}}, {"texture_2d_ms_array", {Dim::Dim2D, true, false, true}},
+        {"depth_2d_ms", {Dim::Dim2D, false, true, true}},    {"depth_2d_ms_array", {Dim::Dim2D, true, true, true}},
     };
     const auto found = kKinds.find(name);
     return found == kKinds.end() ? std::nullopt : std::optional<TextureKind>(found->second);
@@ -3669,7 +3974,8 @@ std::optional<Generator::TextureKind> Generator::textureKindOf(const std::string
 const Generator::TextureVariable &Generator::textureOfKind(const ir::ValueRef &ref, const std::string &call, const TextureKind &kind)
 {
     const TextureVariable &texture = textureOf(ref, call.c_str());
-    if (texture.dim != kind.dim || texture.arrayed != kind.arrayed || texture.depth != kind.depth) {
+    if (texture.dim != kind.dim || texture.arrayed != kind.arrayed || texture.depth != kind.depth ||
+        texture.multisampled != kind.multisampled) {
         unsupported(call + " on a texture of another kind");
     }
     return texture;
@@ -3677,7 +3983,7 @@ const Generator::TextureVariable &Generator::textureOfKind(const ir::ValueRef &r
 
 static uint32_t coordinateCount(Dim dim)
 {
-    return dim == Dim::Dim1D ? 1 : dim == Dim::Dim2D ? 2 : 3;
+    return dim == Dim::Dim1D || dim == Dim::Buffer ? 1 : dim == Dim::Dim2D ? 2 : 3;
 }
 
 // 텍스처 호출을 나눈다. 처리하면 true.
@@ -3692,6 +3998,10 @@ bool Generator::emitTexture(const ir::Instruction &in, uint32_t index)
         emitGather(in, index, *kind);
         return true;
     }
+    if (const auto kind = textureKindOf(in.callee, "read"); kind && kind->multisampled) {
+        emitMultisampleRead(in, index, *kind);
+        return true;
+    }
     if (const auto kind = textureKindOf(in.callee, "read"); kind && !kind->depth) {
         emitTextureRead(in, index, *kind);
         return true;
@@ -3700,7 +4010,7 @@ bool Generator::emitTexture(const ir::Instruction &in, uint32_t index)
         emitTextureWrite(in, *kind);
         return true;
     }
-    for (const char *query : {"get_width", "get_height", "get_depth", "get_array_size", "get_num_mip_levels"}) {
+    for (const char *query : {"get_width", "get_height", "get_depth", "get_array_size", "get_num_mip_levels", "get_num_samples"}) {
         if (const auto kind = textureKindOf(in.callee, query)) {
             emitTextureQuery(in, result, query, *kind);
             return true;
@@ -3886,8 +4196,7 @@ void Generator::emitGather(const ir::Instruction &in, uint32_t index, const Text
 // 텍스처와 샘플러를 묶은 값(OpSampledImage)
 uint32_t Generator::sampledImage(const TextureVariable &texture, const ir::ValueRef &samplerRef, const std::string &call)
 {
-    const uint32_t image = mWriter.newId();
-    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t image = loadImage(texture);
     const uint32_t sampler = loadSampler(samplerRef, call.c_str());
     auto sampledType = mSampledImageTypes.find(texture.imageType);
     if (sampledType == mSampledImageTypes.end()) {
@@ -3897,6 +4206,9 @@ uint32_t Generator::sampledImage(const TextureVariable &texture, const ir::Value
     }
     const uint32_t combined = mWriter.newId();
     op(Op::SampledImage, {sampledType->second, combined, image, sampler});
+    if (texture.fromHeap) {
+        decorate(combined, Decoration::NonUniform);
+    }
     return combined;
 }
 
@@ -4050,6 +4362,16 @@ std::vector<ir::ValueRef> Generator::readOperands(const ir::Instruction &in, siz
     return operands;
 }
 
+// v28의 texture_buffer·다중 표본 읽기: 텍스처 뒤에 읽기 샘플러만 더 있고 오프셋은 없다(WI-30.008).
+std::vector<ir::ValueRef> Generator::withoutReadSampler(const ir::Instruction &in) const
+{
+    std::vector<ir::ValueRef> operands = in.operands;
+    if (operands.size() > 1 && isReadSampler(operands[1])) {
+        operands.erase(operands.begin() + 1);
+    }
+    return operands;
+}
+
 bool Generator::isReadSampler(const ir::ValueRef &ref) const
 {
     return ref.kind == ir::ValueKind::Instruction && ref.index < mFunction.instructions.size() &&
@@ -4067,8 +4389,7 @@ void Generator::emitDepthRead(const ir::Instruction &original, uint32_t index)
     if (!texture.depth || texture.arrayed) {
         unsupported(call + " on a texture that is not depth2d");
     }
-    const uint32_t image = mWriter.newId();
-    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t image = loadImage(texture);
     const uint32_t fetched = mWriter.newId();
     op(Op::ImageFetch, {type(mFloat4), fetched, image, toUint32(in.operands[2]), kImageOperandLod, toUint32(in.operands[3])});
     const uint32_t depthValue = mWriter.newId();
@@ -4086,10 +4407,21 @@ void Generator::emitTextureRead(const ir::Instruction &original, uint32_t index,
     }
     ir::Instruction in = original;
     const size_t extra = kind.arrayed ? 1 : 0;
+    if (kind.dim == Dim::Buffer) {
+        // texture_buffer는 LOD가 없다: (텍스처, 좌표, i32 접근) (WI-30.006)
+        const std::vector<ir::ValueRef> operands = withoutReadSampler(original);
+        if (operands.size() != 3) {
+            unsupported(call + " with " + std::to_string(original.operands.size()) + " operands");
+        }
+        const TextureVariable &buffer = textureOfKind(operands[0], call, kind);
+        const uint32_t image = loadImage(buffer), read = mWriter.newId();
+        op(buffer.storage ? Op::ImageRead : Op::ImageFetch, {texelVectorType(buffer.texel), read, image, toUint32(operands[1])});
+        mPairValues[index] = texelResult(buffer, original.type, read, call);
+        return;
+    }
     in.operands = readOperands(original, 4 + extra, 1, 3 + extra);
     const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
-    const uint32_t image = mWriter.newId();
-    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t image = loadImage(texture);
     uint32_t coordinate = toUint32(in.operands[1]);
     if (kind.arrayed) {
         coordinate = withLayer(coordinate, coordinateCount(kind.dim), toUint32(in.operands[2]), mUint);
@@ -4107,22 +4439,60 @@ void Generator::emitTextureRead(const ir::Instruction &original, uint32_t index,
     mPairValues[index] = texelResult(texture, in.type, read, call);
 }
 
+// @air.read_texture_2d_ms[_array].<T>(텍스처, 좌표, [배열 번호,] 표본 번호, i32 접근),
+// @air.read_depth_2d_ms[_array].f32(텍스처, i32, 좌표, [배열 번호,] 표본 번호, i32 접근) → {T, i8} (WI-30.007)
+void Generator::emitMultisampleRead(const ir::Instruction &original, uint32_t index, const TextureKind &kind)
+{
+    ir::Instruction in = original;
+    in.operands = withoutReadSampler(original);
+    const std::string call = in.callee;
+    const size_t extra = kind.arrayed ? 1 : 0, first = kind.depth ? 2 : 1;
+    if (in.operands.size() != first + 3 + extra) {
+        unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
+    }
+    const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
+    const uint32_t image = loadImage(texture), read = mWriter.newId();
+    uint32_t coordinate = toUint32(in.operands[first]);
+    if (kind.arrayed) {
+        coordinate = withLayer(coordinate, 2, toUint32(in.operands[first + 1]), mUint);
+    }
+    op(Op::ImageFetch, {texelVectorType(texture.texel), read, image, coordinate, kImageOperandSample, toUint32(in.operands[first + 1 + extra])});
+    if (kind.depth) {
+        const uint32_t depthValue = mWriter.newId();
+        op(Op::CompositeExtract, {type(mFloat), depthValue, read, 0});
+        mPairValues[index] = depthValue;
+    } else {
+        mPairValues[index] = texelResult(texture, in.type, read, call);
+    }
+}
+
+// [[sample_mask]] 변수의 형식 uint[1]
+ir::TypeId Generator::sampleMaskType()
+{
+    ir::Type array;
+    array.kind = ir::TypeKind::Array;
+    array.element = mUint;
+    array.count = 1;
+    return mModule.internType(array);
+}
+
 // @air.write_texture_<종류>[.i16].<T>(텍스처, 좌표, [배열 번호,] 값, LOD, i32 접근)
 void Generator::emitTextureWrite(const ir::Instruction &in, const TextureKind &kind)
 {
     const std::string call = in.callee;
     const size_t extra = kind.arrayed ? 1 : 0;
-    if (kind.dim == Dim::Cube || kind.depth) {
+    if (kind.dim == Dim::Cube || kind.depth || kind.multisampled) {
         unsupported("call to " + call);
     }
-    if (in.operands.size() != 5 + extra) {
+    const bool hasLod = kind.dim != Dim::Buffer;  // texture_buffer는 LOD가 없다(WI-30.006)
+    if (in.operands.size() != (hasLod ? 5 : 4) + extra) {
         unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
     }
     const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
     if (!texture.storage) {
         unsupported(call + " on a texture that is not writable");
     }
-    if (!isZeroConstant(in.operands[3 + extra])) {
+    if (hasLod && !isZeroConstant(in.operands[3 + extra])) {
         unsupported(call + " with a LOD other than 0");
     }
     const ir::ValueRef &written = in.operands[2 + extra];
@@ -4145,8 +4515,7 @@ void Generator::emitTextureWrite(const ir::Instruction &in, const TextureKind &k
         op(Op::Bitcast, {texelVectorType(TexelKind::Int), signedTexel, texel});
         texel = signedTexel;
     }
-    const uint32_t image = mWriter.newId();
-    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t image = loadImage(texture);
     uint32_t coordinate = toUint32(in.operands[1]);
     if (kind.arrayed) {
         coordinate = withLayer(coordinate, coordinateCount(kind.dim), toUint32(in.operands[2]), mUint);
@@ -4158,14 +4527,21 @@ void Generator::emitTextureWrite(const ir::Instruction &in, const TextureKind &k
 void Generator::emitTextureQuery(const ir::Instruction &in, uint32_t result, const std::string &what, const TextureKind &kind)
 {
     const std::string call = in.callee;
-    const bool levels = what == "get_num_mip_levels", layers = what == "get_array_size";
-    if (in.operands.size() != (levels || layers ? 1u : 2u)) {
+    const bool levels = what == "get_num_mip_levels", layers = what == "get_array_size", samples = what == "get_num_samples";
+    const bool hasLod = kind.dim != Dim::Buffer && !kind.multisampled;
+    if (in.operands.size() != (levels || layers || samples || !hasLod ? 1u : 2u)) {
         unsupported(call + " with " + std::to_string(in.operands.size()) + " operands");
     }
     const TextureVariable &texture = textureOfKind(in.operands[0], call, kind);
     mCapabilities.insert(Capability::ImageQuery);
-    const uint32_t image = mWriter.newId();
-    op(Op::Load, {texture.imageType, image, texture.variable});
+    const uint32_t image = loadImage(texture);
+    if (samples) {
+        if (!texture.multisampled) {
+            unsupported("call to " + call);
+        }
+        op(Op::ImageQuerySamples, {type(in.type), result, image});
+        return;
+    }
     if (levels) {
         if (texture.storage) {
             unsupported(call + " on a read_write texture");
@@ -4181,7 +4557,9 @@ void Generator::emitTextureQuery(const ir::Instruction &in, uint32_t result, con
     }
     const uint32_t size = mWriter.newId();
     const uint32_t sizeType = type(vectorOf(mUint, total));
-    if (texture.storage) {
+    if (!hasLod) {
+        op(Op::ImageQuerySize, {sizeType, size, image});
+    } else if (texture.storage) {
         if (!layers && !isZeroConstant(in.operands[1])) {
             unsupported(call + " with a LOD on a read_write texture");
         }
@@ -4558,7 +4936,7 @@ uint32_t Generator::atomicWordPointer(const ir::ValueRef &ref, const std::string
 {
     const PointerValue pointer = pointerOf(ref);
     const PointerBase &base = mBases.at(pointer.base);
-    if (base.storage == StorageClass::StorageBuffer) {
+    if (base.storage == StorageClass::StorageBuffer || base.storage == StorageClass::PhysicalStorageBuffer) {
         scope = Scope::Device;
     } else if (base.storage == StorageClass::Workgroup) {
         scope = Scope::Workgroup;
@@ -4582,6 +4960,9 @@ uint32_t Generator::atomicFloatHelper(uint32_t baseIndex, bool subtract)
         return found->second;
     }
     const PointerBase &base = mBases.at(baseIndex);
+    if (base.storage == StorageClass::PhysicalStorageBuffer) {
+        unsupported("atomic float operation through a pointer from an argument buffer");  // 보조 함수가 주소 값을 볼 수 없다
+    }
     const Scope scope = base.storage == StorageClass::Workgroup ? Scope::Workgroup : Scope::Device;
     const uint32_t uintType = wordType();
     const uint32_t floatType = scalarType(ir::TypeKind::Float, 32);
@@ -5271,7 +5652,8 @@ std::vector<uint32_t> Generator::run()
         mWriter.emitWithString(Section::Extensions, Op::Extension, {}, "SPV_EXT_demote_to_helper_invocation");
     }
     mWriter.emit(Section::MemoryModel, Op::MemoryModel,
-                 {static_cast<uint32_t>(AddressingModel::Logical), static_cast<uint32_t>(MemoryModel::GLSL450)});
+                 {static_cast<uint32_t>(mPhysicalAddresses ? AddressingModel::PhysicalStorageBuffer64 : AddressingModel::Logical),
+                  static_cast<uint32_t>(MemoryModel::GLSL450)});
     const ExecutionModel model = mFunction.stage == ir::Stage::Vertex     ? ExecutionModel::Vertex
                                  : mFunction.stage == ir::Stage::Fragment ? ExecutionModel::Fragment
                                                                           : ExecutionModel::GLCompute;
@@ -5316,6 +5698,8 @@ GenerateResult generate(const ir::Module &module, const GenerateOptions &options
         result.renderTargetMask = generator.renderTargetMask();
         result.bindings = generator.bindings();
         result.usesGridConstants = generator.usesGridConstants();
+        result.usesResourceHeap = generator.usesResourceHeap();
+        result.usesBufferAddresses = generator.usesBufferAddresses();
         result.status = GenerateStatus::Ok;
     } catch (const GenerateError &error) {
         result.status = error.status;

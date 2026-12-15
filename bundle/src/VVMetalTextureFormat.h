@@ -7,13 +7,38 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef struct {
     VkFormat format;
-    uint32_t bytesPerPixel;           // 한 텍셀의 바이트(깊이+스텐실 복합 형식은 Metal의 텍셀 크기)
+    uint32_t bytesPerPixel;           // 한 텍셀(압축 형식은 블록 하나)의 바이트. 깊이+스텐실 복합 형식은 Metal의 텍셀 크기
     VkImageAspectFlags aspects;       // 색, 깊이, 스텐실
     BOOL sRGB;
     BOOL alphaOnly;  // A8Unorm: R8로 저장하고 셰이더가 읽을 때 (0, 0, 0, R)로 스위즐한다(WI-15.007)
+    BOOL compressed; // BC: 4×4 텍셀이 블록 하나(WI-30.006)
 } VVMetalFormatInfo;
 
-// 지원하는 형식이면 YES. 압축 형식, A8, 비디오 형식(YUV), 깊이 24비트는 아직 없다.
+// 지원하는 형식이면 YES. 비디오 형식(YUV), 깊이 24비트, BC가 아닌 압축 형식(ASTC·ETC·PVRTC)은 없다. BC는 장치가 지원할 때만
+// 만들 수 있으므로 부르는 쪽이 features.textureCompressionBC를 본다.
 BOOL VVMetalFormatLookup(MTLPixelFormat pixelFormat, VVMetalFormatInfo *info);
+
+// 블록 한 변의 텍셀 수(압축하지 않은 형식은 1)
+static inline uint32_t VVMetalFormatBlockSide(VVMetalFormatInfo info)
+{
+    return info.compressed ? 4 : 1;
+}
+
+// 텍셀 수 → 블록 수(끝의 일부만 찬 블록도 하나)
+static inline NSUInteger VVMetalFormatBlocks(VVMetalFormatInfo info, NSUInteger texels)
+{
+    const NSUInteger side = VVMetalFormatBlockSide(info);
+    return (texels + side - 1) / side;
+}
+
+// 뷰·복사에서 서로 바꿀 수 있는 BC 형식인지: Vulkan 형식 호환 묶음은 같은 BC 종류의 두 변형(UNORM·SRGB, UNORM·SNORM)이다.
+static inline BOOL VVMetalFormatSameBlockClass(VVMetalFormatInfo a, VVMetalFormatInfo b)
+{
+    return a.compressed == b.compressed &&
+           (!a.compressed || (a.format - VK_FORMAT_BC1_RGB_UNORM_BLOCK) / 2 == (b.format - VK_FORMAT_BC1_RGB_UNORM_BLOCK) / 2);
+}
+
+// 정수 색 형식: 0 아님, 1 부호 없음, 2 부호 있음. 지우는 값과 다중 표본 해결 방법이 실수 형식과 다르다(WI-30.007).
+int VVMetalFormatIntegerKind(VkFormat format);
 
 NS_ASSUME_NONNULL_END

@@ -108,6 +108,14 @@ VV_TEST(v28_depth_read_matches_v27)
     compareWithV27("depth.depth_compare.bc", "depth_compare", "depth_compare", nullptr);  // 깊이 읽기(인자 7개)
 }
 
+// texture_buffer·다중 표본 읽기(WI-30.008): 텍스처 뒤에 읽기 샘플러만 더 있다
+VV_TEST(v28_app_feature_reads_match_v27)
+{
+    compareWithV27("appfeature.texture_buffer_read.bc", "feature_texture_buffer_read", "feature_texture_buffer_read", nullptr);
+    compareWithV27("appfeature.ms_read.bc", "feature_ms_read", "feature_ms_read", nullptr);
+    compareWithV27("appfeature.ms_depth.bc", "feature_ms_depth", "feature_ms_depth", nullptr);
+}
+
 VV_TEST(a14_constexpr_samplers_match_v27)
 {
     const Output vertex = convert("texture.quad_vertex.bc", "quad_vertex", nullptr);

@@ -168,6 +168,7 @@ VV_OWN_ALLOC
     NSString *_memberName;
     NSUInteger _memberOffset;
     MTLDataType _type;
+    NSUInteger _argumentIndex;
     VVMetalStructType *_structType;
     VVMetalArrayType *_arrayType;
 }
@@ -175,6 +176,10 @@ VV_OWN_ALLOC
 
 @implementation VVMetalStructMember
 VV_OWN_ALLOC
+- (NSUInteger)argumentIndex
+{
+    return _argumentIndex;
+}
 - (NSString *)name
 {
     return _memberName;
@@ -206,10 +211,6 @@ VV_OWN_ALLOC
 - (MTLTensorReferenceType *)tensorReferenceType API_AVAILABLE(macos(26.0))
 {
     return nil;
-}
-- (NSUInteger)argumentIndex
-{
-    return 0;
 }
 - (NSString *)description
 {
@@ -307,7 +308,13 @@ static VVMetalStructType *structTypeOf(const vvair2spv_argument *argument, size_
         member->_memberName = @(from->name) ?: @"";
         member->_memberOffset = from->offset;
         VVMetalStructType *inner = from->is_struct ? structTypeOf(argument, i + 1) : nil;
-        const MTLDataType type = from->is_struct ? MTLDataTypeStruct : dataTypeNamed(from->type_name);
+        // argument buffer의 자원 자리는 형식 이름이 가리키는 값이 아니라 자원 종류로 답한다(WI-30.010)
+        const MTLDataType type = from->is_struct                                          ? MTLDataTypeStruct
+                                 : from->indirect_kind == VVAIR2SPV_INDIRECT_BUFFER  ? MTLDataTypePointer
+                                 : from->indirect_kind == VVAIR2SPV_INDIRECT_TEXTURE ? MTLDataTypeTexture
+                                 : from->indirect_kind == VVAIR2SPV_INDIRECT_SAMPLER ? MTLDataTypeSampler
+                                                                                     : dataTypeNamed(from->type_name);
+        member->_argumentIndex = from->indirect_index;
         if (from->array_length > 0) {
             VVMetalArrayType *array = [[VVMetalArrayType alloc] init];
             array->_element = type;

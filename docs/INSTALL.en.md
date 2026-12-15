@@ -2,7 +2,7 @@
 
 English | [한국어](INSTALL.md)
 
-Target environment: OSX-KVM guest macOS 13, 14, 15 and 26 (supported builds in the table below), OpenCore 1.0.6, EFI partition `disk0s1`, QEMU `-device virtio-vga`.
+Target environment: OSX-KVM guest macOS 13, 14, 15 and 26 (supported builds in the table below), OpenCore 1.0.6 or 1.0.8, EFI partition `disk0s1`, QEMU `-device virtio-vga`.
 Rewritten as of 2026-11-25 (WI-5.009). When the configuration changes, this document is updated as well.
 
 The kext runs in the kernel. Do the preparation in §1 first every time you install or update.
@@ -16,11 +16,13 @@ The kext runs in the kernel. Do the preparation in §1 first every time you inst
 | 13.7.8 Ventura | `22H730` | Yes | polling | Yes | Allowed (from 0.15.0) |
 | 14.8.9 Sonoma | `23J631` | Yes | polling | Yes | Allowed (from 0.15.0) |
 | 15.8.3 Sequoia | `24H241` | Yes | MSI-X | Yes | Allowed |
+| 15.8.4 Sequoia | `24H326` | Yes | MSI-X | Yes (from 0.16.0) | Allowed (from 0.16.0) |
 | 26.7.3 Tahoe | `25G342` | Yes | MSI-X | Yes | Not allowed (WindowServer crashes when on) |
+| 26.7.4 Tahoe | `25G429` | Yes | MSI-X | Yes (from 0.16.0) | Not allowed (WindowServer crashes when on) |
 
 - All are x86_64. On other builds the 2D driver loads but no Metal device is created (the private interfaces are checked per build). A different build of the same macOS version is not supported.
-- On 13 and 14 the PCI layer does not configure MSI-X, so the driver runs with polling (10 ms). Screen speed is the same and idle CPU use is about the same as with MSI-X.
-- WindowServer compositing can be turned on only on builds that passed the per-build switch-on test (only 15.8.3 `24H241` in 0.14.0; also 13.7.8 `22H730` and 14.8.9 `23J631` from 0.15.0). On other builds `metal-ws.sh on` and the settings pane do not turn it on. 26.7.3 is not allowed because with compositing on WindowServer crashes at login or when a window's opacity changes. The crash is inside macOS's software compositing code and could not be prevented from the driver side (MA-142).
+- On 13 and 14 the PCI layer does not configure MSI-X, so the driver runs with polling (1 ms while there is work, 10 ms when idle). Screen speed is the same and idle CPU use is about the same as with MSI-X.
+- WindowServer compositing can be turned on only on builds that passed the per-build switch-on test (only 15.8.3 `24H241` in 0.14.0; also 13.7.8 `22H730` and 14.8.9 `23J631` from 0.15.0, and 15.8.4 `24H326` from 0.16.0). On other builds `metal-ws.sh on` and the settings pane do not turn it on. 26.7.3 and 26.7.4 are not allowed because with compositing on WindowServer crashes at login or when a window's opacity changes. The crash is inside macOS's software compositing code and could not be prevented from the driver side (MA-142).
 - The order for checking a new macOS build and adding it to the list is in [DEBUGGING.en.md](DEBUGGING.en.md) §4.1.
 - 10-bit video does not appear on screen (its area is empty). This also happens without the Metal bundle and looks like a limit of software screen compositing in macOS. The default wallpaper of 14 is a 10-bit video, so if the wallpaper disappears after login, choose a still image.
 
@@ -96,6 +98,31 @@ sudo rm -rf /Volumes/EFI/EFI/OC/Kexts/VirtioVGANdrvBlocker.kext && sudo ditto --
 ```
 
 After rebooting, check that `csrutil status` is Custom Configuration (Kext Signing: disabled).
+
+### 2.1 Remove `isa-applesmc` from QEMU (recommended)
+
+If OpenCore injects `VirtualSMC.kext`, remove the `-device isa-applesmc,…` line from the QEMU script. With both, shutting down or restarting sometimes hangs on 26 and 14 (9 of 60 on 26). With only one of them all 60 restarts were normal (MA-146).
+
+- Before removing it, check that `VirtualSMC` is loaded: `kmutil showloaded --list-only | grep VirtualSMC`. If nothing is printed, keep `isa-applesmc`. Without both, macOS may not boot (not tested).
+- To undo, put the line back.
+
+### 2.2 Updating OpenCore from 1.0.6 to 1.0.8 (optional)
+
+This does not fix the hang. The test VMs with 13, 14, 15 and 26 were updated with these steps and the regressions stayed the same (MA-146). **Shut down the VM and copy the disk image first.** Download `OpenCore-1.0.8-RELEASE.zip` from the releases of the official repository (`acidanthera`), extract it to `~/Downloads/OpenCore-1.0.8-RELEASE`, mount the EFI partition and run:
+
+```bash
+cd ~/Downloads/OpenCore-1.0.8-RELEASE/X64/EFI && sudo cp BOOT/BOOTx64.efi /Volumes/EFI/EFI/BOOT/ && sudo cp OC/OpenCore.efi /Volumes/EFI/EFI/OC/ && for f in $(ls /Volumes/EFI/EFI/OC/Drivers); do [ -f OC/Drivers/$f ] && sudo cp OC/Drivers/$f /Volumes/EFI/EFI/OC/Drivers/; done
+```
+
+```bash
+i=0; while sudo /usr/libexec/PlistBuddy -c "Print :UEFI:Drivers:$i" /Volumes/EFI/EFI/OC/config.plist >/dev/null 2>&1; do sudo /usr/libexec/PlistBuddy -c "Add :UEFI:Drivers:$i:HideVerbose bool false" /Volumes/EFI/EFI/OC/config.plist; i=$((i+1)); done
+```
+
+```bash
+sudo ~/Downloads/OpenCore-1.0.8-RELEASE/Utilities/ocvalidate/ocvalidate /Volumes/EFI/EFI/OC/config.plist
+```
+
+Restart after it prints `No issues found`, and check that `nvram 4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:opencore-version` starts with `REL-108`. Do not overwrite `config.plist`, `Kexts` or `ACPI`. For `Lilu` (1.7.2) and `VirtualSMC` (1.3.8), replace the folders with the same names in `EFI/OC/Kexts`. If your setup uses `WhateverGreen`, it can be replaced with 1.7.1 in the same way (regressions and 40 restarts on the four builds of the test VMs were unchanged). From a version other than 1.0.6 more settings may have changed; follow the messages of `ocvalidate`.
 
 ## 3. Installing and updating the main driver
 
@@ -266,7 +293,8 @@ Even if the screen freezes, the Claude desktop session keeps running inside the 
 | ---- | ---- |
 | Unloading at runtime | Not supported. Running `kmutil unload` while the driver is in charge of the screen leaves the VM stopped in a panic state (WI-5.003) |
 | System sleep | Turning it off (`sudo pmset -a sleep 0`) is recommended. Going to sleep works, but after waking with QEMU (`system_wakeup`) the network does not come back and the VM has to be reset. This is the same on macOS 14, 15 and 26, and also with standard VGA without this driver (15, 26), so it is an S3 resume problem of the QEMU VM, not the driver. On 26, the VM once slept at the login window even with `sleep 0`. Display sleep works (WI-4.003, MA-121, 140) |
-| Shutdown and restart hang | On 14 and 26 the screen sometimes freezes while shutting down or restarting (3 of 15 restarts on 26). `AppleSMC` in macOS repeats its shutdown handling until the kernel stack overflows; this driver is not in the call chain. Reset or turn off the VM in QEMU. At the next login macOS may say that it restarted because of a problem (WI-29.017, MA-144) |
+| Shutdown and restart hang | On 14 and 26 the screen sometimes freezes while shutting down or restarting (9 of 60 restarts on 26, 0 of 30 on 14). `AppleSMC` in macOS repeats its shutdown handling until the kernel stack overflows; the same hang happens with this driver removed and standard VGA (6 of 30). **It happens when `VirtualSMC` and QEMU `isa-applesmc` are used together; with `isa-applesmc` removed as in §2.1 all 60 restarts were normal.** If it hangs, reset or turn off the VM in QEMU. At the next login macOS may say that it restarted because of a problem (WI-30.001, 002, MA-144 to 146) |
+| Panic right after removal on 14 | Running `pkgutil` within a minute of the first boot after removing the driver sometimes makes the macOS kernel panic (divide error) and restart (2 of 5). It was 0 of 5 without running a command and 0 of 5 with the driver installed. This driver is not loaded at that point, and the system is normal after the restart. The cause is unknown. After removal, waiting a few minutes after the first boot is recommended (WI-30.011, MA-149) |
 | Command-line programs on 13 and 14 | In a process where CoreGraphics is not loaded, `MTLCreateSystemDefaultDevice` returns `nil`. This is a macOS condition that Apple also documents. Link CoreGraphics or pick the device from `MTLCopyAllDevices`. Regular GUI apps are not affected (WI-28.010, MA-125, 140) |
 | Window size auto resize on 14 | WindowServer sometimes puts the switched 1:1 mode back to the saved mode. The agent does not switch again to a size reverted within 30 s, and follows again when another size is announced (WI-28.006, MA-121) |
 | Display sleep | Supported. During sleep the host window shows "Display output is not active." and it returns on key input (WI-4.002) |

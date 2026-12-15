@@ -60,3 +60,32 @@ kernel void uses_level_offset(texture2d<float> image [[texture(0)]], sampler s [
 {
     out[index] = image.sample(s, float2(0.5f), level(float(index)), int2(int(index & 1), 0)).x;
 }
+
+// argument buffer에서 받지 않는 것(WI-30.009): 서로 다른 자리에서 읽은 버퍼 포인터를 골라 쓰기, 반복하며 메모리의 포인터 따라가기
+struct ChooseArguments {
+    device uint *a [[id(0)]];
+    device uint *b [[id(1)]];
+    device uint *out [[id(2)]];
+};
+
+kernel void uses_argument_choice(constant ChooseArguments &args [[buffer(0)]], uint index [[thread_position_in_grid]])
+{
+    device uint *chosen = (index & 1) != 0 ? args.a : args.b;
+    args.out[index] = chosen[index];
+}
+
+struct ListNode {
+    device ListNode *next;
+    uint value;
+};
+
+kernel void uses_pointer_chase(device ListNode *head [[buffer(0)]], device uint *out [[buffer(1)]], uint index [[thread_position_in_grid]])
+{
+    uint sum = 0;
+    device ListNode *node = head;
+    for (uint i = 0; i < index + 4; i++) {
+        sum += node->value;
+        node = node->next;
+    }
+    out[index] = sum;
+}

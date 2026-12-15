@@ -103,6 +103,8 @@ static NSTextField *cell(NSString *text, NSFont *font, NSColor *color)
     // 스택이 남는 높이를 표의 행에 나눠 주지 않게(빈 행이 생겼다) 표를 내용 높이에 붙인다.
     [grid setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
     [grid setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+    // 폭도 내용에 붙인다. 정하지 않으면 남는 폭이 첫 열에 갈 때가 있어 값 열의 위치가 실행마다 달랐다(WI-30.011).
+    [grid setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
     [stack addView:grid inGravity:NSStackViewGravityTop];
 
     _notice = label(@"", [NSFont systemFontOfSize:12], NSColor.systemOrangeColor);
@@ -270,7 +272,8 @@ static NSString *checkText(BOOL ok)
         return;
     }
     [root layoutSubtreeIfNeeded];
-    const NSSize size = _stack.fittingSize;
+    // 폭은 늘 패널 폭으로 둔다. 스택의 fittingSize에는 오른쪽 여백이 빠져 내용이 오른쪽 끝에 붙었다(WI-30.011).
+    const NSSize size = NSMakeSize(kPaneWidth, _stack.fittingSize.height);
     if (!NSEqualSizes(root.frame.size, size)) {
         [root setFrameSize:size];
     }

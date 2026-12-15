@@ -30,7 +30,7 @@ MTLSizeAndAlign VVMetalHeapTextureSizeAndAlign(MTLTextureDescriptor *descriptor)
     NSUInteger depth = MAX((NSUInteger)1, descriptor.depth);
     NSUInteger total = 0;
     for (NSUInteger level = 0; level < MAX((NSUInteger)1, descriptor.mipmapLevelCount); level++) {
-        total += width * height * depth * info.bytesPerPixel;
+        total += VVMetalFormatBlocks(info, width) * VVMetalFormatBlocks(info, height) * depth * info.bytesPerPixel;
         width = MAX((NSUInteger)1, width / 2);
         height = MAX((NSUInteger)1, height / 2);
         depth = MAX((NSUInteger)1, depth / 2);

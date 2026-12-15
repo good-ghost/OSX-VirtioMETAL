@@ -10,6 +10,8 @@
 //   쓴 내용은 그 명령 버퍼에 보이지 않고, (2) 명령 버퍼 실행 중 CPU가 IOSurface에 쓴 내용은 되돌리기가 덮어쓴다.
 #import "VVMetalTexture.h"
 
+#import "VVMetalResourceHeap.h"
+
 #import <objc/runtime.h>
 
 #import <os/lock.h>
@@ -36,6 +38,8 @@ static const uint64_t kTimelineMinPixels = 1024ull * 512;
 static const NSUInteger kMaxTextureDimension = 16384;
 static const NSUInteger kMaxArrayLength = 2048;
 static const NSUInteger kCubeFaces = 6;
+static const NSUInteger kMaxTexelBufferWidth = 64 * 1024 * 1024;  // Metal 기능 표의 Mac 한계(6400만 텍셀)
+static const NSUInteger kTexelBufferAlignment = 16;  // minimumTextureBufferAlignmentForPixelFormat:의 답과 같음
 // 3D 텍스처 한 변의 최대(Vulkan maxImageDimension3D의 필수 최솟값 2048, WI-19.001)
 static const NSUInteger kMaxTextureDimension3D = 2048;
 
@@ -159,7 +163,7 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
         .extent = {width, height, depth},
         .mipLevels = mipLevels,
         .arrayLayers = arrayLayers,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .samples = (VkSampleCountFlagBits)MAX(_sampleCount, 1u),
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -253,6 +257,14 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
 #endif
 }
 
+// texture buffer(WI-30.006): VkImage 없이 버퍼 메모리만 쓴다. CPU 접근은 버퍼 텍스처와 같은 길(surfaceRegion)을 쓴다.
+- (void)useTexelBuffer:(VVMetalBuffer *)buffer offset:(NSUInteger)offset width:(uint32_t)width
+{
+    _width = width;
+    _height = _depth = _mipLevels = _arrayLayers = 1;
+    [self attachBuffer:buffer offset:offset bytesPerRow:width * _formatInfo.bytesPerPixel];
+}
+
 - (void)attachBuffer:(VVMetalBuffer *)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
 {
     _backingBuffer = buffer;
@@ -278,6 +290,11 @@ static NSUInteger fullMipCount(NSUInteger width, NSUInteger height, NSUInteger d
 - (NSUInteger)backingBytesPerRow
 {
     return _backingRowBytes;
+}
+
+- (VkImageUsageFlags)imageUsage
+{
+    return _usage;
 }
 
 // 크기·IOSurface·평면은 찾는 열쇠가 같으므로 여기서는 형식과 용도만 본다. 색 이미지는 MUTABLE_FORMAT이라 텍셀 크기가 같으면
@@ -648,6 +665,9 @@ static int pendingDownloads(IOSurfaceRef surface, int delta)
     MTLTextureSwizzleChannels _swizzle;
     BOOL _allowGPUOptimizedContents;
     NSUInteger _iosurfacePlane;
+    BOOL _ownsBuffer;  // 장치가 만든 texture buffer: 버퍼를 안에서 만들었다
+    VkBufferView _texelView;  // _viewLock
+    uint32_t _heapSlot;       // _viewLock. argument buffer 배열의 번호, 0이면 넣지 않음(WI-30.010)
     NSString *_label;
     int _responsibleProcess;
     os_unfair_lock _viewLock;
@@ -685,6 +705,11 @@ static BOOL storageModeSupported(MTLStorageMode mode)
     return mode == MTLStorageModeShared || mode == MTLStorageModeManaged || mode == MTLStorageModePrivate;
 }
 
+static BOOL isMultisampleType(MTLTextureType type)
+{
+    return type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray;
+}
+
 // 서술자를 검사하고 VkImageUsageFlags를 고른다. 옮길 수 없으면 이유, 되면 nil.
 static NSString *checkDescriptor(MTLTextureDescriptor *d, VVMetalVulkan *vulkan, VVMetalFormatInfo *format, VkImageUsageFlags *usage)
 {
@@ -696,13 +721,21 @@ static NSString *checkDescriptor(MTLTextureDescriptor *d, VVMetalVulkan *vulkan,
     }
     const MTLTextureType type = d.textureType;
     if (type != MTLTextureType2D && type != MTLTextureType2DArray && type != MTLTextureTypeCube && type != MTLTextureType3D &&
-        type != MTLTextureType1D && type != MTLTextureType1DArray) {
+        type != MTLTextureType1D && type != MTLTextureType1DArray &&
+        !(type == MTLTextureTypeCubeArray && vulkan.features.imageCubeArray) && !isMultisampleType(type)) {
         return [NSString stringWithFormat:@"texture type %lu", (unsigned long)type];
     }
     const BOOL volume = type == MTLTextureType3D;
     const BOOL line = type == MTLTextureType1D || type == MTLTextureType1DArray;  // WI-22.003
-    if (d.sampleCount != 1) {
+    const BOOL multisampled = isMultisampleType(type);  // WI-30.007
+    if (multisampled ? (d.sampleCount < 2 || d.sampleCount > 64 || (vulkan.features.sampleCounts & d.sampleCount) == 0 ||
+                        (d.sampleCount & (d.sampleCount - 1)) != 0)
+                     : d.sampleCount != 1) {
         return [NSString stringWithFormat:@"sample count %lu", (unsigned long)d.sampleCount];
+    }
+    if (multisampled && (d.storageMode != MTLStorageModePrivate || d.mipmapLevelCount != 1 || (d.usage & MTLTextureUsageShaderWrite) != 0 ||
+                         format->compressed || format->alphaOnly)) {
+        return @"multisample texture that is not private, or with mipmaps, shader writes, or a compressed or A8 format";
     }
     const NSUInteger maxDimension = volume ? kMaxTextureDimension3D : kMaxTextureDimension;
     if (d.width < 1 || d.height < 1 || d.width > maxDimension || d.height > maxDimension || d.depth < 1 ||
@@ -710,14 +743,16 @@ static NSString *checkDescriptor(MTLTextureDescriptor *d, VVMetalVulkan *vulkan,
         return [NSString stringWithFormat:@"size %lux%lux%lu", (unsigned long)d.width, (unsigned long)d.height,
                                           (unsigned long)d.depth];
     }
-    if (type == MTLTextureTypeCube && d.width != d.height) {
+    const BOOL cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
+    if (cube && d.width != d.height) {
         return @"cube with width != height";
     }
     if (line && d.height != 1) {
         return [NSString stringWithFormat:@"1D texture with height %lu", (unsigned long)d.height];
     }
-    const BOOL array = type == MTLTextureType2DArray || type == MTLTextureType1DArray;
-    if (d.arrayLength < 1 || d.arrayLength > kMaxArrayLength || (!array && d.arrayLength != 1)) {
+    const BOOL array = type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureTypeCubeArray ||
+                       type == MTLTextureType2DMultisampleArray;
+    if (d.arrayLength < 1 || d.arrayLength > kMaxArrayLength / (type == MTLTextureTypeCubeArray ? kCubeFaces : 1) || (!array && d.arrayLength != 1)) {
         return [NSString stringWithFormat:@"array length %lu", (unsigned long)d.arrayLength];
     }
     if (d.mipmapLevelCount < 1 || d.mipmapLevelCount > fullMipCount(d.width, d.height, d.depth)) {
@@ -731,6 +766,17 @@ static NSString *checkDescriptor(MTLTextureDescriptor *d, VVMetalVulkan *vulkan,
     }
     if (line && (d.usage & MTLTextureUsageRenderTarget) != 0) {
         return @"1D texture as a render target";  // 렌더 대상은 2D 뷰가 필요하다(WI-22.003 범위 밖)
+    }
+    if (format->compressed) {
+        if (!vulkan.features.textureCompressionBC) {
+            return [NSString stringWithFormat:@"pixel format %lu (the device has no BC support)", (unsigned long)d.pixelFormat];
+        }
+        if (volume || line) {
+            return [NSString stringWithFormat:@"compressed format with texture type %lu", (unsigned long)type];
+        }
+        if ((d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) {
+            return @"compressed texture as a render target or shader-write texture";
+        }
     }
     if (format->alphaOnly && (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) {
         return @"A8Unorm texture as a render target or shader-write texture";  // 알파가 R 채널에 쓰일 것이라 맞지 않음
@@ -764,6 +810,13 @@ static NSString *checkDescriptor(MTLTextureDescriptor *d, VVMetalVulkan *vulkan,
         *usage |= color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else if ((requested & MTLTextureUsageRenderTarget) != 0) {
         return [NSString stringWithFormat:@"format %d cannot be a render target", format->format];
+    }
+    if (multisampled) {
+        const VkImageCreateFlags flags = color ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+        if (([vulkan sampleCountsForFormat:format->format usage:*usage flags:flags] & d.sampleCount) == 0) {
+            return [NSString stringWithFormat:@"format %d with %lu samples", format->format, (unsigned long)d.sampleCount];
+        }
+        return nil;  // 셰이더 쓰기는 없다
     }
     if ((requested & MTLTextureUsageShaderWrite) != 0 || any) {
         if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0) {
@@ -822,11 +875,74 @@ static void registerSurfaceImage(NSString *key, VVMetalImage *image)
 
 static NSUInteger sliceCountOf(MTLTextureType type, NSUInteger arrayLength)
 {
-    return type == MTLTextureTypeCube ? kCubeFaces : (type == MTLTextureType2DArray || type == MTLTextureType1DArray ? arrayLength : 1);
+    if (type == MTLTextureTypeCubeArray) {
+        return kCubeFaces * arrayLength;
+    }
+    const BOOL array = type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureType2DMultisampleArray;
+    return type == MTLTextureTypeCube ? kCubeFaces : array ? arrayLength : 1;
+}
+
+// texture buffer(WI-30.006). 내용은 버퍼 메모리이고 셰이더는 texel buffer 뷰로 바로 읽고 쓴다(복사 없음).
++ (instancetype)texelBufferWithDevice:(id<MTLDevice>)device
+                           descriptor:(MTLTextureDescriptor *)d
+                               buffer:(VVMetalBuffer *)buffer
+                               offset:(NSUInteger)offset
+{
+    VVMetalVulkan *vulkan = [internalOf(device) vvVulkan];
+    VVMetalFormatInfo format;
+    NSString *reason = nil;
+    if (!VVMetalFormatLookup(d.pixelFormat, &format) || format.aspects != VK_IMAGE_ASPECT_COLOR_BIT || format.compressed ||
+        format.alphaOnly) {
+        reason = [NSString stringWithFormat:@"pixel format %lu", (unsigned long)d.pixelFormat];
+    } else if (d.width < 1 || d.width > kMaxTexelBufferWidth || d.height != 1 || d.depth != 1 || d.arrayLength != 1 || d.mipmapLevelCount != 1 ||
+               d.sampleCount != 1 || !storageModeSupported(d.storageMode) || (d.usage & MTLTextureUsageRenderTarget) != 0) {
+        reason = [NSString stringWithFormat:@"descriptor (%lux%lu, usage 0x%lx)", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.usage];
+    } else if (d.swizzle.red != MTLTextureSwizzleRed || d.swizzle.green != MTLTextureSwizzleGreen ||
+               d.swizzle.blue != MTLTextureSwizzleBlue || d.swizzle.alpha != MTLTextureSwizzleAlpha) {
+        reason = @"swizzle";  // VkBufferView에는 스위즐이 없다
+    } else {
+        const VkFormatFeatureFlags features = [vulkan bufferFeaturesForFormat:format.format];
+        const BOOL writes = (d.usage & MTLTextureUsageShaderWrite) != 0;
+        if ((features & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) == 0 ||
+            (writes && (features & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) == 0)) {
+            reason = [NSString stringWithFormat:@"format %d has no texel buffer support (features 0x%x)", format.format, features];
+        }
+    }
+    const NSUInteger length = reason == nil ? d.width * format.bytesPerPixel : 0;
+    const BOOL owned = buffer == nil;
+    if (reason == nil && owned) {
+        buffer = (VVMetalBuffer *)[device newBufferWithLength:length options:d.resourceOptions];
+        reason = buffer == nil ? @"buffer not created" : nil;
+    }
+    if (reason == nil && (offset % kTexelBufferAlignment != 0 || offset > buffer.length || length > buffer.length - offset)) {
+        reason = [NSString stringWithFormat:@"offset %lu does not fit (buffer %lu)", (unsigned long)offset, (unsigned long)buffer.length];
+    }
+    if (reason != nil) {
+        os_log_error(VVMetalLog(), "texture buffer not created: %{public}@", reason);
+        return nil;
+    }
+    VVMetalImage *image = [[VVMetalImage alloc] initWithDevice:device formatInfo:format];
+    [image useTexelBuffer:buffer offset:offset width:(uint32_t)d.width];
+    VVMetalTexture *texture = [[VVMetalTexture alloc] initWithDevice:device image:image];
+    texture->_ownsBuffer = owned;
+    texture->_pixelFormat = d.pixelFormat;
+    texture->_formatInfo = format;
+    texture->_textureType = MTLTextureTypeTextureBuffer;
+    texture->_width = d.width;
+    texture->_height = 1;
+    texture->_mipmapLevelCount = 1;
+    texture->_sliceCount = 1;
+    texture->_options = d.resourceOptions;
+    texture->_usage = d.usage;
+    texture->_allowGPUOptimizedContents = d.allowGPUOptimizedContents;
+    return texture;
 }
 
 + (instancetype)textureWithDevice:(id<MTLDevice>)device descriptor:(MTLTextureDescriptor *)descriptor
 {
+    if (descriptor.textureType == MTLTextureTypeTextureBuffer) {
+        return [self texelBufferWithDevice:device descriptor:descriptor buffer:nil offset:0];
+    }
     return [self textureWithDevice:device descriptor:descriptor iosurface:NULL plane:0];
 }
 
@@ -856,13 +972,14 @@ static NSUInteger sliceCountOf(MTLTextureType type, NSUInteger arrayLength)
     VVMetalImage *image = surfaceKey != nil ? sharedSurfaceImage(surfaceKey, format, usage) : nil;
     if (image == nil) {
         image = [[VVMetalImage alloc] initWithDevice:device formatInfo:format];
+        image.sampleCount = (uint32_t)descriptor.sampleCount;
         image.oneDimensional = descriptor.textureType == MTLTextureType1D || descriptor.textureType == MTLTextureType1DArray;
         if (![image createWithWidth:(uint32_t)descriptor.width
                              height:(uint32_t)descriptor.height
                               depth:(uint32_t)descriptor.depth
                           mipLevels:(uint32_t)descriptor.mipmapLevelCount
                         arrayLayers:(uint32_t)slices
-                               cube:descriptor.textureType == MTLTextureTypeCube
+                               cube:descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray
                               usage:usage]) {
             return nil;  // VVMetalImage의 dealloc이 만든 데까지 해제한다
         }
@@ -905,6 +1022,13 @@ static NSUInteger sliceCountOf(MTLTextureType type, NSUInteger arrayLength)
                            offset:(NSUInteger)offset
                       bytesPerRow:(NSUInteger)bytesPerRow
 {
+    if (descriptor.textureType == MTLTextureTypeTextureBuffer) {
+        if (![(id)buffer isKindOfClass:[VVMetalBuffer class]]) {
+            os_log_error(VVMetalLog(), "texture buffer not created: buffer from another device");
+            return nil;
+        }
+        return [self texelBufferWithDevice:device descriptor:descriptor buffer:(VVMetalBuffer *)buffer offset:offset];
+    }
     VVMetalVulkan *vulkan = [internalOf(device) vvVulkan];
     VVMetalFormatInfo format;
     VkImageUsageFlags usage = 0;
@@ -914,7 +1038,7 @@ static NSUInteger sliceCountOf(MTLTextureType type, NSUInteger arrayLength)
         if (![(id)buffer isKindOfClass:[VVMetalBuffer class]] || buffer.storageMode == MTLStorageModePrivate) {
             reason = @"buffer from another device or private storage";
         } else if (descriptor.textureType != MTLTextureType2D || descriptor.mipmapLevelCount != 1 ||
-                   format.aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+                   format.aspects != VK_IMAGE_ASPECT_COLOR_BIT || format.compressed) {
             reason = @"buffer texture must be a 2D color texture without mipmaps";
         } else if (offset % bpp != 0 || bytesPerRow % bpp != 0 || bytesPerRow < descriptor.width * bpp ||
                    offset > buffer.length ||
@@ -962,8 +1086,8 @@ static NSUInteger sliceCountOf(MTLTextureType type, NSUInteger arrayLength)
     if (d.textureType != MTLTextureType2D || d.mipmapLevelCount != 1) {
         return @"IOSurface texture must be 2D without mipmaps";
     }
-    if (format.aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
-        return @"IOSurface texture with a depth or stencil format";
+    if (format.aspects != VK_IMAGE_ASPECT_COLOR_BIT || format.compressed) {
+        return @"IOSurface texture with a depth, stencil or compressed format";
     }
     const size_t width = planes == 0 ? IOSurfaceGetWidth(iosurface) : IOSurfaceGetWidthOfPlane(iosurface, plane);
     const size_t height = planes == 0 ? IOSurfaceGetHeight(iosurface) : IOSurfaceGetHeightOfPlane(iosurface, plane);
@@ -1000,12 +1124,18 @@ static NSUInteger sliceCountOf(MTLTextureType type, NSUInteger arrayLength)
 - (void)dealloc
 {
     VVMetalVulkan *vulkan = [internalOf(_device) vvVulkan];
-    if (_views.count == 0 || vulkan.deviceLost) {
+    if (_heapSlot != 0) {
+        [vulkan.resourceHeap removeTexture:_heapSlot];
+    }
+    if ((_views.count == 0 && _texelView == VK_NULL_HANDLE) || vulkan.deviceLost) {
         return;  // 장치 손실 뒤에는 Vulkan을 부르지 않는다(VVMetalVulkan.deviceLost)
     }
     PFN_vkDestroyImageView destroy = (PFN_vkDestroyImageView)[vulkan deviceProcAddr:"vkDestroyImageView"];
     for (NSNumber *view in _views.allValues) {
         destroy(vulkan.device, (VkImageView)view.unsignedLongLongValue, NULL);
+    }
+    if (_texelView != VK_NULL_HANDLE) {
+        ((PFN_vkDestroyBufferView)[vulkan deviceProcAddr:"vkDestroyBufferView"])(vulkan.device, _texelView, NULL);
     }
 }
 
@@ -1043,8 +1173,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     }
     VVMetalVulkan *vulkan = [internalOf(_device) vvVulkan];
     PFN_vkCreateImageView create = (PFN_vkCreateImageView)[vulkan deviceProcAddr:"vkCreateImageView"];
-    if (create == NULL || vulkan.deviceLost) {
-        return VK_NULL_HANDLE;
+    if (create == NULL || vulkan.deviceLost || _image.image == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;  // texture buffer에는 이미지가 없다
     }
     const BOOL whole = kind != VVViewAttachment;
     VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1052,10 +1182,12 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
         viewType = whole && _textureType == MTLTextureType1DArray ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
     } else if (_textureType == MTLTextureType3D) {
         viewType = VK_IMAGE_VIEW_TYPE_3D;  // 표본·저장 뷰만(3D는 렌더 대상이 되지 않음)
-    } else if (whole && _textureType == MTLTextureType2DArray) {
+    } else if (whole && (_textureType == MTLTextureType2DArray || _textureType == MTLTextureType2DMultisampleArray)) {
         viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     } else if (whole && _textureType == MTLTextureTypeCube) {
         viewType = kind == VVViewStorage ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+    } else if (whole && _textureType == MTLTextureTypeCubeArray) {
+        viewType = kind == VVViewStorage ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
     }
     // 깊이+스텐실 형식을 셰이더가 읽을 때는 깊이 면만(Metal도 깊이 값을 읽는다)
     VkImageAspectFlags aspects = _formatInfo.aspects;
@@ -1100,6 +1232,43 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     if (existing != nil) {  // 다른 스레드가 먼저 만들었으면 그것을 쓴다
         ((PFN_vkDestroyImageView)[vulkan deviceProcAddr:"vkDestroyImageView"])(vulkan.device, view, NULL);
         return (VkImageView)existing.unsignedLongLongValue;
+    }
+    return view;
+}
+
+- (NSString *)mismatchWithBinding:(VVMetalShaderBinding)binding
+{
+    if (binding.texelBuffer != (_textureType == MTLTextureTypeTextureBuffer)) {
+        return binding.texelBuffer ? @"is not a texture buffer" : @"is a texture buffer but the shader expects an image";
+    }
+    if (!binding.texelBuffer && binding.multisampled != isMultisampleType(_textureType)) {
+        return binding.multisampled ? @"is not a multisample texture" : @"is a multisample texture but the shader expects one sample";
+    }
+    return nil;
+}
+
+- (VkBufferView)texelBufferView
+{
+    VVMetalVulkan *vulkan = [internalOf(_device) vvVulkan];
+    if (_textureType != MTLTextureTypeTextureBuffer || vulkan.deviceLost) {
+        return VK_NULL_HANDLE;
+    }
+    os_unfair_lock_lock(&_viewLock);
+    VkResult result = VK_SUCCESS;
+    if (_texelView == VK_NULL_HANDLE) {
+        const VkBufferViewCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = ((VVMetalBuffer *)_image.backingBuffer).vkBuffer,
+            .format = _formatInfo.format,
+            .offset = _image.backingOffset,
+            .range = _width * _formatInfo.bytesPerPixel,
+        };
+        result = ((PFN_vkCreateBufferView)[vulkan deviceProcAddr:"vkCreateBufferView"])(vulkan.device, &info, NULL, &_texelView);
+    }
+    const VkBufferView view = result == VK_SUCCESS ? _texelView : VK_NULL_HANDLE;
+    os_unfair_lock_unlock(&_viewLock);
+    if (result != VK_SUCCESS) {
+        os_log_error(VVMetalLog(), "texture: vkCreateBufferView %d", result);
     }
     return view;
 }
@@ -1171,6 +1340,13 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 - (BOOL)containsRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice
 {
     const MTLSize size = [self sizeOfLevel:level];
+    // 압축 형식은 블록 경계에서 시작하고, 크기도 블록의 배수이거나 그 level의 끝에 닿아야 한다(WI-30.006)
+    const NSUInteger side = VVMetalFormatBlockSide(_formatInfo);
+    if (region.origin.x % side != 0 || region.origin.y % side != 0 ||
+        (region.size.width % side != 0 && region.origin.x + region.size.width != size.width) ||
+        (region.size.height % side != 0 && region.origin.y + region.size.height != size.height)) {
+        return NO;
+    }
     return level < _mipmapLevelCount && slice < _sliceCount && region.size.depth >= 1 && region.origin.z <= size.depth &&
            region.size.depth <= size.depth - region.origin.z && region.origin.x <= size.width &&
            region.size.width <= size.width - region.origin.x && region.origin.y <= size.height &&
@@ -1179,6 +1355,11 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (BOOL)useInRecording:(VVMetalRecording *)recording write:(BOOL)write
 {
+    if (_textureType == MTLTextureTypeTextureBuffer) {
+        [recording retainObject:_image.backingBuffer];  // 내용이 버퍼 메모리라 올리기·되돌리기가 없다
+        [recording retainObject:self];
+        return YES;
+    }
     if (_image.copiedFromHost && ![recording useSurface:_image write:write]) {
         return NO;
     }
@@ -1193,7 +1374,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
            bytesPerRow:(NSUInteger)bytesPerRow
          bytesPerImage:(NSUInteger)bytesPerImage
 {
-    if (region.size.depth > 1 && bytesPerImage < bytesPerRow * region.size.height) {
+    if (region.size.depth > 1 && bytesPerImage < bytesPerRow * VVMetalFormatBlocks(_formatInfo, region.size.height)) {
         os_log_error(VVMetalLog(), "texture: %{public}s of %lu images with bytesPerImage %lu is ignored", what,
                      (unsigned long)region.size.depth, (unsigned long)bytesPerImage);
         return NO;
@@ -1206,7 +1387,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
         os_log_error(VVMetalLog(), "texture: %{public}s on a depth-stencil texture is not supported", what);
         return NO;
     }
-    if (![self containsRegion:region level:level slice:slice] || bytesPerRow < region.size.width * _formatInfo.bytesPerPixel) {
+    if (![self containsRegion:region level:level slice:slice] ||
+        bytesPerRow < VVMetalFormatBlocks(_formatInfo, region.size.width) * _formatInfo.bytesPerPixel) {
         os_log_error(VVMetalLog(), "texture: %{public}s out of range (level %lu slice %lu, %lu,%lu %lux%lu, row %lu) is ignored",
                      what, (unsigned long)level, (unsigned long)slice, (unsigned long)region.origin.x,
                      (unsigned long)region.origin.y, (unsigned long)region.size.width, (unsigned long)region.size.height,
@@ -1239,8 +1421,9 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     }
     id<VVMetalDeviceInternal> internal = internalOf(_device);
     VVMetalVulkan *vulkan = [internal vvVulkan];
-    const size_t rowBytes = region.size.width * _formatInfo.bytesPerPixel;
-    const size_t imageBytes = rowBytes * region.size.height;  // 임시 버퍼에서 3D 층 하나(빈틈 없음)
+    const size_t rowBytes = VVMetalFormatBlocks(_formatInfo, region.size.width) * _formatInfo.bytesPerPixel;
+    const NSUInteger rows = VVMetalFormatBlocks(_formatInfo, region.size.height);  // 압축 형식은 블록 줄(WI-30.006)
+    const size_t imageBytes = rowBytes * rows;  // 임시 버퍼에서 3D 층 하나(빈틈 없음)
     VVMetalStagingLease *lease = [[internal vvStagingPool] leaseWithLength:imageBytes * region.size.depth];
     VVMetalRecording *recording = [VVMetalRecording recordingWithVulkan:vulkan];
     if (lease == nil || recording == nil) {
@@ -1255,7 +1438,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     };
     if (toImage) {
         for (NSUInteger z = 0; z < region.size.depth; z++) {
-            for (NSUInteger y = 0; y < region.size.height; y++) {
+            for (NSUInteger y = 0; y < rows; y++) {
                 memcpy((uint8_t *)lease.contents + z * imageBytes + y * rowBytes,
                        (const uint8_t *)bytes + z * bytesPerImage + y * bytesPerRow, rowBytes);
             }
@@ -1276,7 +1459,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     }
     if (!toImage) {
         for (NSUInteger z = 0; z < region.size.depth; z++) {
-            for (NSUInteger y = 0; y < region.size.height; y++) {
+            for (NSUInteger y = 0; y < rows; y++) {
                 VVMetalStreamCopy((uint8_t *)bytes + z * bytesPerImage + y * bytesPerRow,
                                   (const uint8_t *)lease.contents + z * imageBytes + y * rowBytes, rowBytes);
             }
@@ -1302,7 +1485,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 {
     // 3D 영역이면 층 사이 간격은 줄 × 높이(bytesPerImage가 없는 메서드)
     [self replaceRegion:region mipmapLevel:level slice:0 withBytes:pixelBytes bytesPerRow:bytesPerRow
-          bytesPerImage:bytesPerRow * region.size.height];
+          bytesPerImage:bytesPerRow * VVMetalFormatBlocks(_formatInfo, region.size.height)];
 }
 
 - (void)getBytes:(void *)pixelBytes
@@ -1321,7 +1504,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
 {
-    [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerRow * region.size.height fromRegion:region
+    [self getBytes:pixelBytes bytesPerRow:bytesPerRow
+        bytesPerImage:bytesPerRow * VVMetalFormatBlocks(_formatInfo, region.size.height) fromRegion:region
        mipmapLevel:level slice:0];
 }
 
@@ -1345,7 +1529,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 }
 
 // 뷰 규칙(Metal 문서의 텍스처 뷰 호환 표를 좁힌 것): 같은 텍셀 크기의 색 형식끼리, 깊이·스텐실은 같은 형식만.
-// 종류는 2D·2D 배열·큐브 사이(큐브는 slice 6개이고 이미지가 큐브 호환일 때), 3D는 3D끼리만(WI-19.001).
+// 종류는 2D·2D 배열·큐브·큐브 배열 사이(큐브는 slice 6개, 큐브 배열은 6의 배수이고 이미지가 큐브 호환일 때), 3D는 3D끼리만(WI-19.001).
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
                                     textureType:(MTLTextureType)textureType
                                          levels:(NSRange)levelRange
@@ -1354,9 +1538,13 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 {
     VVMetalFormatInfo format;
     NSString *reason = nil;
-    if (!VVMetalFormatLookup(pixelFormat, &format)) {
+    const VVMetalVulkanFeatures vulkanFeatures = [internalOf(_device) vvVulkan].features;
+    if (_textureType == MTLTextureTypeTextureBuffer) {
+        reason = @"view of a texture buffer";
+    } else if (!VVMetalFormatLookup(pixelFormat, &format)) {
         reason = [NSString stringWithFormat:@"pixel format %lu", (unsigned long)pixelFormat];
     } else if (format.bytesPerPixel != _formatInfo.bytesPerPixel || format.aspects != _formatInfo.aspects ||
+               !VVMetalFormatSameBlockClass(format, _formatInfo) ||
                (format.aspects != VK_IMAGE_ASPECT_COLOR_BIT && format.format != _formatInfo.format)) {
         reason = [NSString stringWithFormat:@"format %lu is not compatible with %lu", (unsigned long)pixelFormat,
                                             (unsigned long)_pixelFormat];
@@ -1364,6 +1552,10 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
                levelRange.length > _mipmapLevelCount - levelRange.location || sliceRange.length == 0 ||
                sliceRange.location >= _sliceCount || sliceRange.length > _sliceCount - sliceRange.location) {
         reason = @"levels or slices out of range";
+    } else if (isMultisampleType(textureType) != isMultisampleType(_textureType)) {
+        reason = @"multisample texture views must stay multisample";
+    } else if (isMultisampleType(textureType)) {
+        reason = textureType == MTLTextureType2DMultisample && sliceRange.length != 1 ? @"2D multisample view with more than one slice" : nil;
     } else if ((textureType == MTLTextureType3D) != (_textureType == MTLTextureType3D)) {
         reason = @"3D texture views must stay 3D";  // 2D·3D 사이 뷰는 Vulkan 2D_ARRAY_COMPATIBLE가 필요(만들지 않음)
     } else if (textureType == MTLTextureType3D) {
@@ -1376,6 +1568,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
     } else if (textureType == MTLTextureType2D ? sliceRange.length != 1
                : textureType == MTLTextureTypeCube
                    ? sliceRange.length != kCubeFaces || !_image.cubeCompatible
+               : textureType == MTLTextureTypeCubeArray
+                   ? sliceRange.length % kCubeFaces != 0 || !_image.cubeCompatible || !vulkanFeatures.imageCubeArray
                    : textureType != MTLTextureType2DArray) {
         reason = [NSString stringWithFormat:@"texture type %lu with %lu slices", (unsigned long)textureType,
                                             (unsigned long)sliceRange.length];
@@ -1473,7 +1667,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (id<MTLBuffer>)buffer
 {
-    return _image.backingBuffer;
+    return _ownsBuffer ? nil : _image.backingBuffer;
 }
 
 - (NSUInteger)bufferOffset
@@ -1528,12 +1722,18 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (NSUInteger)sampleCount
 {
-    return 1;
+    return MAX(_image.sampleCount, 1u);
 }
 
 - (NSUInteger)arrayLength
 {
-    return _textureType == MTLTextureType2DArray || _textureType == MTLTextureType1DArray ? _sliceCount : 1;
+    if (_textureType == MTLTextureTypeCubeArray) {
+        return _sliceCount / kCubeFaces;
+    }
+    return _textureType == MTLTextureType2DArray || _textureType == MTLTextureType1DArray ||
+                   _textureType == MTLTextureType2DMultisampleArray
+               ? _sliceCount
+               : 1;
 }
 
 - (MTLTextureUsage)usage
@@ -1567,9 +1767,39 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 }
 
 // 인자 버퍼·간접 명령은 지원하지 않아(METAL-DESIGN §5.4) 이 객체를 구별하는 값만 준다.
+// argument buffer 자리에 넣는 번호(WI-30.010). 처음 물을 때 배열에 넣고, 해제될 때 뺀다. 넣지 못하면 0(빈 자리).
 - (MTLResourceID)gpuResourceID
 {
-    return (MTLResourceID){._impl = (uint64_t)(uintptr_t)self};
+    VVMetalResourceHeap *heap = [internalOf(_device) vvVulkan].resourceHeap;
+    os_unfair_lock_lock(&_viewLock);
+    uint32_t slot = _heapSlot;
+    os_unfair_lock_unlock(&_viewLock);
+    if (heap == nil || slot != 0) {
+        return (MTLResourceID){._impl = slot};
+    }
+    if (_textureType == MTLTextureTypeTextureBuffer) {
+        const VkBufferView view = [self texelBufferView];
+        slot = view != VK_NULL_HANDLE ? [heap addTexelBuffer:view storage:(_usage & MTLTextureUsageShaderWrite) != 0] : VVMetalHeapNoSlot;
+    } else {
+        const VkImageUsageFlags usage = _image.imageUsage;
+        const VkImageView sampled = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 ? [self sampledView] : VK_NULL_HANDLE;
+        const VkImageView storage = (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ? [self storageView] : VK_NULL_HANDLE;
+        slot = [heap addImage:sampled storage:storage];
+    }
+    if (slot == VVMetalHeapNoSlot) {
+        return (MTLResourceID){._impl = 0};
+    }
+    os_unfair_lock_lock(&_viewLock);
+    const uint32_t existing = _heapSlot;
+    if (existing == 0) {
+        _heapSlot = slot;
+    }
+    os_unfair_lock_unlock(&_viewLock);
+    if (existing != 0) {  // 다른 스레드가 먼저 넣었다
+        [heap removeTexture:slot];
+        slot = existing;
+    }
+    return (MTLResourceID){._impl = slot};
 }
 
 #pragma mark MTLTextureSPI (런타임 메타데이터, WI-15.003)
@@ -1612,7 +1842,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (unsigned long long)numFaces
 {
-    return _textureType == MTLTextureTypeCube ? kCubeFaces : 1;
+    return _textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray ? kCubeFaces : 1;
 }
 
 - (unsigned long long)rotation

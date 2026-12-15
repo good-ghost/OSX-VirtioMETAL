@@ -13,7 +13,44 @@ typedef struct {
     vvair2spv_binding_kind kind;
     uint32_t index;  // [[buffer/texture/sampler(n)]]의 n
     BOOL needsNormalizedCoordinates;  // 샘플러: 픽셀 좌표 샘플러를 묶으면 거절한다(WI-29.010b)
+    BOOL texelBuffer;   // 텍스처: texture_buffer라 texel buffer로 묶는다(WI-30.006)
+    BOOL multisampled;  // 텍스처: 다중 표본 텍스처를 받는다(WI-30.007)
 } VVMetalShaderBinding;
+
+// 동적 상태로 바꿀 수 없어 변형을 만드는 래스터 설정(WI-30.006): 선으로 채우기, 깊이 clamp
+typedef struct {
+    BOOL lines;
+    BOOL depthClamp;
+} VVMetalRasterMode;
+
+// 변환 결과의 텍스처·버퍼·샘플러 binding → descriptor 종류(렌더·compute 공용)
+static inline VkDescriptorType VVMetalDescriptorType(const vvair2spv_binding *binding)
+{
+    const BOOL texelBuffer = binding->dimension == 5;
+    switch (binding->kind) {
+    case VVAIR2SPV_BINDING_BUFFER:
+        return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    case VVAIR2SPV_BINDING_SAMPLED_IMAGE:
+        return texelBuffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    case VVAIR2SPV_BINDING_STORAGE_IMAGE:
+        return texelBuffer ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    case VVAIR2SPV_BINDING_SAMPLER:
+    case VVAIR2SPV_BINDING_CONSTANT_SAMPLER:
+        break;
+    }
+    return VK_DESCRIPTOR_TYPE_SAMPLER;
+}
+
+static inline VVMetalShaderBinding VVMetalShaderBindingOf(const vvair2spv_binding *b)
+{
+    const BOOL image = b->kind == VVAIR2SPV_BINDING_SAMPLED_IMAGE || b->kind == VVAIR2SPV_BINDING_STORAGE_IMAGE;
+    return (VVMetalShaderBinding){.binding = b->binding,
+                                  .kind = b->kind,
+                                  .index = b->index,
+                                  .needsNormalizedCoordinates = b->requires_normalized_coordinates != 0,
+                                  .texelBuffer = image && b->dimension == 5,
+                                  .multisampled = image && b->multisampled != 0};
+}
 
 enum { VVMetalStageVertex = 0, VVMetalStageFragment = 1, VVMetalStageCount = 2, VVMetalMaxVertexBuffers = 31,
        VVMetalMaxColorAttachments = 8 };
@@ -42,11 +79,13 @@ enum { VVMetalStageVertex = 0, VVMetalStageFragment = 1, VVMetalStageCount = 2, 
 @property(nonatomic, readonly) uint32_t colorAttachmentCount;
 @property(nonatomic, readonly) BOOL hasDepth;
 @property(nonatomic, readonly) BOOL hasStencil;
+@property(nonatomic, readonly) BOOL usesResourceHeap;     // set 2에 VVMetalResourceHeap을 묶어야 한다(WI-30.010)
+@property(nonatomic, readonly) uint32_t sampleCount;  // 래스터 표본 수(WI-30.007)
 
 // 그리기 토폴로지 묶음(POINT_LIST·LINE_LIST·TRIANGLE_LIST)에 맞는 VkPipeline. 묶음을 지정하지 않은 파이프라인은 처음 쓰는
 // 묶음의 변형을 그때 만들어 둔다(Vulkan 동적 토폴로지는 같은 묶음 안에서만 바뀜). 지정한 묶음과 다르거나 만들지 못하면
-// VK_NULL_HANDLE과 *reason.
-- (VkPipeline)pipelineForTopologyClass:(VkPrimitiveTopology)topologyClass reason:(NSString *_Nullable *_Nonnull)reason;
+// VK_NULL_HANDLE과 *reason. raster가 기본값이 아니면 그 설정의 변형도 같은 방법으로 만든다.
+- (VkPipeline)pipelineForTopologyClass:(VkPrimitiveTopology)topologyClass raster:(VVMetalRasterMode)raster reason:(NSString *_Nullable *_Nonnull)reason;
 - (VkDescriptorSetLayout)setLayoutForStage:(int)stage;
 // 정점·조각 함수의 인자 정보(WI-29.010). 부를 때마다 새 객체를 준다.
 - (MTLRenderPipelineReflection *)reflection;

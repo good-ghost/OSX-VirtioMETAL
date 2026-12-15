@@ -235,7 +235,7 @@ scripts/host/vv-new-build.sh --app --linux-run "distrobox enter <container> --" 
 | Output | Meaning | What to do |
 | ------ | ------- | ---------- |
 | `확인할 것: _limits 배치` (to review: `_limits` layout) | The limits structure of `_MTLDevice` differs from the base. Normal on 13 (`22H730`) | On a new build, check that `bundle/src/VVMetalLimits.m` accepts the layout |
-| `확인할 것: … 필수 메서드` (to review: required methods) | Protocols the bundle's objects follow have more required methods. Normal on 26 (`25G342`) | Compare the names in `iface-compare.txt` with the bundle sources |
+| `확인할 것: … 필수 메서드` (to review: required methods) | Protocols the bundle's objects follow have more required methods. Normal on 26 (`25G342`, `25G429`) | Compare the names in `iface-compare.txt` with the bundle sources |
 | `다름: 함수 객체에 bitcodeData가 없음`, `다름: _MTLDevice가 구현하지 않은 …` (differs: `bitcodeData` missing, device methods not implemented) | An interface the bundle relies on is missing | Do not add the build to the supported list before the bundle is fixed |
 | `다름: 변환 또는 spirv-val 실패` (differs: conversion or spirv-val failed) | The AIR of that build's compiler has another form (as in MA-123, 124) | Read the reasons in `convert.txt` and fix the converter |
 | `다름: <test name>` (differs) | A regression result is not the one in `tests/metal/regress-baseline.txt` | Look at `logs/<test name>.txt` |
@@ -247,3 +247,13 @@ For **a new build that is not on the list**:
 3. Run step 3 again with `--assume-build 24H241`. Only the debug bundle follows this value, and only in the test processes.
 4. If nothing differs, and with the user's confirmation, change `VV_METAL_BUILDS` in `scripts/macos-target.sh` together with the places listed at the top of that file (the build scripts check that they match). Run step 3 with the release bundle and without `--assume-build`, and check for exit code 0.
 5. Allow WindowServer compositing (`VV_METAL_WS_BUILDS`) only for builds that pass the separate switch-on test (last paragraph of §4 above, REQUIREMENT Q-30).
+
+### 4.2 Measuring the rate of the restart hang (WI-30.001)
+
+Counts the restart hang that sometimes happens on 26 and 14 (MA-144, 145) and saves the registers and the stack at that moment. Run it on the host; the VM needs ssh key login and sudo without a password. Start the VM with the QEMU option `-monitor unix:<socket>,server,nowait`, and add `-snapshot` to leave the disk unchanged.
+
+```bash
+scripts/host/vv-restart-soak.py --monitor <socket> --count 30 --label <configuration> <user>@<vm-address>
+```
+
+Results are in `build/restart-soak/` (`results.tsv`, `summary.txt`, and `NNN-analysis.txt` for each hang). 30 restarts take 35 to 40 minutes. The tool resets a hung VM and continues. Exit codes: 0 all normal, 1 hangs found, 2 wrong usage or no access.
