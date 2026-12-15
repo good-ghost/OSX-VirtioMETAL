@@ -1157,6 +1157,7 @@ This phase handles what remains after v0.15.0 in four branches (user choice 2026
   - [X] All regressions have 0 failures; on every allowed build the switch shows no panics, WindowServer crashes, boot logo defects or unsubmitted command buffers; performance is no worse than v0.15.0; and the end state is M7 on each VM (AC-19, AC-21, AC-22, NFR-025, NFR-026) — 2026-12-15. MA-152
 - WI-30.016
   - [X] Regressions pass with the 0.16.0 build, `main` and `v0.16.0` are in the development and public repositories, and the public release follows the Q-39 decision (REQ-124) — 2026-12-15: kext and helper kext `Info.plist` 0.16.0 (bundle, settings pane, package and distribution follow). README and SECURITY (ko/en) version and the P30 row. 184 unit tests, converter kernels 91 and render 28, regressions on six builds after installing 0.16.0 with 0 failures. `main` merge and `v0.16.0` tag, public repository copy, tag and a notes-only GitHub release (user: "전부 진행")
+  - Publication record (2026-12-15): public copy commit `26d39d4` on the public repository `main` (108 files changed, privacy check and 0 broken links, no binaries) and the annotated tag `v0.16.0`. GitHub release `OSX-VirtioMETAL 0.16.0` published with notes only (Korean/English, no binaries, Latest)
 
 ## 5. Requirements traceability
 

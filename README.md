@@ -92,6 +92,10 @@ scripts/test.sh
 - MIT 라이선스에 따라 **보증 없이** 제공됩니다. 사용에 따른 책임은 사용자에게 있습니다.
 - 보안 문제는 공개 이슈가 아니라 [SECURITY.md](SECURITY.md)의 방법으로 알려 주세요.
 
+## 관련 프로젝트
+
+[VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA)는 이 프로젝트의 바탕이 된 virtio-gpu **2D 프레임버퍼 드라이버**입니다(Metal 없음). 이 프로젝트에서 만든 2D 개선(부팅 화면, macOS 13·14·26 지원, 설정 패널, 창 크기 에이전트 이름)을 VirtioVGA 0.9.4로 옮겼고, VirtioVGA는 설치 패키지(바이너리)를 GitHub 릴리스로 배포합니다. 두 프로젝트는 같은 kext 이름(`VirtioVGA.kext`)을 쓰므로 한 VM에는 하나만 설치합니다. Metal이 필요 없으면 VirtioVGA를 쓰세요.
+
 ## 상표
 
 Apple, macOS, Metal, Mac은 미국과 다른 나라에서 등록된 Apple Inc.의 상표입니다. Vulkan과 SPIR-V는 Khronos Group Inc.의 (등록) 상표입니다. 이 프로젝트는 Apple Inc. 또는 Khronos Group과 관계가 없고, 그들이 승인하거나 후원하지 않습니다. 상표는 호환 대상을 가리키는 데에만 씁니다.

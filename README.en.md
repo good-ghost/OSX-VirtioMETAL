@@ -92,6 +92,10 @@ The public repository does not include the Apple private interface analysis reco
 - It is provided **without warranty** under the MIT license. You use it at your own risk.
 - Please report security problems as described in [SECURITY.en.md](SECURITY.en.md), not in public issues.
 
+## Related project
+
+[VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA) is the virtio-gpu **2D framebuffer driver** this project is based on (no Metal). The 2D improvements made here (boot screen, support for macOS 13, 14 and 26, the settings pane, the window-resize agent name) were brought into VirtioVGA 0.9.4, and VirtioVGA distributes its installer package (binaries) through GitHub releases. Both projects use the same kext name (`VirtioVGA.kext`), so install only one of them in a VM. Use VirtioVGA if you do not need Metal.
+
 ## Trademarks
 
 Apple, macOS, Metal and Mac are trademarks of Apple Inc., registered in the U.S. and other countries. Vulkan and SPIR-V are (registered) trademarks of the Khronos Group Inc. This project is not affiliated with, endorsed by or sponsored by Apple Inc. or the Khronos Group. The marks are used only to identify compatibility targets.
