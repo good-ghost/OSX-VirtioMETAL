@@ -111,7 +111,7 @@ The script does the following.
 1. Finds and mounts the EFI partition that contains `EFI/OC/config.plist`, shows the path it found, and asks whether to continue. If it cannot find it, specify the device, for example `--efi disk0s1`.
 2. Backs up `config.plist` to `config.plist.bak-<time>-virtiovga`.
 3. Copies the helper kext `VirtioVGANdrvBlocker.kext` to `EFI/OC/Kexts` and adds an entry to `Kernel > Add`. This kext keeps the existing display driver (IONDRV) from attaching to the virtio GPU early in boot.
-4. Sets `csr-active-config` to `0x201` (`01020000`, only Kext Signing disabled). This is needed to load the unsigned main driver from the auxiliary kernel collection.
+4. Sets `csr-active-config` to `0x201` (`01020000`, only Kext Signing disabled). This is needed to load the unsigned main driver from the auxiliary kernel collection. If it is already 0x203 (a test VM using the Metal bundle) it is left as is (from 0.16.1; through 0.16.0 it was overwritten with 0x201, which blocked bundle installs).
 
 To see only what would change, run it with `--dry-run`. When it finishes, the last line of the output shows the command to revert. Write down the backup file name.
 

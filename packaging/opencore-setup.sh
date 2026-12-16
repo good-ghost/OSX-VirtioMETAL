@@ -5,7 +5,7 @@
 #   1. OpenCore가 있는 EFI 파티션을 찾아 마운트합니다 (EFI/OC/config.plist가 있는 첫 EFI, 또는 --efi로 지정).
 #   2. 보조 kext VirtioVGANdrvBlocker.kext를 EFI/OC/Kexts에 복사합니다. 예전 이름(VirtioVideoNdrvBlocker.kext)은 지웁니다.
 #   3. config.plist의 Kernel > Add에 VirtioVGANdrvBlocker 항목을 넣고, 예전 VirtioVideo* 항목은 지웁니다.
-#   4. csr-active-config를 0x201(01020000, Kext Signing만 해제)로 두고, NVRAM > Delete에 넣어 부팅 때 적용되게 합니다.
+#   4. csr-active-config를 0x201(01020000, Kext Signing만 해제)로 두고(이미 0x203이면 그대로), NVRAM > Delete에 넣어 부팅 때 적용되게 합니다.
 #
 # 새 VM(WI-28.002): pkg를 설치할 때 SIP가 켜져 있으면 본 kext를 등록하지 못하고 "등록 대기" 표시 파일이 남습니다.
 #   첫 실행: SIP 0x201은 넣되 보조 kext는 꺼진 채로 넣습니다(본 kext 없이 IONDRV를 막으면 부팅 화면이 멈춘 채 남음, MA-116).
@@ -23,6 +23,7 @@ readonly OLD_HELPER_NAME=VirtioVideoNdrvBlocker
 readonly HELPER_SRC="$SUPPORT_DIR/${HELPER_NAME}.kext"
 readonly NVRAM_GUID=7C436110-AB2A-4BBB-A880-FE41995C9F82
 readonly CSR_VALUE_BASE64=AQIAAA==   # 01020000 = 0x201 (little endian)
+readonly CSR_KEEP_BASE64=AwIAAA==    # 03020000 = 0x203: Metal 번들 시험용 VM의 값. 이 값이면 낮추지 않습니다
 readonly MIN_KERNEL=22.0.0           # macOS 13. scripts/macos-target.sh의 VV_KERNEL_MIN과 같아야 함(build-pkg.sh가 검사)
 readonly KEXT=/Library/Extensions/VirtioVGA.kext
 readonly PENDING_MARKER="/Library/Application Support/VirtioVGA/kext-registration-pending"   # postinstall과 같은 이름
@@ -180,7 +181,12 @@ if (( ! has_new )); then
 fi
 
 # 4. csr-active-config 0x201. PlistBuddy로 data를 넣으면 ASCII 문자열이 되므로 plutil을 씁니다.
-if /usr/libexec/PlistBuddy -c "Print :NVRAM:Add:${NVRAM_GUID}:csr-active-config" "$config" >/dev/null 2>&1; then
+# Metal 번들을 쓰는 시험용 VM은 0x203(파일 시스템 보호도 해제, Q-18)이어야 번들을 설치·교체하고 합성을 켤 수 있습니다.
+# 이미 0x203이면 그대로 둡니다. 예전에는 0x201로 덮어써서, 보조 kext만 바꾸려고 실행해도 번들 설치가 막혔습니다(WI-31.001b).
+current_csr=$(plutil -extract "NVRAM.Add.${NVRAM_GUID}.csr-active-config" raw -o - "$config" 2>/dev/null || true)
+if [[ $current_csr == "$CSR_KEEP_BASE64" ]]; then
+    print "csr-active-config가 0x203(시험용 VM)이므로 그대로 둡니다"
+elif [[ -n $current_csr ]]; then
     run plutil -replace "NVRAM.Add.${NVRAM_GUID}.csr-active-config" -data "$CSR_VALUE_BASE64" "$config"
 else
     run plutil -insert "NVRAM.Add.${NVRAM_GUID}.csr-active-config" -data "$CSR_VALUE_BASE64" "$config"

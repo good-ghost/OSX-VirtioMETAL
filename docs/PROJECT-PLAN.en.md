@@ -52,7 +52,10 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P28   | Supported build expansion and install and screen defect fixes | 13 | 18.5 | 343.5 | **v0.14.0**: support for four builds (13, 14, 15, 26; Q-31 if blocked), fixes for the boot screen hold and the pkg install on a new VM, fewer unsubmitted command buffers with the switch on, per-build regressions, then `main` merge and `v0.14.0` — done (2026-12-12, `v0.14.0`, no binary release) |
 | P29   | Wider switch, mapping failures and performance, allowed-app compatibility, remaining defects | 19 | 27.5 | 371.0 | **v0.15.0**: per-build switch-on tests to open compositing on 13, 14 and 26 (Q-32), mapping failures and screen processing time with the switch on (Q-33), allowed-app compatibility (`supportsFamily:`, reflection, non-uniform threadgroups, Q-34), the disappearing 1:1 mode, the 13/14 default device, S3 on 26 and a script for adding builds, then `main` merge and `v0.15.0` — done (2026-12-14, `v0.15.0`, no binary release) |
 | P30   | More Metal features for apps, shutdown hang, GPU job latency, installation and maintenance | 16 | 24.5 | 395.5 | **v0.16.0**: restart hang rate and VM configuration comparison (Q-35), QEMU 11 comparison (Q-36) and lower completion latency, BC textures, cube arrays, MSAA, occlusion queries and argument buffers (Q-37), uninstall and settings pane check, new macOS builds (Q-38), distribution decision (Q-39), then `main` merge and `v0.16.0` — done (2026-12-15, `v0.16.0`, no binary release. The QEMU 11 comparison WI-30.003 is deferred) |
-| Total |                      | 240   | 395.5   |       |                                            |
+| P31   | Allowing WindowServer compositing on 26 | 7 | 9.5 | 405.0 | **v0.16.1**: planned (user instruction 2026-12-15, order C→B→D) |
+| P32   | More Metal features for apps | 9 | 15.0 | 420.0 | **v0.16.2**: planned (user instruction 2026-12-15, order C→B→D) |
+| P33   | Transparency effects (Dock blur, menu bar) revisited | 5 | 9.0 | 429.0 | **v0.30.0**: planned (user instruction 2026-12-15, order C→B→D) |
+| Total |                      | 261   | 429.0   |       |                                            |
 
 ## 3. Working rules
 
@@ -1110,7 +1113,7 @@ This phase handles what remains after v0.15.0 in four branches (user choice 2026
 | ------ | --------- | --------------------------------------------------- | ------- |
 | [X]    | WI-30.001 | Shutdown hang: reproduction tool and baseline rate | 1 |
 | [X]    | WI-30.002 | Hang by configuration and response (Q-35) | 1.5 |
-| [ ]    | WI-30.003 | Trial run on QEMU 11 and completion latency (Q-36) | 1.5 |
+| [-]    | WI-30.003 | ~~Trial run on QEMU 11 and completion latency (Q-36)~~ (cancelled) | 1.5 |
 | [X]    | WI-30.004 | Reduce completion latency | 2 |
 | [X]    | WI-30.005 | App features: baseline tests and design (Q-37) | 1 |
 | [X]    | WI-30.006 | Compressed textures, cube arrays, texture buffers, depth clamp, line fill | 2.5 |
@@ -1130,7 +1133,7 @@ This phase handles what remains after v0.15.0 in four branches (user choice 2026
 - WI-30.002
   - [X] Each configuration has its restart and hang counts, the response (guidance for changing the configuration, or keeping the known limitation) is decided in Q-35, and INSTALL reflects it (REQ-134) — 2026-12-15
 - WI-30.003
-  - [ ] METAL-ANALYSIS has completion latency, unmap time and regression results for both versions, and Q-36 decides whether to move the host to the newer QEMU (REQ-135, R-30)
+  - [-] ~~METAL-ANALYSIS has completion latency, unmap time and regression results for both versions, and Q-36 decides whether to move the host to the newer QEMU (REQ-135, R-30)~~ — 2026-12-15 cancelled (user decision Q-36 C: QEMU 11 and backports packages are not used; the distribution QEMU that virt-manager uses is the default)
 - WI-30.004
   - [X] Round-trip times of a single dispatch before and after are recorded on four builds, they are lower than v0.15.0 on 13 and 14, idle kernel_task CPU does not rise by more than 0.5 points over v0.15.0, and regressions have 0 failures (REQ-135, NFR-004, NFR-026) — 2026-12-15
 - WI-30.005
@@ -1158,6 +1161,106 @@ This phase handles what remains after v0.15.0 in four branches (user choice 2026
 - WI-30.016
   - [X] Regressions pass with the 0.16.0 build, `main` and `v0.16.0` are in the development and public repositories, and the public release follows the Q-39 decision (REQ-124) — 2026-12-15: kext and helper kext `Info.plist` 0.16.0 (bundle, settings pane, package and distribution follow). README and SECURITY (ko/en) version and the P30 row. 184 unit tests, converter kernels 91 and render 28, regressions on six builds after installing 0.16.0 with 0 failures. `main` merge and `v0.16.0` tag, public repository copy, tag and a notes-only GitHub release (user: "전부 진행")
   - Publication record (2026-12-15): public copy commit `26d39d4` on the public repository `main` (108 files changed, privacy check and 0 broken links, no binaries) and the annotated tag `v0.16.0`. GitHub release `OSX-VirtioMETAL 0.16.0` published with notes only (Korean/English, no binaries, Latest)
+
+### P31. Allowing WindowServer compositing on 26
+
+On macOS 26 (26.7.3, 26.7.4), turning WindowServer compositing on makes WindowServer crash inside macOS's software compositing code (MA-142, 151). This phase measures how often it reproduces, narrows the difference between the compositing paths on 15 and 26 by observation, and tries ways to avoid it from the driver side. The result decides whether 26 joins the builds allowed for compositing (Q-40). Apple code is not patched or decompiled (NFR-020). Details are in phases/PHASE-PLAN-31.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [X]    | WI-31.001 | Reproduction tool and baseline rate | 1.5 |
+| [X]    | WI-31.001b | Keep opencore-setup.sh from lowering SIP 0x203 on test VMs | 0.5 |
+| [X]    | WI-31.002 | Comparing the compositing paths on 15 and 26 | 2 |
+| [X]    | WI-31.003 | Driver-side mitigation experiments | 2.5 |
+| [X]    | WI-31.004 | Decision on allowing 26 and applying it (Q-40) | 1 |
+| [X]    | WI-31.005 | Integrated retest and documentation | 1.5 |
+| [ ]    | WI-31.006 | Release 0.16.1 | 0.5 |
+
+- WI-31.001
+  - [X] A tool runs `wslayers` items, the full run, login and mode switches a set number of times and counts crashes as "M of N", and METAL-ANALYSIS has the baseline rates for 26.7.4 (on), 26.7.4 (off) and 15.8.4 (on) with a summary of where the crash reports point (REQ-138, NFR-020, NFR-022, NFR-025) — 2026-12-16. MA-153: 26.7.4 on 1 of 74 and 1 of 286 (both the first window after login; reading corrected in MA-155), 26.7.4 off and 15.8.4 on 0 of 74 each
+- WI-31.001b
+  - [X] `opencore-setup.sh` keeps `csr-active-config` when the config has 0x203 and sets 0x201 when it has 0x201, another value or none. The four cases were checked on a `-snapshot` 15.8.4 boot (REQ-138, NFR-022) — 2026-12-16. MA-154: 0x203→0x203, 0x201, 0x000 and missing→0x201
+- WI-31.002
+  - [X] METAL-ANALYSIS has the observed differences in the compositing path that 15 and 26 use for the same scenes (Metal vs software compositing, intermediate surfaces, bundle call records, WindowServer logs) and candidate crash conditions, split into confirmed and not confirmed (NFR-020) (REQ-138, NFR-020, NFR-022, NFR-025) — 2026-12-16. MA-160: both 15 and 26 use the Metal compositor, only 15 rejects with `Unsupported sw composite destination` (2 thousand to 209 thousand lines per boot), 26 has no rejection and hits the transient surface assertion. The trigger is menu bar elements at login (MA-158, 159). A side-by-side comparison of the bundle call records was not done
+  - Progress 2026-12-16: MA-155 (the trigger is the boot-time loginwindow lock screen timeout and transition windows; fixing the purgeable-state answers had no effect). MA-156: it crashes 0.6 s after the delayed login items (menu bar items) even without the lock screen (3 of 3), and 15.8.4 had 0 of 3 under the same lock condition (`autoLoginUserScreenLocked`). Relaunching the menu bar processes later crashed 0 of 10. MA-157: with load on all 4 CPUs after the boot window, 59 minutes idle plus relaunches and windows crashed 0 of 21 (load hypothesis removed). MA-158: with login delayed to 5 minutes after boot, the login window crashed 0 of 3 in 300 s and the session crashed 3 of 3, 7–8 s after login. The condition is the login session start, not time since boot. MA-159: with the 7 menu bar agents off it crashed 0 of 4, and with only some off it mostly crashed (the amount of menu bar elements, not one process). A video wallpaper is not required. 15.8.4 uses the default wallpaper, so the 15 vs 26 comparison still differs in the wallpaper condition. Remaining: a comparison with 15.8.4 set to a video wallpaper
+- WI-31.003
+  - [X] For each candidate from WI-31.002, the crash rate of a debug-bundle experiment that changes responses or surface handling is recorded next to the baseline; a change that removes the crash is in the release bundle with 0 regression failures, or, if none does, that fact and the tested range are recorded (REQ-138, NFR-020, NFR-022, NFR-025) — 2026-12-16. MA-161: the bundle calls before the crash are a menu bar surface draw → `commit` → `waitUntilScheduled`. E1 (immediate Scheduled) crashed 2 of 2, and the purgeable and aliasing fix (MA-155) had no effect either. No driver-side mitigation (user decision), no change to the release bundle. Extra MA-162: with the guest CPU changed to Cascade Lake (AVX-512) it still crashed 3 of 3
+- WI-31.004
+  - [X] Q-40 is decided with its date; if allowed, the 26 builds that passed the switch-on test (boot logo, login, 20 mode switches, 3 sleeps, repeated full `wslayers`) are in the four list places, and if not, the limitation text in INSTALL and METAL matches the result (REQ-138, NFR-020, NFR-022, NFR-025) — 2026-12-16. Q-40 C (user decision, REQUIREMENT v4.32): 26 is not allowed. The constraint text in INSTALL and METAL (ko/en) now reflects MA-158 and 161. The four allowed-build lists are unchanged
+- WI-31.005
+  - [X] Full regressions on all supported builds have 0 failures, every build allowed for compositing shows no panic, WindowServer crash or unsubmitted command buffer with it on, and README, METAL and INSTALL (ko/en) match the results (REQ-138, NFR-020, NFR-022, NFR-025) — 2026-12-16. MA-163: 0 regression failures on five builds (13, 14, 15.8.3, 15.8.4, 26.7.4); no panic, WindowServer crash, boot logo defect or unsubmitted command on the four compositing builds; 0 broken links in the public export. 26.7.3 was not retested because its image was merged up to 26.7.4. The README row for P31 is added in WI-31.006
+- WI-31.006
+  - [ ] Regressions pass with the 0.16.1 build, `main` and `v0.16.1` exist in the development and public repositories, and the public release follows the Q-39 decision (REQ-138, NFR-020, NFR-022, NFR-025)
+  - Progress 2026-12-16: version 0.16.1 (kext and helper kext Info.plist), README (ko/en) P31 row and status line. MA-164: unit 184 and converter 91/28 with 0 failures, 0 regression failures on five builds, four builds fine with compositing on. The installer preboot error on 26.7.4 (2 of 3) was added to the INSTALL known limitations. Remaining: merge to `main`, tag `v0.16.1`, public repository, notes-only release (after user confirmation)
+
+### P32. More Metal features for apps
+
+Adds features that allowed apps still get refused. Among the remaining `mtlcompat` refusals (indirect command buffers, counters, `Depth24Unorm_Stencil8`) and the "missing features" in METAL.md (function tables, ASTC, 3D BC, multiple viewports, layered rendering, tessellation and others), usage is surveyed first to set the scope (Q-41). Only what the device (Venus, host GPU) supports is reported as supported. Details are in phases/PHASE-PLAN-32.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [ ]    | WI-32.001 | Usage survey and scope (Q-41) | 1 |
+| [ ]    | WI-32.002 | Counters (timestamp samples) | 1.5 |
+| [ ]    | WI-32.003 | Indirect command buffers | 3 |
+| [ ]    | WI-32.004 | Function tables and wider linked functions | 2 |
+| [ ]    | WI-32.005 | Texture formats (ASTC, 3D BC, Depth24Unorm_Stencil8) | 2 |
+| [ ]    | WI-32.006 | Render extensions (multiple viewports, layered rendering, tessellation) | 2.5 |
+| [ ]    | WI-32.007 | Documentation update | 1 |
+| [ ]    | WI-32.008 | Integrated retest | 1.5 |
+| [ ]    | WI-32.009 | Release 0.16.2 | 0.5 |
+
+- WI-32.001
+  - [ ] METAL-ANALYSIS lists the features used by system frameworks, test apps and public samples together with the guest device's Vulkan feature values, METAL-DESIGN has for each feature whether to add it, its test and the Vulkan features it needs, and Q-41 is decided (NFR-020) (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.002
+  - [ ] Counter set queries and timestamp sample buffers work, values increase monotonically and map to CPU time, counters turn to supported in `mtlcompat`, and regressions have 0 failures (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.003
+  - [ ] Compute and render indirect command buffers encoded on the CPU produce reference results, GPU-encoded use is tested within a defined range, it turns to supported in `mtlcompat`, and converter tests and regressions have 0 failures (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.004
+  - [ ] A compute shader that calls functions through a visible function table matches the reference, and converter tests and regressions have 0 failures. If Q-41 leaves it out, it is marked cancelled (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.005
+  - [ ] For every format the device supports, create, upload, sample and copy tests match the reference; unsupported formats are still reported as unsupported, with the basis (Vulkan format feature values) in METAL-ANALYSIS (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.006
+  - [ ] For each item Q-41 chose, render results match the reference images and converter tests and regressions have 0 failures. Items not chosen are marked cancelled (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.007
+  - [ ] Supported features and limitations in METAL, METAL-DESIGN and README (ko/en) match the test results, and the public copy has 0 broken links (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.008
+  - [ ] Full regressions and new feature tests on all supported builds have 0 failures, switch-on on builds allowed for compositing shows no panic, crash or unsubmitted command buffer, and performance is no worse than v0.16.1 (REQ-139, NFR-019, NFR-020, NFR-026)
+- WI-32.009
+  - [ ] Regressions pass with the 0.16.2 build, `main` and `v0.16.2` exist in the development and public repositories, and the public release follows the Q-39 decision (REQ-139, NFR-019, NFR-020, NFR-026)
+
+### P33. Transparency effects (Dock blur, menu bar) revisited
+
+The M9 verdict (METAL-DESIGN §10.6) left transparency effects as a known limitation because there was no basis within NFR-020 for implementing the display output path (display pipe). This phase looks for new evidence in the compositing path observations from P31 and in the macOS 26 SDK and public material, and decides again (Q-42). A prototype is built only if there is a basis; otherwise the limitation is confirmed and the phase ends. If binary analysis (disassembly, decompilation) turns out to be needed, it is not done in this repository; it needs a license change, so it is set up as a separate project, OSX-VirtioMETAL2 (user instruction 2026-12-15). Details are in phases/PHASE-PLAN-33.md.
+
+| Status | ID        | Description                                         | Man-day |
+| ------ | --------- | --------------------------------------------------- | ------- |
+| [ ]    | WI-33.001 | Searching for new evidence | 2 |
+| [ ]    | WI-33.002 | Feasibility decision (Q-42) | 1 |
+| [ ]    | WI-33.003 | Prototype (only if there is a basis) | 4 |
+| [ ]    | WI-33.004 | Retest and documentation | 1.5 |
+| [ ]    | WI-33.005 | Release 0.30.0 | 0.5 |
+
+- WI-33.001
+  - [ ] METAL-ANALYSIS has new facts, with how they were checked, about the display pipe and backdrop (blur) compositing from the macOS 13 to 26 SDK headers, public symbols, runtime metadata and logs, and what differs from the M9 findings (NFR-020) (REQ-140, NFR-020, NFR-025)
+- WI-33.002
+  - [ ] METAL-DESIGN §10 has the basis, unknown values, effort and NFR-020 fit of each candidate, and Q-42 is decided with its date (REQ-140, NFR-020, NFR-025)
+- WI-33.003
+  - [ ] Whether Dock blur or menu bar transparency appears with the debug bundle, compared with reference images, is recorded and switch-on regressions have 0 failures. If Q-42 confirms the limitation, it is marked cancelled (REQ-140, NFR-020, NFR-025)
+- WI-33.004
+  - [ ] The result (working or confirmed limitation) matches METAL, README and INSTALL (ko/en), and full regressions on all supported builds have 0 failures (REQ-140, NFR-020, NFR-025)
+- WI-33.005
+  - [ ] Regressions pass with the 0.30.0 build, `main` and `v0.30.0` exist in the development and public repositories, and the public release follows the Q-39 decision. If P33 changes no code, only the documents are updated and the release may be skipped according to Q-42 (REQ-140, NFR-020, NFR-025)
+
+### Version rule (user instruction 2026-12-15)
+
+P31 and P32 are released as 0.16.x patch numbers (P31 → 0.16.1, P32 → 0.16.2, later fixes 0.16.3 and so on). P33 (transparency effects) starts at 0.30.0 and continues with 0.30.1 and so on.
+
+### Future direction (TODO, not in the current plan)
+
+User instruction (2026-12-15): the items below are not current phases but the direction ahead. They become phases when started.
+
+- [ ] **New macOS build maintenance**: when builds after 26.7.4 and macOS 27 come out, check them with the Q-38 procedure (update a copy, `vv-new-build.sh`, switch-on test) and add them to the supported and compositing lists. Binary distribution is reviewed again after the R-15 expert check (Q-39).
+- [ ] **QEMU 11 or later**: only the distribution QEMU (10.0.13) is used now (Q-36 C). When the distribution package that virt-manager uses reaches 11 or later, reopen Q-36 and compare completion latency, unmap time and regressions. Backports packages are not used.
 
 ## 5. Requirements traceability
 
@@ -1270,6 +1373,9 @@ Requirements marked `W` (excluded from this scope) have no WI.
 | REQ-135  | S    | WI-30.003, WI-30.004, WI-30.015 |
 | REQ-136  | S    | WI-30.005, WI-30.006, WI-30.007, WI-30.008, WI-30.009, WI-30.010, WI-30.015 |
 | REQ-137  | C    | WI-30.011, WI-30.012, WI-30.013 |
+| REQ-138  | S    | WI-31.001, WI-31.001b, WI-31.002, WI-31.003, WI-31.004, WI-31.005, WI-31.006 |
+| REQ-139  | S    | WI-32.001, WI-32.002, WI-32.003, WI-32.004, WI-32.005, WI-32.006, WI-32.007, WI-32.008, WI-32.009 |
+| REQ-140  | C    | WI-33.001, WI-33.002, WI-33.003, WI-33.004, WI-33.005 |
 | NFR-001  |      | WI-4.003, WI-5.001              |
 | NFR-002  |      | WI-5.002                        |
 | NFR-003  |      | WI-5.003                        |
