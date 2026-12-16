@@ -74,10 +74,10 @@ If OpenCore is in a separate image (for example `OpenCore.qcow2`), create a snap
 
 ## 3. Download the package
 
-Download `VirtioVGA-0.9.3.pkg` and `VirtioVGA-0.9.3.pkg.sha256` from Releases of the GitHub repository [good-ghost/OSX-VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA). Verify the downloaded file.
+Download `VirtioVGA-0.9.4.pkg` and `VirtioVGA-0.9.4.pkg.sha256` from Releases of the GitHub repository [good-ghost/OSX-VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA). Verify the downloaded file.
 
 ```bash
-shasum -a 256 -c VirtioVGA-0.9.3.pkg.sha256
+shasum -a 256 -c VirtioVGA-0.9.4.pkg.sha256
 ```
 
 It must print `OK`. Both files must be in the same folder.
@@ -87,7 +87,7 @@ It must print `OK`. Both files must be in the same folder.
 Installing from the terminal is recommended (it does not go through the signing warning).
 
 ```bash
-sudo installer -pkg VirtioVGA-0.9.3.pkg -target /
+sudo installer -pkg VirtioVGA-0.9.4.pkg -target /
 ```
 
 To install from Finder, right-click the file and choose **Open**. The package installs the following.
@@ -95,8 +95,11 @@ To install from Finder, right-click the file and choose **Open**. The package in
 | Location | Contents |
 | ---- | ---- |
 | `/Library/Extensions/VirtioVGA.kext` | Main driver. After installation it is registered in the auxiliary kernel collection with `kmutil load -z -p` |
-| `/Library/Application Support/VirtioVGA/` | Helper kext (`VirtioVGANdrvBlocker.kext`), `opencore-setup.sh`, `uninstall.sh`, `vvstat`, `vvresize` |
-| `/Library/LaunchAgents/local.virtiovga.vvresize.plist` | Automatic window-size switching agent (starts at login) |
+| `/Library/Application Support/VirtioVGA/` | Helper kext (`VirtioVGANdrvBlocker.kext`), `opencore-setup.sh`, `uninstall.sh`, `vvstat`, the window-size switching agent app `VirtioVGA Dynamic Resize.app`, license |
+| `/Library/LaunchAgents/local.virtiovga.vvresize.plist` | Automatic window-size switching agent (starts at login, shown as "VirtioVGA Dynamic Resize" in Login Items) |
+| `/Library/PreferencePanes/VirtioVGA.prefPane` | Settings pane (**VirtioVGA** at the bottom of System Settings) |
+
+The package built from this repository (`packaging/build-pkg.sh`) also contains `metal-ws.sh`, `metal-apps.sh`, `display-modes.sh` and the third-party notices.
 
 Even if the message "The install requires restarting now" appears, **do not reboot yet.** The OpenCore setup in the next step must be done first.
 
@@ -111,7 +114,9 @@ The script does the following.
 1. Finds and mounts the EFI partition that contains `EFI/OC/config.plist`, shows the path it found, and asks whether to continue. If it cannot find it, specify the device, for example `--efi disk0s1`.
 2. Backs up `config.plist` to `config.plist.bak-<time>-virtiovga`.
 3. Copies the helper kext `VirtioVGANdrvBlocker.kext` to `EFI/OC/Kexts` and adds an entry to `Kernel > Add`. This kext keeps the existing display driver (IONDRV) from attaching to the virtio GPU early in boot.
-4. Sets `csr-active-config` to `0x201` (`01020000`, only Kext Signing disabled). This is needed to load the unsigned main driver from the auxiliary kernel collection. If it is already 0x203 (a test VM using the Metal bundle) it is left as is.
+4. Sets `csr-active-config` to `0x201` (`01020000`, only Kext Signing disabled). This is needed to load the unsigned main driver from the auxiliary kernel collection. The script in the VirtioVGA 0.9.4 package always sets 0x201. The script in the package built from this repository leaves it as is if it is already 0x203 (a test VM using the Metal bundle). On test VMs that will use the Metal bundle, install the package built from this repository.
+
+If SIP was blocking unsigned kexts when the package was installed, driver registration is left pending. The script then says "(1/2)"; reboot, run the script once more and reboot again.
 
 To see only what would change, run it with `--dry-run`. When it finishes, the last line of the output shows the command to revert. Write down the backup file name.
 

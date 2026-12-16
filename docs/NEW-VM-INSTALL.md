@@ -74,10 +74,10 @@ OpenCore가 별도 이미지(예: `OpenCore.qcow2`)에 있다면 그 이미지�
 
 ## 3. 패키지 내려받기
 
-GitHub 저장소 [good-ghost/OSX-VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA)의 Releases에서 `VirtioVGA-0.9.3.pkg`와 `VirtioVGA-0.9.3.pkg.sha256`을 내려받습니다. 내려받은 파일이 맞는지 확인합니다.
+GitHub 저장소 [good-ghost/OSX-VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA)의 Releases에서 `VirtioVGA-0.9.4.pkg`와 `VirtioVGA-0.9.4.pkg.sha256`을 내려받습니다. 내려받은 파일이 맞는지 확인합니다.
 
 ```bash
-shasum -a 256 -c VirtioVGA-0.9.3.pkg.sha256
+shasum -a 256 -c VirtioVGA-0.9.4.pkg.sha256
 ```
 
 `OK`가 나와야 합니다. 두 파일이 같은 폴더에 있어야 합니다.
@@ -87,7 +87,7 @@ shasum -a 256 -c VirtioVGA-0.9.3.pkg.sha256
 터미널에서 설치하는 방법을 권합니다(서명 경고를 거치지 않습니다).
 
 ```bash
-sudo installer -pkg VirtioVGA-0.9.3.pkg -target /
+sudo installer -pkg VirtioVGA-0.9.4.pkg -target /
 ```
 
 Finder에서 설치하려면 파일을 오른쪽 클릭한 뒤 **열기**를 고릅니다. 패키지가 설치하는 것은 다음과 같습니다.
@@ -95,8 +95,11 @@ Finder에서 설치하려면 파일을 오른쪽 클릭한 뒤 **열기**를 고
 | 위치 | 내용 |
 | ---- | ---- |
 | `/Library/Extensions/VirtioVGA.kext` | 본 드라이버. 설치 뒤 `kmutil load -z -p`로 보조 kernel collection에 등록됩니다 |
-| `/Library/Application Support/VirtioVGA/` | 보조 kext(`VirtioVGANdrvBlocker.kext`), `opencore-setup.sh`, `uninstall.sh`, `vvstat`, `vvresize` |
-| `/Library/LaunchAgents/local.virtiovga.vvresize.plist` | 창 크기 자동 전환 에이전트 (로그인할 때 시작) |
+| `/Library/Application Support/VirtioVGA/` | 보조 kext(`VirtioVGANdrvBlocker.kext`), `opencore-setup.sh`, `uninstall.sh`, `vvstat`, 창 크기 자동 전환 에이전트 앱 `VirtioVGA Dynamic Resize.app`, 라이선스 |
+| `/Library/LaunchAgents/local.virtiovga.vvresize.plist` | 창 크기 자동 전환 에이전트 (로그인할 때 시작, 로그인 항목에 "VirtioVGA Dynamic Resize"로 보임) |
+| `/Library/PreferencePanes/VirtioVGA.prefPane` | 설정 패널(시스템 설정 맨 아래 **VirtioVGA**) |
+
+이 저장소에서 빌드한 패키지(`packaging/build-pkg.sh`)에는 `metal-ws.sh`, `metal-apps.sh`, `display-modes.sh`와 제3자 고지가 더 들어 있습니다.
 
 "The install requires restarting now"라는 안내가 나와도 **아직 재부팅하지 마세요.** 다음 단계의 OpenCore 설정을 먼저 해야 합니다.
 
@@ -111,7 +114,9 @@ sudo "/Library/Application Support/VirtioVGA/opencore-setup.sh"
 1. `EFI/OC/config.plist`가 있는 EFI 파티션을 찾아 마운트하고, 찾은 경로를 보여 준 뒤 계속할지 묻습니다. 찾지 못하면 `--efi disk0s1`처럼 장치를 지정해 주세요.
 2. `config.plist`를 `config.plist.bak-<시각>-virtiovga`로 백업합니다.
 3. 보조 kext `VirtioVGANdrvBlocker.kext`를 `EFI/OC/Kexts`에 복사하고 `Kernel > Add`에 항목을 넣습니다. 이 kext는 부팅 초기에 기존 화면 드라이버(IONDRV)가 virtio GPU에 붙지 않게 합니다.
-4. `csr-active-config`를 `0x201`(`01020000`, Kext Signing만 해제)로 설정합니다. 서명 없는 본 드라이버를 보조 kernel collection에서 로드하려면 필요합니다. 이미 0x203(Metal 번들을 쓰는 시험용 VM)이면 그대로 둡니다.
+4. `csr-active-config`를 `0x201`(`01020000`, Kext Signing만 해제)로 설정합니다. 서명 없는 본 드라이버를 보조 kernel collection에서 로드하려면 필요합니다. VirtioVGA 0.9.4 패키지의 스크립트는 항상 0x201로 바꿉니다. 이 저장소에서 빌드한 패키지의 스크립트는 이미 0x203(Metal 번들을 쓰는 시험용 VM)이면 그대로 둡니다. Metal 번들을 쓸 시험용 VM에는 이 저장소에서 빌드한 패키지를 설치해 주세요.
+
+패키지를 설치할 때 SIP가 서명 없는 kext를 막고 있었다면 드라이버 등록이 대기 상태로 남습니다. 이때는 스크립트가 "(1/2)"로 알려 주며, 재부팅한 뒤 스크립트를 한 번 더 실행하고 다시 재부팅합니다.
 
 바꿀 내용만 보려면 `--dry-run`을 붙여 실행합니다. 끝나면 출력 마지막 줄에 되돌리는 명령이 나옵니다. 백업 파일 이름을 적어 두세요.
 
