@@ -33,6 +33,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 // 버퍼 복사·채우기(M7), 텍스처 복사·mipmap 생성(WI-15.003). 카운터·간접 명령 버퍼 관련 메서드는 기록하지 않고 로그만 남긴다.
+@class VVMetalPassCounters;
+
 @interface VVMetalBlitEncoder : NSObject <MTLBlitCommandEncoder>
 
 + (instancetype)encoderWithOwner:(id<VVMetalEncoderOwner>)owner
@@ -41,6 +43,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)init NS_UNAVAILABLE;
 
+// 패스 설명자의 샘플 자리를 받아 시작 샘플을 쓰고, endEncoding에서 끝 샘플을 쓴다(WI-32.002).
+- (void)vvBeginPassCounters:(VVMetalPassCounters *)counters;
 @end
 
 NS_ASSUME_NONNULL_END

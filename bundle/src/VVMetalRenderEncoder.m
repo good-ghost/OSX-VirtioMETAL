@@ -6,6 +6,8 @@
 //   감기(MTLWinding)는 같은 값의 VkFrontFace로(음수 높이 뷰포트에서 방향이 Metal과 같아짐, MA-61).
 // - 버퍼·텍스처·샘플러: 파이프라인의 단계별 binding(set 0 정점, set 1 조각)에 그리기마다 descriptor set을 채운다.
 //   정점 서술자가 쓰는 버퍼 b는 정점 입력 binding b로도 묶는다.
+#import "VVMetalIndirectCommandBuffer.h"
+#import "VVMetalCounters.h"
 #import "VVMetalRenderEncoder.h"
 
 #import "VVMetalResourceHeap.h"
@@ -115,10 +117,14 @@ static const NSUInteger kMinUploadAlignment = 16;
 
 typedef void (^VVRenderCommand)(VkCommandBuffer commandBuffer);
 
+// Metal의 뷰포트·가위 최대 수(setViewports:count:). 장치 한도(maxViewports)를 넘으면 거절한다(WI-32.006).
+enum { VVMetalMaxViewports = 16 };
+
 // 그리기 하나에 거는 동적 상태(인코딩 때의 값을 담아 둔다)
 typedef struct {
-    VkViewport viewport;
-    VkRect2D scissor;
+    VkViewport viewports[VVMetalMaxViewports];
+    VkRect2D scissors[VVMetalMaxViewports];
+    uint32_t viewportCount;  // 1 이상. 가위 수는 같게 맞춘다(Vulkan: 두 수가 같아야 함)
     VkCullModeFlags cullMode;
     VkFrontFace frontFace;
     BOOL depthTest;
@@ -234,6 +240,10 @@ typedef struct {
 @end
 
 @implementation VVMetalRenderEncoder {
+    // 카운터(WI-32.002): 패스 설명자의 시작·끝 샘플과, 패스 안에서 쓸 샘플 자리(패스 앞에서 초기화해야 한다)
+    VVMetalPassCounters *_passCounters;
+    NSMutableArray<id<MTLCounterSampleBuffer>> *_sampleBuffers;
+    NSMutableArray<NSNumber *> *_sampleIndices;
     id<VVMetalEncoderOwner> _owner;
     VVMetalRecording *_recording;
     id<MTLDevice> _device;
@@ -256,6 +266,7 @@ typedef struct {
     VkFormat _depthFormat;
     VkFormat _stencilFormat;
     VkRect2D _renderArea;
+    uint32_t _layers;  // 층으로 그리기(renderTargetArrayLength, WI-32.006). 1이면 층 하나
     uint32_t _sampleCount;  // 첨부의 표본 수. 0은 첨부가 없고 정하지 않은 패스(WI-30.007)
     // 다중 표본을 해결해 담을 텍스처. 해결할지는 저장 동작이 정하고, 방법은 첨부마다 미리 정해 둔다
     NSMutableArray<VVMetalTexture *> *_resolveTextures;
@@ -276,6 +287,10 @@ typedef struct {
     VVMetalParallelRenderEncoder *_parent;
     // 가림 질의(WI-30.008)
     VVMetalBuffer *_visibilityBuffer;
+    // 테셀레이션 계수 버퍼(setTessellationFactorBuffer, WI-32.006)
+    VVMetalBuffer *_tessFactorBuffer;
+    uint32_t _tessFactorOffset;
+    uint32_t _tessFactorStride;
     VVMetalOcclusionQueries *_queries;
     NSMutableArray<VVMetalOcclusionQueries *> *_allQueries;  // 이 패스에서 재생할 질의(하위 인코더 것 포함)
     BOOL _queryActive;
@@ -387,7 +402,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
                                           _sampleCount];
     }
     _sampleCount = (uint32_t)texture.sampleCount;
-    const VkImageView view = [texture attachmentViewForLevel:a.level slice:a.slice];
+    const VkImageView view = [texture attachmentViewForLevel:a.level slice:a.slice layers:_layers];
     if (view == VK_NULL_HANDLE) {
         return [NSString stringWithFormat:@"%s attachment level %lu slice %lu has no view", kind, (unsigned long)a.level,
                                           (unsigned long)a.slice];
@@ -404,7 +419,7 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
         // 해결 대상은 표본 1개에 같은 형식이어야 한다. 저장 동작을 미룬 패스(Unknown)를 위해 뷰는 미리 만든다.
         VVMetalTexture *target = [(id)a.resolveTexture isKindOfClass:[VVMetalTexture class]] ? (VVMetalTexture *)a.resolveTexture : nil;
         const MTLSize from = [texture sizeOfLevel:a.level], to = [target sizeOfLevel:a.resolveLevel];
-        const VkImageView resolveView = target != nil ? [target attachmentViewForLevel:a.resolveLevel slice:a.resolveSlice] : VK_NULL_HANDLE;
+        const VkImageView resolveView = target != nil ? [target attachmentViewForLevel:a.resolveLevel slice:a.resolveSlice layers:_layers] : VK_NULL_HANDLE;
         if (texture.sampleCount == 1 || target.sampleCount != 1 || target.formatInfo.format != texture.formatInfo.format ||
             from.width != to.width || from.height != to.height || resolveView == VK_NULL_HANDLE || resolve == VK_RESOLVE_MODE_NONE) {
             return [NSString stringWithFormat:@"%s resolve texture does not match the attachment (samples %lu → %lu, format %d → %d)", kind,
@@ -456,6 +471,11 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
         return @"nil render pass descriptor";
     }
     _allQueries = [NSMutableArray array];
+    // 층마다 그리기(WI-32.006): 첨부는 slice부터 이 수만큼의 층을 담은 뷰가 되고, 정점 함수가 [[render_target_array_index]]로 고른다
+    _layers = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1;
+    if (_layers > 1 && _layers > _vulkan.features.maxFramebufferLayers) {
+        return [NSString stringWithFormat:@"renderTargetArrayLength %u exceeds the device limit", _layers];
+    }
     if (d.visibilityResultBuffer != nil) {
         if (![(id)d.visibilityResultBuffer isKindOfClass:[VVMetalBuffer class]]) {
             return @"visibility result buffer from another device";
@@ -524,13 +544,11 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
         _renderArea.extent = (VkExtent2D){(uint32_t)d.renderTargetWidth, (uint32_t)d.renderTargetHeight};
         _sampleCount = (uint32_t)d.defaultRasterSampleCount;
     }
-    if (d.renderTargetArrayLength > 1) {
-        return @"layered rendering is not supported";
-    }
     // Metal 기본 상태: 전체 뷰포트(깊이 0~1)·가위, 컬링 없음, 시계 방향이 앞면, 깊이·스텐실 시험 없음
     const float width = (float)_renderArea.extent.width, height = (float)_renderArea.extent.height;
-    _state.viewport = (VkViewport){0.0f, height, width, -height, 0.0f, 1.0f};
-    _state.scissor = _renderArea;
+    _state.viewports[0] = (VkViewport){0.0f, height, width, -height, 0.0f, 1.0f};
+    _state.scissors[0] = _renderArea;
+    _state.viewportCount = 1;
     _state.cullMode = VK_CULL_MODE_NONE;
     _state.frontFace = VK_FRONT_FACE_CLOCKWISE;
     _state.depthCompare = VK_COMPARE_OP_ALWAYS;
@@ -578,35 +596,64 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     _pipeline = (VVMetalRenderPipeline *)state;
 }
 
-- (void)setViewport:(MTLViewport)v
+// Metal의 originY는 위쪽 기준. 음수 높이 뷰포트로 y를 뒤집는다.
+static VkViewport vulkanViewport(MTLViewport v)
 {
-    // Metal의 originY는 위쪽 기준. 음수 높이 뷰포트로 y를 뒤집는다.
-    _state.viewport = (VkViewport){(float)v.originX, (float)(v.originY + v.height), (float)v.width, (float)-v.height, (float)v.znear,
-                                   (float)v.zfar};
+    return (VkViewport){(float)v.originX, (float)(v.originY + v.height), (float)v.width, (float)-v.height, (float)v.znear, (float)v.zfar};
 }
 
+// 뷰포트 수가 바뀌면 가위도 같은 수로 맞춘다. 앱이 정하지 않은 가위는 렌더 영역 전체(Metal 기본값).
+- (void)setViewportCount:(uint32_t)count
+{
+    for (uint32_t i = _state.viewportCount; i < count; i++) {
+        _state.scissors[i] = _renderArea;
+    }
+    _state.viewportCount = count;
+}
+
+- (void)setViewport:(MTLViewport)v
+{
+    _state.viewports[0] = vulkanViewport(v);
+    [self setViewportCount:1];
+}
+
+// 뷰포트 여러 개(WI-32.006): 장치의 multiViewport와 maxViewports 안에서. 정점 함수가 [[viewport_array_index]]로 고른다.
 - (void)setViewports:(const MTLViewport[_Nonnull])viewports count:(NSUInteger)count
 {
-    if (count >= 1) {
-        [self setViewport:viewports[0]];
+    if (count == 0) {
+        return;
     }
-    if (count > 1) {
-        [self failUnsupported:"setViewports with more than one viewport"];
+    if (count > VVMetalMaxViewports || count > _vulkan.features.maxViewports) {
+        [self failUnsupported:"setViewports with more viewports than the device supports"];
+        return;
     }
+    for (NSUInteger i = 0; i < count; i++) {
+        _state.viewports[i] = vulkanViewport(viewports[i]);
+    }
+    [self setViewportCount:(uint32_t)count];
 }
 
 - (void)setScissorRect:(MTLScissorRect)rect
 {
-    _state.scissor = (VkRect2D){{(int32_t)rect.x, (int32_t)rect.y}, {(uint32_t)rect.width, (uint32_t)rect.height}};
+    _state.scissors[0] = (VkRect2D){{(int32_t)rect.x, (int32_t)rect.y}, {(uint32_t)rect.width, (uint32_t)rect.height}};
 }
 
 - (void)setScissorRects:(const MTLScissorRect[_Nonnull])scissorRects count:(NSUInteger)count
 {
-    if (count >= 1) {
-        [self setScissorRect:scissorRects[0]];
+    if (count > VVMetalMaxViewports || count > _vulkan.features.maxViewports) {
+        [self failUnsupported:"setScissorRects with more rects than the device supports"];
+        return;
     }
-    if (count > 1) {
-        [self failUnsupported:"setScissorRects with more than one rect"];
+    for (NSUInteger i = 0; i < count; i++) {
+        _state.scissors[i] = (VkRect2D){{(int32_t)scissorRects[i].x, (int32_t)scissorRects[i].y},
+                                        {(uint32_t)scissorRects[i].width, (uint32_t)scissorRects[i].height}};
+    }
+    // 가위가 뷰포트보다 많으면 남는 뷰포트는 첫 뷰포트와 같게 둔다(두 수가 같아야 한다)
+    for (uint32_t i = _state.viewportCount; i < count; i++) {
+        _state.viewports[i] = _state.viewports[0];
+    }
+    if (count > _state.viewportCount) {
+        _state.viewportCount = (uint32_t)count;
     }
 }
 
@@ -744,6 +791,14 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
     }];
     [_commands addObjectsFromArray:child->_commands];
     [_allQueries addObjectsFromArray:child->_allQueries];
+    if (child->_sampleBuffers.count > 0) {
+        if (_sampleBuffers == nil) {
+            _sampleBuffers = [NSMutableArray array];
+            _sampleIndices = [NSMutableArray array];
+        }
+        [_sampleBuffers addObjectsFromArray:child->_sampleBuffers];
+        [_sampleIndices addObjectsFromArray:child->_sampleIndices];
+    }
     [child->_commands removeAllObjects];
 }
 
@@ -996,10 +1051,11 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
 {
     NSUInteger count = 0;
     const VVMetalShaderBinding *bindings = [_pipeline bindingsForStage:stage count:&count];
-    VkDescriptorBufferInfo bufferInfos[count > 0 ? count : 1];
+    const BOOL tessellated = stage == VVMetalStageVertex && _pipeline.patchType != 0;
+    VkDescriptorBufferInfo bufferInfos[count + 32];
     VkDescriptorImageInfo imageInfos[count > 0 ? count : 1];
     VkBufferView texelViews[count > 0 ? count : 1];
-    VkWriteDescriptorSet writes[count > 0 ? count : 1];
+    VkWriteDescriptorSet writes[count + 32];
     const char *stageName = stage == VVMetalStageVertex ? "vertex" : "fragment";
     for (NSUInteger i = 0; i < count; i++) {
         const VVMetalShaderBinding b = bindings[i];
@@ -1068,8 +1124,54 @@ static VkAttachmentLoadOp loadOp(MTLLoadAction action)
             return @"internal: constexpr sampler in the binding list";  // immutable sampler라 목록에 넣지 않는다
         }
     }
-    if (count > 0) {
-        ((PFN_vkUpdateDescriptorSets)[_vulkan deviceProcAddr:"vkUpdateDescriptorSets"])(_vulkan.device, (uint32_t)count, writes, 0, NULL);
+    uint32_t writeCount = (uint32_t)count;
+    if (tessellated) {
+        // 통과 제어 셰이더의 계수 버퍼: 전체를 묶고 오프셋은 push constant로 준다(정렬 제한을 피함)
+        if (_tessFactorBuffer == nil) {
+            return @"tessellation factor buffer is not set";
+        }
+        [self keep:_tessFactorBuffer];
+        uint32_t extraBindings[32];
+        VkBuffer extraBuffers[32];
+        VkDeviceSize extraOffsets[32];
+        uint32_t extraCount = 0;
+        extraBindings[extraCount] = VVAIR2SPV_TESS_FACTOR_BINDING;
+        extraBuffers[extraCount] = _tessFactorBuffer.vkBuffer;
+        extraOffsets[extraCount++] = 0;
+        // 패치 속성 버퍼(제어 셰이더가 읽음). TES가 같은 번호를 [[buffer(n)]]로 쓰면 위에서 이미 썼다.
+        for (uint32_t b = 0; b < kMaxBuffers; b++) {
+            if ((_pipeline.patchBufferMask & (1u << b)) == 0) {
+                continue;
+            }
+            BOOL written = NO;
+            for (NSUInteger i = 0; i < count; i++) {
+                written = written || (bindings[i].kind == VVAIR2SPV_BINDING_BUFFER && bindings[i].binding == b);
+            }
+            if (written) {
+                continue;
+            }
+            VVMetalBuffer *buffer = _buffers[stage][b];
+            if (buffer == nil) {
+                return [NSString stringWithFormat:@"vertex buffer %u for per-patch attributes is not set", b];
+            }
+            [self keep:buffer];
+            extraBindings[extraCount] = b;
+            extraBuffers[extraCount] = buffer.vkBuffer;
+            extraOffsets[extraCount++] = _offsets[stage][b];
+        }
+        for (uint32_t e = 0; e < extraCount; e++) {
+            bufferInfos[writeCount] = (VkDescriptorBufferInfo){extraBuffers[e], extraOffsets[e], VK_WHOLE_SIZE};
+            writes[writeCount] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                        .dstSet = set,
+                                                        .dstBinding = extraBindings[e],
+                                                        .descriptorCount = 1,
+                                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                        .pBufferInfo = &bufferInfos[writeCount]};
+            writeCount++;
+        }
+    }
+    if (writeCount > 0) {
+        ((PFN_vkUpdateDescriptorSets)[_vulkan deviceProcAddr:"vkUpdateDescriptorSets"])(_vulkan.device, writeCount, writes, 0, NULL);
     }
     return nil;
 }
@@ -1104,12 +1206,63 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
         [self fail:[NSString stringWithFormat:@"%s primitive type %lu", command, (unsigned long)type]];
         return nil;
     }
+    if (_pipeline.patchType != 0) {
+        [self fail:[NSString stringWithFormat:@"%s with a tessellation pipeline (use drawPatches)", command]];
+        return nil;
+    }
     const VkPrimitiveTopology topology = topologyFor(type);
+    // 스트립의 색인 그리기는 Metal에서 늘 다시 시작(primitive restart)이 켜져 있다.
+    const BOOL restart = indexed && (type == MTLPrimitiveTypeLineStrip || type == MTLPrimitiveTypeTriangleStrip);
+    return [self prepareDrawWithTopology:topology restart:restart command:command];
+}
+
+// drawPatches의 준비(WI-32.006): 패치마다 정점 하나(PATCH_LIST), 통과 제어 셰이더에 계수 버퍼 오프셋·instanceStride를 준다.
+- (VVRenderCommand)prepareDrawPatches:(const char *)command
+                     patchIndexBuffer:(nullable id<MTLBuffer>)patchIndexBuffer
+                        controlPoints:(NSUInteger)controlPoints
+                            patchBase:(uint32_t)patchBase
+{
+    if (![self canRecord:command] || _failed || _vulkan.deviceLost) {
+        return nil;
+    }
+    if (_pipeline == nil || _pipeline.patchType == 0) {
+        [self fail:[NSString stringWithFormat:@"%s without a tessellation pipeline", command]];
+        return nil;
+    }
+    if (patchIndexBuffer != nil) {
+        [self failUnsupported:"drawPatches with a patch index buffer"];
+        return nil;
+    }
+    // stage_in 제어점을 읽는 함수는 Vulkan 패치 정점 수가 함수의 제어점 수다. 그리기의 제어점 수가 같아야 한다.
+    if (_pipeline.verticesPerPatch > 1 && controlPoints != _pipeline.patchControlPoints) {
+        [self fail:[NSString stringWithFormat:@"%s with %lu control points, the function has %u", command, (unsigned long)controlPoints,
+                                              _pipeline.patchControlPoints]];
+        return nil;
+    }
+    VVRenderCommand prepare = [self prepareDrawWithTopology:VK_PRIMITIVE_TOPOLOGY_PATCH_LIST restart:NO command:command];
+    if (prepare == nil) {
+        return nil;
+    }
+    const uint32_t factorOffset = _tessFactorOffset, factorStride = _tessFactorStride;
+    const VkPipelineLayout layout = _pipeline.pipelineLayout;
+    VVMetalVulkan *vulkan = _vulkan;
+    return ^(VkCommandBuffer cb) {
+        prepare(cb);
+        const uint32_t constants[3] = {factorOffset, factorStride, patchBase};
+        ((PFN_vkCmdPushConstants)[vulkan deviceProcAddr:"vkCmdPushConstants"])(cb, layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0,
+                                                                              sizeof constants, constants);
+    };
+}
+
+- (VVRenderCommand)prepareDrawWithTopology:(VkPrimitiveTopology)topology restart:(BOOL)restart command:(const char *)command
+{
     NSString *topologyProblem = nil;
     // 묶음을 지정하지 않은 파이프라인은 그리기 묶음의 변형을 쓴다(WI-19.002, MA-74의 선 그리기)
-    const VkPipeline pipeline = [_pipeline pipelineForTopologyClass:classOf(topology) raster:_state.raster reason:&topologyProblem];
+    const VkPipeline pipeline = [_pipeline pipelineForTopologyClass:topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? topology : classOf(topology)
+                                                             raster:_state.raster
+                                                             reason:&topologyProblem];
     if (pipeline == VK_NULL_HANDLE) {
-        [self fail:[NSString stringWithFormat:@"%s primitive type %lu: %@", command, (unsigned long)type, topologyProblem]];
+        [self fail:[NSString stringWithFormat:@"%s topology %d: %@", command, (int)topology, topologyProblem]];
         return nil;
     }
 #ifdef VV_DEBUG
@@ -1176,8 +1329,6 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
     }
     const VkPipelineLayout layout = _pipeline.pipelineLayout;
     VVMetalVulkan *vulkan = _vulkan;
-    // 스트립의 색인 그리기는 Metal에서 늘 다시 시작(primitive restart)이 켜져 있다.
-    const BOOL restart = indexed && (type == MTLPrimitiveTypeLineStrip || type == MTLPrimitiveTypeTriangleStrip);
     NSData *vertexData = [NSData dataWithBytes:vertexBuffers length:sizeof(VkBuffer) * vertexCount];
     NSData *offsetData = [NSData dataWithBytes:vertexOffsets length:sizeof(VkDeviceSize) * vertexCount];
     NSData *bindingData = [NSData dataWithBytes:vertexBindings length:sizeof(uint32_t) * vertexCount];
@@ -1198,8 +1349,8 @@ static VkPrimitiveTopology classOf(VkPrimitiveTopology topology)
         for (uint32_t i = 0; i < vertexCount; i++) {
             ((PFN_vkCmdBindVertexBuffers)[vulkan deviceProcAddr:"vkCmdBindVertexBuffers"])(cb, bindings[i], 1, &buffers[i], &offsets[i]);
         }
-        ((PFN_vkCmdSetViewport)[vulkan deviceProcAddr:"vkCmdSetViewport"])(cb, 0, 1, &state.viewport);
-        ((PFN_vkCmdSetScissor)[vulkan deviceProcAddr:"vkCmdSetScissor"])(cb, 0, 1, &state.scissor);
+        ((PFN_vkCmdSetViewportWithCount)[vulkan deviceProcAddr:"vkCmdSetViewportWithCount"])(cb, state.viewportCount, state.viewports);
+        ((PFN_vkCmdSetScissorWithCount)[vulkan deviceProcAddr:"vkCmdSetScissorWithCount"])(cb, state.viewportCount, state.scissors);
         ((PFN_vkCmdSetCullMode)[vulkan deviceProcAddr:"vkCmdSetCullMode"])(cb, state.cullMode);
         ((PFN_vkCmdSetFrontFace)[vulkan deviceProcAddr:"vkCmdSetFrontFace"])(cb, state.frontFace);
         ((PFN_vkCmdSetPrimitiveTopology)[vulkan deviceProcAddr:"vkCmdSetPrimitiveTopology"])(cb, topology);
@@ -1538,7 +1689,7 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
         const VkRenderingInfo info = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .renderArea = _renderArea,
-            .layerCount = 1,
+            .layerCount = _layers,
             .colorAttachmentCount = _colorCount,
             .pColorAttachments = _colorAttachments,
             .pDepthAttachment = _depthTexture != nil ? &_depthAttachment : NULL,
@@ -1550,6 +1701,13 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
             if (![queries resetIn:cb]) {
                 [self fail:@"occlusion query pool not created"];
             }
+        }
+        // 패스 안에서 쓸 카운터 자리는 패스 앞에서 초기화한다(Vulkan은 패스 안의 초기화를 허용하지 않는다)
+        for (NSUInteger i = 0; i < _sampleBuffers.count; i++) {
+            VVMetalCounterRecordReset(_recording, cb, _sampleBuffers[i], _sampleIndices[i].unsignedIntegerValue);
+        }
+        if (!_failed) {
+            [_passCounters recordStartIn:_recording commandBuffer:cb];
         }
         // 뒤에 그리기가 없는 장벽은 나눌 것이 없다. 남겨 두면 마지막 구간의 저장·해결 동작이 되돌려지지 않는다(WI-30.008)
         [_barriers removeIndexesInRange:NSMakeRange(_commands.count, NSNotFound - 1 - _commands.count)];
@@ -1563,6 +1721,9 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
             endRendering(cb);
         } else {
             [self replayWithBarriers:cb info:info begin:beginRendering end:endRendering];
+        }
+        if (!_failed) {
+            [_passCounters recordEndIn:_recording commandBuffer:cb];
         }
         [_recording barrierAfterCommand];
         if (_allQueries.count > 0 && !_failed) {
@@ -1721,9 +1882,37 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     [self failUnsupported:"drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:"];
 }
 
+// 색인 패치(WI-32.006 2단계): 제어점 색인 버퍼로 Vulkan 색인 그리기를 한다(firstIndex = patchStart × 패치 정점 수). 정점 번호가
+// 제어점 색인이라 패치 번호는 제어 셰이더가 PrimitiveId + patchStart로 구한다(push constant).
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id <MTLBuffer>)controlPointIndexBuffer controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
 {
-    [self failUnsupported:"drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:"];
+    if (![(id)controlPointIndexBuffer isKindOfClass:[VVMetalBuffer class]]) {
+        [self fail:@"drawIndexedPatches without a control point index buffer of this device"];
+        return;
+    }
+    if (_pipeline != nil && _pipeline.controlPointIndexType != MTLTessellationControlPointIndexTypeUInt16 &&
+        _pipeline.controlPointIndexType != MTLTessellationControlPointIndexTypeUInt32) {
+        [self fail:@"drawIndexedPatches with a pipeline whose tessellationControlPointIndexType is none"];
+        return;
+    }
+    VVRenderCommand prepare = [self prepareDrawPatches:"drawIndexedPatches" patchIndexBuffer:patchIndexBuffer
+                                         controlPoints:numberOfPatchControlPoints patchBase:(uint32_t)patchStart];
+    if (prepare == nil || patchCount == 0 || instanceCount == 0) {
+        return;
+    }
+    VVMetalBuffer *buffer = (VVMetalBuffer *)controlPointIndexBuffer;
+    [self keep:buffer];
+    const VkBuffer vkBuffer = buffer.vkBuffer;
+    const VkIndexType type =
+        _pipeline.controlPointIndexType == MTLTessellationControlPointIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    const uint32_t vertices = _pipeline.verticesPerPatch;
+    VVMetalVulkan *vulkan = _vulkan;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        prepare(cb);
+        ((PFN_vkCmdBindIndexBuffer)[vulkan deviceProcAddr:"vkCmdBindIndexBuffer"])(cb, vkBuffer, controlPointIndexBufferOffset, type);
+        ((PFN_vkCmdDrawIndexed)[vulkan deviceProcAddr:"vkCmdDrawIndexed"])(cb, (uint32_t)patchCount * vertices, (uint32_t)instanceCount,
+                                                                          (uint32_t)patchStart * vertices, 0, (uint32_t)baseInstance);
+    }];
 }
 
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup
@@ -1741,14 +1930,48 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     [self failUnsupported:"drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"];
 }
 
+// MTLDrawPatchIndirectArguments {patchCount, instanceCount, patchStart, baseInstance}는 VkDrawIndirectCommand와 같은 배치다
+// (패치마다 정점 하나로 그리므로, WI-32.006).
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset indirectBuffer:(id <MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-    [self failUnsupported:"drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:"];
+    if (_pipeline.verticesPerPatch > 1) {
+        // 간접 인자의 patchCount·patchStart에 제어점 수를 곱할 수 없다(GPU가 쓴 값)
+        [self failUnsupported:"drawPatches:indirectBuffer with stage_in control points"];
+        return;
+    }
+    VVRenderCommand prepare = [self prepareDrawPatches:"drawPatches:indirectBuffer" patchIndexBuffer:patchIndexBuffer
+                                         controlPoints:numberOfPatchControlPoints patchBase:VVAIR2SPV_TESS_NO_PATCH_BASE];
+    VVMetalBuffer *arguments = prepare == nil ? nil
+                                              : [self indirectBuffer:indirectBuffer offset:indirectBufferOffset
+                                                                size:sizeof(VkDrawIndirectCommand) command:"drawPatches:indirectBuffer"];
+    if (arguments == nil) {
+        return;
+    }
+    const VkBuffer vkArguments = arguments.vkBuffer;
+    VVMetalVulkan *vulkan = _vulkan;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        prepare(cb);
+        ((PFN_vkCmdDrawIndirect)[vulkan deviceProcAddr:"vkCmdDrawIndirect"])(cb, vkArguments, indirectBufferOffset, 1,
+                                                                            sizeof(VkDrawIndirectCommand));
+    }];
 }
 
+// 패치 하나 = 정점 하나(firstVertex = patchStart). 제어점은 테셀레이션 뒤 함수가 patch_id로 버퍼에서 읽는다(1단계).
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(nullable id <MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
 {
-    [self failUnsupported:"drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:"];
+    VVRenderCommand prepare = [self prepareDrawPatches:"drawPatches" patchIndexBuffer:patchIndexBuffer controlPoints:numberOfPatchControlPoints
+                                             patchBase:VVAIR2SPV_TESS_NO_PATCH_BASE];
+    if (prepare == nil || patchCount == 0 || instanceCount == 0) {
+        return;
+    }
+    // 제어점 k = 정점 patch × 패치 정점 수 + k(통과 정점 셰이더가 정점 번호 / 패치 정점 수로 패치 번호를 구함)
+    const uint32_t vertices = _pipeline.verticesPerPatch;
+    VVMetalVulkan *vulkan = _vulkan;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        prepare(cb);
+        ((PFN_vkCmdDraw)[vulkan deviceProcAddr:"vkCmdDraw"])(cb, (uint32_t)patchCount * vertices, (uint32_t)instanceCount,
+                                                            (uint32_t)patchStart * vertices, (uint32_t)baseInstance);
+    }];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
@@ -1756,14 +1979,52 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     [self failUnsupported:"executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:"];
 }
 
+// 간접 명령 버퍼(WI-32.003): CPU에서 채운 명령을 이 인코더의 메서드로 풀어 낸다. 실행 범위를 GPU 버퍼에서 읽는 위
+// 변형은 지원하지 않는다(인코딩 때 범위를 알 수 없다).
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange
 {
-    [self failUnsupported:"executeCommandsInBuffer:withRange:"];
+    if (![self canRecord:"executeCommandsInBuffer:withRange:"]) {
+        return;
+    }
+    if (![(id)indirectCommandBuffer isKindOfClass:[VVMetalIndirectCommandBuffer class]]) {
+        [self fail:@"executeCommandsInBuffer: not an indirect command buffer of this device"];
+        return;
+    }
+    NSString *problem = [(VVMetalIndirectCommandBuffer *)indirectCommandBuffer executeRange:executionRange onRenderEncoder:self];
+    if (problem != nil) {
+        [self fail:problem];
+    }
 }
 
+// 카운터(WI-32.002): 그리기 경계. 패스 안에 앞 그리기가 끝난 뒤의 시각을 쓴다. 자리는 패스 앞에서 초기화한다.
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier
 {
-    [self failUnsupported:"sampleCountersInBuffer:atSampleIndex:withBarrier:"];
+    if (![self canRecord:"sampleCountersInBuffer"]) {
+        return;
+    }
+    if (sampleIndex == MTLCounterDontSample) {
+        return;
+    }
+    if (!VVMetalCounterIndexValid(sampleBuffer, sampleIndex)) {
+        [self fail:@"sampleCountersInBuffer with an invalid sample buffer or index"];
+        return;
+    }
+    if (_sampleBuffers == nil) {
+        _sampleBuffers = [NSMutableArray array];
+        _sampleIndices = [NSMutableArray array];
+    }
+    [_sampleBuffers addObject:sampleBuffer];
+    [_sampleIndices addObject:@(sampleIndex)];
+    VVMetalRecording *recording = _recording;
+    id<MTLCounterSampleBuffer> buffer = sampleBuffer;
+    [_commands addObject:^(VkCommandBuffer cb) {
+        VVMetalCounterRecordWrite(recording, cb, buffer, sampleIndex, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }];
+}
+
+- (void)vvSetPassCounters:(VVMetalPassCounters *)counters
+{
+    _passCounters = counters;
 }
 
 - (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping API_AVAILABLE(macos(26.0))
@@ -1972,14 +2233,28 @@ _Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDra
     }
 }
 
+// 통과 제어 셰이더가 4바이트 단위로 읽으므로 오프셋과 instanceStride는 4의 배수여야 한다(계수 구조체는 8·12바이트).
 - (void)setTessellationFactorBuffer:(nullable id <MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride
 {
-    [self failUnsupported:"setTessellationFactorBuffer:offset:instanceStride:"];
+    if (buffer != nil && ![(id)buffer isKindOfClass:[VVMetalBuffer class]]) {
+        [self fail:@"setTessellationFactorBuffer: buffer from another device"];
+        return;
+    }
+    if ((offset % 4) != 0 || (instanceStride % 4) != 0 || offset > UINT32_MAX || instanceStride > UINT32_MAX) {
+        [self failUnsupported:"setTessellationFactorBuffer with an offset or stride that is not a multiple of 4"];
+        return;
+    }
+    _tessFactorBuffer = (VVMetalBuffer *)buffer;
+    _tessFactorOffset = (uint32_t)offset;
+    _tessFactorStride = (uint32_t)instanceStride;
 }
 
+// 계수 배율은 파이프라인의 tessellationFactorScaleEnabled일 때만 쓰인다. 그 파이프라인은 만들지 않으므로(WI-32.006) 1만 받는다.
 - (void)setTessellationFactorScale:(float)scale
 {
-    [self failUnsupported:"setTessellationFactorScale:"];
+    if (scale != 1.0f) {
+        [self failUnsupported:"setTessellationFactorScale with a scale other than 1"];
+    }
 }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index

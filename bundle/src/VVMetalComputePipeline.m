@@ -5,6 +5,7 @@
 // 크기, 100+n = [[threadgroup(n)]] 워드 수)를 채운다. 변환 결과는 실행 중에 검증하지 않는다(REQ-101 v2.9).
 // 변환기 안의 LLVM 비트코드 리더는 망가진 입력에서 프로세스를 죽일 수 있다(NFR-019 v2.9). 그 입력은 Metal이 만든
 // 함수 객체에서만 오지만, 앱이 준 망가진 metallib에서 나올 수 있다(MA-45). 멈춰서 메모리를 늘리는 경우는 감시가 끝낸다.
+#import "VVMetalFunctionTable.h"
 #import "VVMetalComputePipeline.h"
 
 #import "VVMetalResourceHeap.h"
@@ -102,6 +103,8 @@ static BOOL spirvUsesInt64(const uint32_t *words, size_t count)
     uint32_t _optionalBufferMask;
     VVMetalBuffer *_zeroBuffer;  // _optionalBufferMask가 0이 아닐 때만
     NSArray *_reflected;  // 인자 정보(WI-29.010)
+    // 변환기에 넘긴 연결 함수 이름(순서대로). 함수 핸들의 번호는 이 순번 + 1이다(WI-32.004)
+    NSArray<NSString *> *_linkedNames;
     VkShaderModule _shader;
     VkDescriptorSetLayout _setLayout;
     VkPipelineLayout _pipelineLayout;
@@ -218,6 +221,11 @@ static NSData *functionBitcode(id<MTLFunction> function)
             [linkedBitcode addObject:data];
         }
     }
+    NSMutableArray<NSString *> *linkedNames = [NSMutableArray array];
+    for (NSUInteger i = 0; i < linkedBitcode.count; i++) {
+        [linkedNames addObject:@(linked[i].name)];
+    }
+    _linkedNames = linkedNames;
     const vvair2spv_options options = {.linked_functions = linked, .linked_function_count = linkedBitcode.count};
     const vvair2spv_status status = vvair2spv_convert_function(bitcode.bytes, bitcode.length, _functionName.UTF8String, &options, &converted);
     [guard stop];
@@ -579,9 +587,10 @@ static NSData *functionBitcode(id<MTLFunction> function)
     return 0;
 }
 
+// 간접 명령 버퍼(WI-32.003)는 인코더 메서드로 풀어 내므로 어떤 파이프라인이든 쓸 수 있다.
 - (BOOL)supportIndirectCommandBuffers
 {
-    return NO;
+    return YES;
 }
 
 // GPU 주소로 파이프라인을 가리키는 기능(argument buffer, 간접 명령)은 범위 밖이다.
@@ -600,11 +609,17 @@ static NSData *functionBitcode(id<MTLFunction> function)
     return 0;
 }
 
-#pragma mark 함수 표·연결 함수 (M7 범위 밖)
+#pragma mark 함수 테이블 (WI-32.004)
 
+// 파이프라인에 연결한 함수(linkedFunctions)만 핸들을 준다. 번호는 변환기에 넘긴 목록의 순번 + 1이다.
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
 {
-    return nil;
+    const NSUInteger index = function.name != nil ? [_linkedNames indexOfObject:function.name] : NSNotFound;
+    if (index == NSNotFound) {
+        os_log_error(VVMetalLog(), "compute pipeline %{public}@: %{public}@ is not a linked function", _functionName, function.name);
+        return nil;
+    }
+    return [[VVMetalFunctionHandle alloc] initWithFunction:function number:(uint32_t)(index + 1) device:_device];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
@@ -618,7 +633,7 @@ static NSData *functionBitcode(id<MTLFunction> function)
 
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
 {
-    return nil;
+    return [VVMetalVisibleFunctionTable tableWithDevice:_device functionCount:descriptor.functionCount];
 }
 
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor

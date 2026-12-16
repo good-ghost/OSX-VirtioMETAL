@@ -54,7 +54,8 @@ struct GenerateResult {
     ir::Stage stage = ir::Stage::Kernel;
     // 정점: 사용자 출력의 varying 이름(Location 순서). 조각: 입력 Location에 쓴 이름 목록(링크한 목록 또는 입력 순서).
     std::vector<std::string> varyings;
-    uint32_t vertexInputMask = 0;   // 정점: [[attribute(n)]] 번호(비트 n)
+    uint32_t vertexInputMask = 0;   // 정점: [[attribute(n)]] 번호(비트 n). TES는 stage_in 제어점 속성
+    uint32_t patchInputMask = 0;    // TES: 패치마다 하나인 stage_in 속성 번호(WI-32.006)
     uint32_t renderTargetMask = 0;  // 조각: [[color(n)]] 번호(비트 n)
     std::vector<Binding> bindings;  // 버퍼·텍스처·샘플러(binding 순)
     bool usesResourceHeap = false;     // set 2의 텍스처·샘플러 배열을 쓴다(argument buffer, WI-30.009)
@@ -66,7 +67,15 @@ struct GenerateOptions {
     // 조각 함수를 정점 함수와 이을 때 정점 결과의 varyings. 조각 입력의 Location은 이 목록의 번호다.
     // 없으면 조각 입력 순서대로 Location 0, 1, 2…를 준다(단독 변환).
     std::optional<std::vector<std::string>> varyings;
+    // 테셀레이션 뒤 정점 함수(WI-32.006): 파이프라인 서술자의 분할 방식(MTLTessellationPartitionMode)과 출력 감는 방향(MTLWinding).
+    uint32_t tessellationPartition = 0;
+    uint32_t tessellationWinding = 0;
 };
+
+// 테셀레이션 뒤 정점 함수(TES)가 받는 패치 값(WI-32.006). 번들이 만드는 TCS가 Location 0, Patch로 uvec2(패치 번호, 인스턴스 번호)를 낸다.
+constexpr uint32_t kTessPatchIdsLocation = 0;
+// stage_in 속성 n(제어점·패치)은 uvec4로 담겨 Location n+1로 온다. 제어점 수의 상한(Vulkan maxTessellationPatchSize의 최소 보장값).
+constexpr uint32_t kMaxPatchControlPoints = 32;
 
 // 나누어떨어지지 않는 격자(WI-29.010, METAL-DESIGN §5.3). 번들은 격자를 threadgroup 크기가 다른 조각들로 나눠 실행하므로, 조각의
 // 크기(SpecId 0~2)와 별도로 dispatch가 정한 크기를 SpecId 3~5로 준다. 0(기본값)이면 조각의 크기와 같다.

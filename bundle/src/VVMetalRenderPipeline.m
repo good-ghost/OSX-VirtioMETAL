@@ -97,6 +97,9 @@ static NSString *missingCapability(const uint32_t *words, size_t count, VVMetalV
                 {5347, f.argumentBuffers, "argument buffers (bufferDeviceAddress)"},
                 {45, f.imageCubeArray, "imageCubeArray (sampled)"},
                 {4427, f.shaderDrawParameters, "shaderDrawParameters"},
+                {3, f.tessellation, "tessellationShader"},
+                {69, f.shaderOutputLayer, "shaderOutputLayer"},
+                {70, f.shaderOutputViewportIndex, "shaderOutputViewportIndex"},
             };
             for (size_t n = 0; n < sizeof needs / sizeof needs[0]; n++) {
                 if (needs[n].capability == capability && !needs[n].supported) {
@@ -203,6 +206,35 @@ static int variantIndex(VkPrimitiveTopology topologyClass, VVMetalRasterMode ras
     return topology + (raster.lines ? 3 : 0) + (raster.depthClamp ? 6 : 0);
 }
 
+// 테셀레이션 통과 정점 셰이더의 입력 형식(정점 형식의 숫자 종류와 같아야 함, WI-32.006)
+static vvair2spv_tess_scalar tessScalarFor(MTLVertexFormat format)
+{
+    switch (format) {
+    case MTLVertexFormatUChar: case MTLVertexFormatUChar2: case MTLVertexFormatUChar3: case MTLVertexFormatUChar4:
+    case MTLVertexFormatUShort: case MTLVertexFormatUShort2: case MTLVertexFormatUShort3: case MTLVertexFormatUShort4:
+    case MTLVertexFormatUInt: case MTLVertexFormatUInt2: case MTLVertexFormatUInt3: case MTLVertexFormatUInt4:
+        return VVAIR2SPV_TESS_UINT;
+    case MTLVertexFormatChar: case MTLVertexFormatChar2: case MTLVertexFormatChar3: case MTLVertexFormatChar4:
+    case MTLVertexFormatShort: case MTLVertexFormatShort2: case MTLVertexFormatShort3: case MTLVertexFormatShort4:
+    case MTLVertexFormatInt: case MTLVertexFormatInt2: case MTLVertexFormatInt3: case MTLVertexFormatInt4:
+        return VVAIR2SPV_TESS_INT;
+    default:
+        return VVAIR2SPV_TESS_FLOAT;
+    }
+}
+
+// 패치 속성은 제어 셰이더가 버퍼에서 32비트 값으로 읽는다. 32비트 형식만 받는다(값의 수, 아니면 0).
+static uint32_t patchComponents(MTLVertexFormat format)
+{
+    switch (format) {
+    case MTLVertexFormatFloat: case MTLVertexFormatInt: case MTLVertexFormatUInt: return 1;
+    case MTLVertexFormatFloat2: case MTLVertexFormatInt2: case MTLVertexFormatUInt2: return 2;
+    case MTLVertexFormatFloat3: case MTLVertexFormatInt3: case MTLVertexFormatUInt3: return 3;
+    case MTLVertexFormatFloat4: case MTLVertexFormatInt4: case MTLVertexFormatUInt4: return 4;
+    default: return 0;
+    }
+}
+
 #ifdef VV_DEBUG
 // 렌더 상태 기록(WI-21.001): 같은 파이프라인 상태면 같은 문자열이 되게 공개 서술자 값만 쓴다.
 static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
@@ -266,6 +298,21 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
     VkFormat _depthFormat;
     VkFormat _stencilFormat;
     BOOL _counted;
+    // 테셀레이션(WI-32.006, METAL-DESIGN §5.12): 정점 함수가 테셀레이션 뒤 함수면 패치 종류(MTLPatchType)가 0이 아니다.
+    // 정점 단계는 통과 정점 셰이더 → 통과 제어 셰이더 → 변환한 TES가 된다.
+    uint32_t _patchType;
+    MTLTessellationPartitionMode _tessPartition;
+    MTLWinding _tessWinding;
+    MTLTessellationFactorStepFunction _tessStep;
+    float _maxTessFactor;
+    VkShaderModule _tessShaders[2];  // 통과 정점, 통과 제어
+    // stage_in 제어점·패치 속성(2단계): 제어점이 있으면 Vulkan 패치 정점 수 = 함수의 제어점 수, 없으면 1
+    uint32_t _patchControlPoints;
+    uint32_t _verticesPerPatch;
+    uint32_t _patchBufferMask;  // 패치 속성을 담은 버퍼 번호(제어 셰이더가 set 0 binding n으로 읽음)
+    MTLVertexDescriptor *_vertexDescriptor;
+    NSMutableData *_tessAttributes;  // vvair2spv_tess_attribute 배열
+    MTLTessellationControlPointIndexType _controlPointIndexType;
 }
 
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)device
@@ -335,7 +382,11 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
     for (NSUInteger i = 0; i < link.count; i++) {
         names[i] = link[i].UTF8String;
     }
-    const vvair2spv_options options = {.link_varyings = link != nil ? 1 : 0, .varyings = names, .varying_count = link.count};
+    const vvair2spv_options options = {.link_varyings = link != nil ? 1 : 0,
+                                       .varyings = names,
+                                       .varying_count = link.count,
+                                       .tessellation_partition = (uint32_t)_tessPartition,
+                                       .tessellation_winding = (uint32_t)_tessWinding};
     vvair2spv_result converted;
     VVMetalConversionGuard *guard = [VVMetalConversionGuard guardForConversionOf:function.name];
 #ifdef VV_DEBUG
@@ -386,7 +437,16 @@ static NSString *traceNameOf(MTLRenderPipelineDescriptor *d)
         *varyingsOut = varyings;
         *vertexInputMask = converted.vertex_input_mask;
         _reflected[stage] = VVMetalBindingsFromResult(&converted);
-        failure = [self createSetLayoutForStage:stage bindings:converted.bindings count:converted.binding_count];
+        if (stage == VVMetalStageVertex) {
+            _patchType = converted.patch_type;  // set layout이 테셀레이션 단계를 알아야 한다
+            _patchControlPoints = converted.patch_control_points;
+            if (_patchType != 0) {
+                failure = [self collectTessAttributes:converted.vertex_input_mask patchMask:converted.patch_input_mask];
+            }
+        }
+        if (failure == nil) {
+            failure = [self createSetLayoutForStage:stage bindings:converted.bindings count:converted.binding_count];
+        }
     }
     vvair2spv_result_free(&converted);
     return failure;
@@ -431,11 +491,53 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     return sampler;
 }
 
+// stage_in 속성을 정점 서술자에서 찾아 통과 셰이더의 속성 목록을 만든다(WI-32.006 2단계). 제어점 속성은 정점 입력(속성마다
+// 숫자 종류), 패치 속성(stepFunction PerPatch)은 제어 셰이더가 버퍼에서 읽는다.
+- (NSError *)collectTessAttributes:(uint32_t)controlMask patchMask:(uint32_t)patchMask
+{
+    _tessAttributes = [NSMutableData data];
+    _verticesPerPatch = controlMask != 0 ? _patchControlPoints : 1;
+    MTLVertexDescriptor *vd = _vertexDescriptor;
+    for (uint32_t location = 0; location < 31; location++) {
+        const uint32_t bit = 1u << location;
+        if (((controlMask | patchMask) & bit) == 0) {
+            continue;
+        }
+        MTLVertexAttributeDescriptor *attribute = vd.attributes[location];
+        if (vd == nil || attribute.format == MTLVertexFormatInvalid) {
+            return pipelineError(MTLLibraryErrorCompileFailure,
+                                 [NSString stringWithFormat:@"stage_in attribute %u is used but not described", location]);
+        }
+        vvair2spv_tess_attribute a = {.location = location, .scalar = tessScalarFor(attribute.format)};
+        if ((patchMask & bit) != 0) {
+            MTLVertexBufferLayoutDescriptor *layout = vd.layouts[attribute.bufferIndex];
+            a.per_patch = 1;
+            a.components = patchComponents(attribute.format);
+            a.buffer_index = (uint32_t)attribute.bufferIndex;
+            a.offset = (uint32_t)attribute.offset;
+            a.stride = (uint32_t)layout.stride;
+            if (a.components == 0 || layout.stepFunction != MTLVertexStepFunctionPerPatch || attribute.bufferIndex >= VVAIR2SPV_TESS_FACTOR_BINDING ||
+                (attribute.offset % 4) != 0 || (layout.stride % 4) != 0) {
+                return pipelineError(MTLLibraryErrorUnsupported,
+                                     [NSString stringWithFormat:@"per-patch attribute %u (format %lu): only 32-bit formats, step function "
+                                                                @"perPatch and 4-byte aligned offsets are supported",
+                                                                location, (unsigned long)attribute.format]);
+            }
+            _patchBufferMask |= 1u << attribute.bufferIndex;
+        }
+        [_tessAttributes appendBytes:&a length:sizeof a];
+    }
+    return nil;
+}
+
 - (NSError *)createSetLayoutForStage:(int)stage bindings:(const vvair2spv_binding *)bindings count:(size_t)count
 {
-    VkDescriptorSetLayoutBinding layout[count > 0 ? count : 1];
+    VkDescriptorSetLayoutBinding layout[count + 32];
     VkSampler immutable[count > 0 ? count : 1];
-    const VkShaderStageFlags stageFlag = stage == VVMetalStageVertex ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+    const BOOL tessellated = stage == VVMetalStageVertex && _patchType != 0;
+    const VkShaderStageFlags stageFlag = stage == VVMetalStageFragment ? VK_SHADER_STAGE_FRAGMENT_BIT
+                                         : tessellated                ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+                                                                      : VK_SHADER_STAGE_VERTEX_BIT;
     for (size_t i = 0; i < count; i++) {
         const VkDescriptorType type = VVMetalDescriptorType(&bindings[i]);
         layout[i] = (VkDescriptorSetLayoutBinding){
@@ -454,9 +556,36 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
             [_bindings[stage] appendBytes:&record length:sizeof record];
         }
     }
+    uint32_t total = (uint32_t)count;
+    if (tessellated) {
+        // 통과 제어 셰이더가 읽는 계수 버퍼(인코더의 setTessellationFactorBuffer)와 패치 속성 버퍼. TES도 같은 버퍼 번호를
+        // [[buffer(n)]]로 쓰면 그 binding에 제어 단계를 더한다.
+        layout[total++] = (VkDescriptorSetLayoutBinding){.binding = VVAIR2SPV_TESS_FACTOR_BINDING,
+                                                         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                         .descriptorCount = 1,
+                                                         .stageFlags = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT};
+        for (uint32_t b = 0; b < 31; b++) {
+            if ((_patchBufferMask & (1u << b)) == 0) {
+                continue;
+            }
+            BOOL shared = NO;
+            for (size_t i = 0; i < count; i++) {
+                if (layout[i].binding == b && layout[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+                    layout[i].stageFlags |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+                    shared = YES;
+                }
+            }
+            if (!shared) {
+                layout[total++] = (VkDescriptorSetLayoutBinding){.binding = b,
+                                                                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                                 .descriptorCount = 1,
+                                                                 .stageFlags = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT};
+            }
+        }
+    }
     const VkDescriptorSetLayoutCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = (uint32_t)count,
+        .bindingCount = total,
         .pBindings = layout,
     };
     const VkResult result = ((PFN_vkCreateDescriptorSetLayout)[_vulkan deviceProcAddr:"vkCreateDescriptorSetLayout"])(
@@ -485,12 +614,24 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
         return pipelineError(MTLLibraryErrorUnsupported, @"alpha to one");
     }
     _alphaToOne = d.alphaToOneEnabled;
+    _tessPartition = d.tessellationPartitionMode;
+    _tessWinding = d.tessellationOutputWindingOrder;
+    _tessStep = d.tessellationFactorStepFunction;
+    _maxTessFactor = (float)d.maxTessellationFactor;
+    _vertexDescriptor = d.vertexDescriptor;
+    _controlPointIndexType = d.tessellationControlPointIndexType;
     // 1. 정점 → 조각(정점의 varyings로 잇기)
     NSArray<NSString *> *varyings = nil;
     uint32_t vertexInputs = 0;
     NSError *failure = [self convertFunction:d.vertexFunction stage:VVMetalStageVertex link:nil varyings:&varyings vertexInputMask:&vertexInputs];
     if (failure != nil) {
         return failure;
+    }
+    if (_patchType != 0) {
+        failure = [self setUpTessellation:d];
+        if (failure != nil) {
+            return failure;
+        }
     }
     const BOOL hasFragment = d.fragmentFunction != nil && d.rasterizationEnabled;
     _hasFragment = hasFragment;
@@ -512,10 +653,14 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
         return pipelineError(MTLLibraryErrorInternal, @"argument buffer descriptor arrays not created");
     }
     const VkDescriptorSetLayout sets[VVMetalHeapDescriptorSet + 1] = {_setLayouts[VVMetalStageVertex], _setLayouts[VVMetalStageFragment], heap.layout};
+    // 테셀레이션: 통과 제어 셰이더의 push constant(계수 버퍼 오프셋, instanceStride)
+    const VkPushConstantRange tessPush = {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, VVAIR2SPV_TESS_PUSH_CONSTANT_BYTES};
     const VkPipelineLayoutCreateInfo layoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = heap != nil ? VVMetalHeapDescriptorSet + 1 : VVMetalStageCount,
         .pSetLayouts = sets,
+        .pushConstantRangeCount = _patchType != 0 ? 1u : 0u,
+        .pPushConstantRanges = &tessPush,
     };
     VkResult result = ((PFN_vkCreatePipelineLayout)[_vulkan deviceProcAddr:"vkCreatePipelineLayout"])(_vulkan.device, &layoutInfo, NULL,
                                                                                                     &_pipelineLayout);
@@ -635,8 +780,8 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     }
 
     // 4. VkPipeline(만들 때의 묶음. 지정하지 않았으면 삼각형을 먼저 만들고 다른 묶음은 처음 그릴 때, WI-19.002)
-    _topologyClass = topologyForClass(d.inputPrimitiveTopology);
-    _topologyClassSpecified = d.inputPrimitiveTopology != MTLPrimitiveTopologyClassUnspecified;
+    _topologyClass = _patchType != 0 ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : topologyForClass(d.inputPrimitiveTopology);
+    _topologyClassSpecified = _patchType != 0 || d.inputPrimitiveTopology != MTLPrimitiveTopologyClassUnspecified;
     _rasterizerDiscard = !d.rasterizationEnabled;
     _alphaToCoverage = d.alphaToCoverageEnabled;
     result = [self createPipelineWithTopology:_topologyClass raster:(VVMetalRasterMode){NO, NO} pipeline:&_pipeline];
@@ -648,14 +793,91 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     return nil;
 }
 
+// 테셀레이션 파이프라인의 조건을 보고 통과 셰이더를 만든다(WI-32.006). 1단계: 제어점은 함수가 버퍼에서 직접 읽는다(stage_in 없음).
+- (NSError *)setUpTessellation:(MTLRenderPipelineDescriptor *)d
+{
+    if (!_vulkan.features.tessellation) {
+        return pipelineError(MTLLibraryErrorUnsupported, @"the Vulkan device has no tessellation shaders");
+    }
+    if (d.tessellationFactorScaleEnabled) {
+        return pipelineError(MTLLibraryErrorUnsupported, @"tessellation factor scale is not supported");
+    }
+    if (d.tessellationFactorFormat != MTLTessellationFactorFormatHalf) {
+        return pipelineError(MTLLibraryErrorUnsupported, @"tessellation factor format");
+    }
+    if (d.tessellationPartitionMode > MTLTessellationPartitionModeFractionalEven || d.tessellationOutputWindingOrder > MTLWindingCounterClockwise ||
+        d.tessellationFactorStepFunction > MTLTessellationFactorStepFunctionPerPatchAndPerInstance) {
+        return pipelineError(MTLLibraryErrorUnsupported, @"tessellation partition, winding or step function");
+    }
+    if (d.maxTessellationFactor < 1 || d.maxTessellationFactor > _vulkan.features.maxTessellationLevel) {
+        return pipelineError(MTLLibraryErrorUnsupported, [NSString stringWithFormat:@"maxTessellationFactor %lu (the device supports %u)",
+                                                                                    (unsigned long)d.maxTessellationFactor,
+                                                                                    _vulkan.features.maxTessellationLevel]);
+    }
+    if (_verticesPerPatch > _vulkan.features.maxPatchVertices) {
+        return pipelineError(MTLLibraryErrorUnsupported, [NSString stringWithFormat:@"patch with %u control points", _verticesPerPatch]);
+    }
+    vvair2spv_result shaders[2];
+    const vvair2spv_status status =
+        vvair2spv_tessellation_shaders(_verticesPerPatch, _tessAttributes.bytes, _tessAttributes.length / sizeof(vvair2spv_tess_attribute),
+                                       &shaders[0], &shaders[1]);
+    NSError *failure = nil;
+    if (status != VVAIR2SPV_OK) {
+        failure = pipelineError(libraryErrorForStatus(status), [NSString stringWithFormat:@"tessellation shaders: %s",
+                                                                                          shaders[0].error != NULL ? shaders[0].error : "failed"]);
+    }
+    for (int i = 0; i < 2 && failure == nil; i++) {
+        const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                               .codeSize = shaders[i].word_count * sizeof(uint32_t),
+                                               .pCode = shaders[i].words};
+        const VkResult result =
+            ((PFN_vkCreateShaderModule)[_vulkan deviceProcAddr:"vkCreateShaderModule"])(_vulkan.device, &info, NULL, &_tessShaders[i]);
+        if (result != VK_SUCCESS) {
+            failure = pipelineError(MTLLibraryErrorInternal, [NSString stringWithFormat:@"vkCreateShaderModule (tessellation) %d", result]);
+        }
+    }
+    vvair2spv_result_free(&shaders[0]);
+    vvair2spv_result_free(&shaders[1]);
+    return failure;
+}
+
 // buildFromDescriptor:가 남긴 상태(셰이더, layout, 정점 입력, 혼합, 첨부 형식)로 VkPipeline 하나를 만든다.
 - (VkResult)createPipelineWithTopology:(VkPrimitiveTopology)topology raster:(VVMetalRasterMode)mode pipeline:(VkPipeline *)pipeline
 {
     const BOOL hasFragment = _hasFragment;
-    const VkPipelineShaderStageCreateInfo stages[2] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = _shaders[0], .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = _shaders[1], .pName = "main"},
-    };
+    const BOOL tessellated = _patchType != 0;
+    // 통과 제어 셰이더의 특수화 상수(converter TessShaders, VVAIR2SPV_TESS_SPEC_*)
+    const struct {
+        uint32_t quad, pow2, step;
+        float maxFactor;
+    } tessValues = {_patchType == MTLPatchTypeQuad ? 1u : 0u, _tessPartition == MTLTessellationPartitionModePow2 ? 1u : 0u, (uint32_t)_tessStep,
+                    _maxTessFactor};
+    const VkSpecializationMapEntry tessEntries[4] = {
+        {VVAIR2SPV_TESS_SPEC_QUAD, 0, 4}, {VVAIR2SPV_TESS_SPEC_POW2, 4, 4}, {VVAIR2SPV_TESS_SPEC_STEP, 8, 4}, {VVAIR2SPV_TESS_SPEC_MAX_FACTOR, 12, 4}};
+    const VkSpecializationInfo tessSpecialization = {4, tessEntries, sizeof tessValues, &tessValues};
+    VkPipelineShaderStageCreateInfo stages[4];
+    uint32_t stageCount = 0;
+    if (tessellated) {
+        stages[stageCount++] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = _tessShaders[0], .pName = "main"};
+        stages[stageCount++] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                                 .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                                                                 .module = _tessShaders[1],
+                                                                 .pName = "main",
+                                                                 .pSpecializationInfo = &tessSpecialization};
+    }
+    stages[stageCount++] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                             .stage = tessellated ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+                                                                                  : VK_SHADER_STAGE_VERTEX_BIT,
+                                                             .module = _shaders[0],
+                                                             .pName = "main"};
+    if (hasFragment) {
+        stages[stageCount++] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = _shaders[1], .pName = "main"};
+    }
+    // 패치 정점 수: stage_in 제어점이 없으면 1(통과 정점 셰이더가 패치 번호를 넘김), 있으면 함수의 제어점 수
+    const VkPipelineTessellationStateCreateInfo tessellation = {.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+                                                                .patchControlPoints = _verticesPerPatch};
     const VkPipelineVertexInputStateCreateInfo vertexInput = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = _bindingCount,
@@ -667,8 +889,8 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = topology,
     };
-    const VkPipelineViewportStateCreateInfo viewport = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    // 뷰포트·가위 수도 동적 상태(WI-32.006, Vulkan 1.3 VIEWPORT_WITH_COUNT): 그리기마다 인코더가 정한 수를 건다
+    const VkPipelineViewportStateCreateInfo viewport = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     const VkPipelineRasterizationStateCreateInfo raster = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .rasterizerDiscardEnable = _rasterizerDiscard,
@@ -689,7 +911,7 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
         .pAttachments = _blends,
     };
     const VkDynamicState dynamics[] = {
-        VK_DYNAMIC_STATE_VIEWPORT,           VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
         VK_DYNAMIC_STATE_CULL_MODE,          VK_DYNAMIC_STATE_FRONT_FACE,
         VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,  VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
@@ -714,8 +936,9 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     const VkGraphicsPipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &rendering,
-        .stageCount = hasFragment ? 2u : 1u,
+        .stageCount = stageCount,
         .pStages = stages,
+        .pTessellationState = tessellated ? &tessellation : NULL,
         .pVertexInputState = &vertexInput,
         .pInputAssemblyState = &assembly,
         .pViewportState = &viewport,
@@ -782,6 +1005,11 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     if (_pipelineLayout != VK_NULL_HANDLE) {
         ((PFN_vkDestroyPipelineLayout)[_vulkan deviceProcAddr:"vkDestroyPipelineLayout"])(device, _pipelineLayout, NULL);
     }
+    for (int i = 0; i < 2; i++) {
+        if (_tessShaders[i] != VK_NULL_HANDLE) {
+            ((PFN_vkDestroyShaderModule)[_vulkan deviceProcAddr:"vkDestroyShaderModule"])(device, _tessShaders[i], NULL);
+        }
+    }
     for (int s = 0; s < VVMetalStageCount; s++) {
         if (_setLayouts[s] != VK_NULL_HANDLE) {
             ((PFN_vkDestroyDescriptorSetLayout)[_vulkan deviceProcAddr:"vkDestroyDescriptorSetLayout"])(device, _setLayouts[s], NULL);
@@ -793,6 +1021,31 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
 }
 
 #pragma mark 내부 접근
+
+- (uint32_t)patchType
+{
+    return _patchType;
+}
+
+- (uint32_t)verticesPerPatch
+{
+    return _verticesPerPatch;
+}
+
+- (uint32_t)patchControlPoints
+{
+    return _patchControlPoints;
+}
+
+- (uint32_t)patchBufferMask
+{
+    return _patchBufferMask;
+}
+
+- (MTLTessellationControlPointIndexType)controlPointIndexType
+{
+    return _controlPointIndexType;
+}
 
 - (BOOL)usesResourceHeap
 {
@@ -911,9 +1164,10 @@ VVMetalSamplerState *VVMetalConstantSampler(id<MTLDevice> device, VVMetalVulkan 
     return 0;
 }
 
+// 간접 명령 버퍼(WI-32.003)는 인코더 메서드로 풀어 내므로 어떤 파이프라인이든 쓸 수 있다.
 - (BOOL)supportIndirectCommandBuffers
 {
-    return NO;
+    return YES;
 }
 
 - (NSUInteger)maxTotalThreadsPerObjectThreadgroup

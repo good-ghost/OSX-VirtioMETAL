@@ -3,6 +3,7 @@
 // 인코더를 처음 만들 때 Vulkan 기록(VVMetalRecording)을 시작하고, commit 때 기록을 끝내 제출한다(WI-11.006).
 // 기록된 명령이 없는 명령 버퍼는 Vulkan 명령 버퍼 없이 semaphore 신호만 제출한다. 기록은 완료 통지 뒤에 해제한다.
 // 인코더: blit(WI-11.006). compute는 WI-11.007.
+#import "VVMetalCounters.h"
 #import "VVMetalCommandQueue.h"
 
 #import "VVMetalBlitEncoder.h"
@@ -602,10 +603,22 @@ static void signalEvent(VVMetalEventStep *step)
     return recording != nil ? [VVMetalBlitEncoder encoderWithOwner:self recording:recording device:_device] : nil;
 }
 
-// pass descriptor의 샘플 버퍼(카운터)는 지원하지 않으므로 무시한다.
+// pass descriptor의 샘플 버퍼(카운터, WI-32.002): 인코더 시작·끝에 시각을 쓴다. Metal의 첨부 수는 4다.
+static const NSUInteger kPassSampleBufferAttachments = 4;
+
 - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor
 {
-    return [self blitCommandEncoder];
+    VVMetalBlitEncoder *encoder = (VVMetalBlitEncoder *)[self blitCommandEncoder];
+    VVMetalPassCounters *counters = [VVMetalPassCounters countersFromAttachments:descriptor.sampleBufferAttachments
+                                                                           count:kPassSampleBufferAttachments
+                                                                     startOfPass:@"startOfEncoderSampleIndex"
+                                                                       endOfPass:@"endOfEncoderSampleIndex"
+                                                                   otherStartKey:nil
+                                                                     otherEndKey:nil];
+    if (encoder != nil && counters != nil) {
+        [encoder vvBeginPassCounters:counters];
+    }
+    return encoder;
 }
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
@@ -620,10 +633,19 @@ static void signalEvent(VVMetalEventStep *step)
     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 }
 
-// pass descriptor의 샘플 버퍼(카운터)는 지원하지 않으므로 무시한다.
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
 {
-    return [self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
+    VVMetalComputeEncoder *encoder = (VVMetalComputeEncoder *)[self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
+    VVMetalPassCounters *counters = [VVMetalPassCounters countersFromAttachments:descriptor.sampleBufferAttachments
+                                                                           count:kPassSampleBufferAttachments
+                                                                     startOfPass:@"startOfEncoderSampleIndex"
+                                                                       endOfPass:@"endOfEncoderSampleIndex"
+                                                                   otherStartKey:nil
+                                                                     otherEndKey:nil];
+    if (encoder != nil && counters != nil) {
+        [encoder vvBeginPassCounters:counters];
+    }
+    return encoder;
 }
 
 // 렌더 패스(WI-15.006). 장치에 동적 렌더링이 없거나 패스 서술자가 맞지 않으면 nil.
@@ -640,6 +662,16 @@ static void signalEvent(VVMetalEventStep *step)
     VVMetalRenderEncoder *encoder = [VVMetalRenderEncoder encoderWithOwner:self recording:recording device:_device descriptor:descriptor];
     if (encoder == nil) {
         [self encoderEnded];  // 만들지 못한 인코더: 다음 인코더를 받을 수 있게 한다
+        return nil;
+    }
+    VVMetalPassCounters *counters = [VVMetalPassCounters countersFromAttachments:descriptor.sampleBufferAttachments
+                                                                           count:kPassSampleBufferAttachments
+                                                                     startOfPass:@"startOfVertexSampleIndex"
+                                                                       endOfPass:@"endOfVertexSampleIndex"
+                                                                   otherStartKey:@"startOfFragmentSampleIndex"
+                                                                     otherEndKey:@"endOfFragmentSampleIndex"];
+    if (counters != nil) {
+        [encoder vvSetPassCounters:counters];
     }
     return encoder;
 }

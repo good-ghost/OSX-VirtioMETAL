@@ -31,7 +31,7 @@ VV_TEST(linked_functions_are_inlined)
     const std::vector<uint8_t> mix = vvair2spv::test::readFixture("linked.mixValues.bc"), store = vvair2spv::test::readFixture("linked.storeScaled.bc");
     const vvair2spv_linked_function linked[2] = {{mix.data(), mix.size(), "mixValues"}, {store.data(), store.size(), "storeScaled"}};
     for (const size_t given : {size_t{2}, size_t{1}}) {
-        const vvair2spv_options options = {0, nullptr, 0, linked, given};
+        const vvair2spv_options options = {0, nullptr, 0, linked, given, 0, 0};
         vvair2spv_result result;
         const vvair2spv_status status = vvair2spv_convert_function(kernel.data(), kernel.size(), "linked_kernel", &options, &result);
         if (given == 2) {

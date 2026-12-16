@@ -20,6 +20,10 @@ inline constexpr uint32_t kAnswerSurfaceSetIDMode = 1u << 1;  // type 0 선택�
 inline constexpr uint32_t kAnswerType4Query = 1u << 2;        // type 4 선택자 0에 성공
 inline constexpr uint32_t kAnswerSurfaceShape = 1u << 3;      // type 0 선택자 9(SetShape)·17(SetShapeBackingAndLength)에 성공
 inline constexpr uint32_t kAnswerType4Rest = 1u << 6;         // type 4 선택자 4·7·8에 성공
+// WI-33.001(관찰 실험, NFR-020): Apple 가속기 kext의 공개 Info.plist에 있는 IOAccelDisplayPipeCapabilities
+// {DisplayPipeSupported, TransactionsSupported}를 가속기 서비스에 붙이고, WindowServer가 더 여는 user client를 기록한다.
+inline constexpr uint32_t kPublishDisplayPipeCaps = 1u << 7;
+inline constexpr uint32_t kProbeOtherTypes = 1u << 8;  // kEnable과 함께: 0·4 밖의 type도 기록용으로 연다(5와 Venus 연결 제외)
 inline constexpr uint32_t kType4ValueShift = 4;               // type 4 선택자 0의 scalar 출력: 0 → 0, 1 → 1, 2 → 입력 그대로
 inline constexpr uint32_t kType4ValueMask = 3u;
 } // namespace vv::ucprobe

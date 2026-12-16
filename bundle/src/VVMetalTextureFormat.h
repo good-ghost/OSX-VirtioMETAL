@@ -12,6 +12,13 @@ typedef struct {
     BOOL sRGB;
     BOOL alphaOnly;  // A8Unorm: R8로 저장하고 셰이더가 읽을 때 (0, 0, 0, R)로 스위즐한다(WI-15.007)
     BOOL compressed; // BC: 4×4 텍셀이 블록 하나(WI-30.006)
+    // Depth24Unorm_Stencil8(WI-32.005): 장치에 D24S8이 없어 D32S8로 대체한 형식. 깊이 비교·표본은 float32라 같거나 더
+    // 정확하지만, 깊이 면을 버퍼로 복사하면 24비트 정수가 아니어서 복사는 지원하지 않는다.
+    BOOL depthSubstitute;
+    // ASTC LDR(WI-32.005): 장치에 ASTC가 없어 RGBA8(sRGB는 RGBA8 sRGB)로 저장하고 올릴 때 블록을 푼다(VVAstcDecode.h).
+    // 블록 한 변의 텍셀 수. 0이면 ASTC가 아니다. 저장 형식이 압축이 아니므로 compressed는 NO이고 크기는 텍셀 단위다.
+    uint8_t astcWidth;
+    uint8_t astcHeight;
 } VVMetalFormatInfo;
 
 // 지원하는 형식이면 YES. 비디오 형식(YUV), 깊이 24비트, BC가 아닌 압축 형식(ASTC·ETC·PVRTC)은 없다. BC는 장치가 지원할 때만

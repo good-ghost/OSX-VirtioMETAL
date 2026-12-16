@@ -308,11 +308,15 @@ static void testDepthBias(void)
 static void testUnsupportedIsAnError(void)
 {
     uint32_t p[4];
+    // 뷰포트 여러 개는 WI-32.006부터 지원한다. Metal 한도(16)를 넘는 수는 여전히 오류다.
     check(!render(NO, ^(id<MTLRenderCommandEncoder> e) {
-        const MTLViewport views[2] = {{0, 0, 2, 2, 0, 1}, {0, 0, 1, 1, 0, 1}};
-        [e setViewports:views count:2];
+        MTLViewport views[17];
+        for (int i = 0; i < 17; i++) {
+            views[i] = (MTLViewport){0, 0, 2, 2, 0, 1};
+        }
+        [e setViewports:views count:17];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-    }, p), "unsupported: more than one viewport is an error");
+    }, p), "unsupported: more viewports than the device supports is an error");
     check(render(NO, ^(id<MTLRenderCommandEncoder> e) {
         [e setTriangleFillMode:MTLTriangleFillModeFill];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];

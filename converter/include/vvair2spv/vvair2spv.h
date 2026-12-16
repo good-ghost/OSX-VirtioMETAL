@@ -148,6 +148,14 @@ typedef struct vvair2spv_result {
     /* 버퍼·threadgroup 메모리·텍스처·샘플러 인자의 이름과 형식(선언 순서, WI-29.010). */
     vvair2spv_argument *arguments;
     size_t argument_count;
+    /* 테셀레이션 뒤 정점 함수(WI-32.006): 패치 종류(0 아님, 1 삼각형, 2 사각형 = MTLPatchType)와 제어점 수. 결과는 Vulkan
+     * 테셀레이션 평가 셰이더(TES)이고, Location 0의 Patch 입력 uvec2(패치 번호, 인스턴스 번호)를 앞 단계가 채워야 한다. */
+    uint32_t patch_type;
+    uint32_t patch_control_points;
+    /* 테셀레이션 뒤 정점 함수의 stage_in: vertex_input_mask는 제어점 속성, patch_input_mask는 패치마다 하나인 속성(비트 n =
+     * [[attribute(n)]]). 앞 단계가 속성 n을 32비트 값 그대로 uvec4에 담아 Location n+1로 넘겨야 한다(제어점은 정점마다 배열,
+     * 패치 속성은 Patch). */
+    uint32_t patch_input_mask;
 } vvair2spv_result;
 
 /* 조각 함수를 정점 함수와 이을 때 준다. link_varyings가 0이 아니면 조각 입력의 Location은 varyings 목록의 번호이고,
@@ -159,6 +167,10 @@ typedef struct vvair2spv_options {
     /* 파이프라인 서술자의 linkedFunctions(WI-29.010b): 셰이더가 이름으로 부르는 다른 함수의 AIR 비트코드. 인라인한다. */
     const struct vvair2spv_linked_function *linked_functions;
     size_t linked_function_count;
+    /* 테셀레이션 뒤 정점 함수(WI-32.006)를 바꿀 때만 쓴다. 값은 Metal API 열거와 같은 번호다
+     * (MTLTessellationPartitionMode, MTLWinding). 0은 Metal 기본값(pow2, clockwise)이다. */
+    uint32_t tessellation_partition;
+    uint32_t tessellation_winding;
 } vvair2spv_options;
 
 typedef struct vvair2spv_linked_function {
@@ -182,6 +194,37 @@ vvair2spv_status vvair2spv_describe_function(const void *bitcode, size_t size, c
 /* constexpr sampler 값(vvair2spv_binding.sampler_state)을 푼다. 관찰하지 않은 비트·값이 있으면 VVAIR2SPV_UNSUPPORTED
  * (METAL-ANALYSIS MA-62). */
 vvair2spv_status vvair2spv_decode_constant_sampler(const uint64_t state[2], vvair2spv_sampler_desc *out);
+
+/* 테셀레이션 통과 셰이더(WI-32.006, METAL-DESIGN §5.12). 테셀레이션 뒤 정점 함수(TES) 앞에 둘 정점 셰이더와 제어 셰이더를
+ * 파이프라인마다 만든다. vertices_per_patch: stage_in 제어점이 없으면 1(패치마다 정점 하나), 있으면 함수의 제어점 수.
+ * 정점 셰이더: 제어점 속성 n(정점 입력 Location n)을 32비트 그대로 uvec4로 Location n+1에, uvec2(정점 번호 / vertices_per_patch,
+ *   인스턴스 번호)를 Location 0에 낸다. 그리기는 firstVertex = patchStart × vertices_per_patch(색인 그리기는 firstIndex).
+ * 제어 셰이더: 제어점 속성을 옮기고, 계수 버퍼를 읽어 TessLevel을 정하고, Patch 출력으로 uvec2(패치 번호, 인스턴스 번호)
+ *   (Location 0)와 패치 속성(Location n+1, set 0 binding buffer_index의 버퍼에서 읽음)을 낸다.
+ * 결과의 words만 채운다. vvair2spv_result_free로 해제한다. */
+#define VVAIR2SPV_TESS_FACTOR_BINDING 31u       /* descriptor set 0의 계수 버퍼(storage buffer) */
+#define VVAIR2SPV_TESS_PUSH_CONSTANT_BYTES 12u  /* 0 계수 버퍼 바이트 오프셋(4의 배수), 4 instanceStride, 8 패치 번호 기준 */
+#define VVAIR2SPV_TESS_NO_PATCH_BASE 0xFFFFFFFFu /* 패치 번호 기준이 이 값이면 정점 번호로 패치 번호를 구한다(색인 없는 그리기) */
+#define VVAIR2SPV_TESS_SPEC_QUAD 0u             /* uint: 사각형 패치면 1 */
+#define VVAIR2SPV_TESS_SPEC_POW2 1u             /* uint: MTLTessellationPartitionModePow2면 1 */
+#define VVAIR2SPV_TESS_SPEC_STEP 2u             /* uint: MTLTessellationFactorStepFunction */
+#define VVAIR2SPV_TESS_SPEC_MAX_FACTOR 3u       /* float: maxTessellationFactor */
+typedef enum vvair2spv_tess_scalar {
+    VVAIR2SPV_TESS_FLOAT = 0, /* float·unorm·snorm 정점 형식 */
+    VVAIR2SPV_TESS_INT = 1,
+    VVAIR2SPV_TESS_UINT = 2,
+} vvair2spv_tess_scalar;
+typedef struct vvair2spv_tess_attribute {
+    uint32_t location;       /* [[attribute(n)]] */
+    vvair2spv_tess_scalar scalar;
+    int per_patch;           /* 0: 제어점(정점 입력), 1: 패치마다 하나(제어 셰이더가 버퍼에서 읽음) */
+    uint32_t components;     /* per_patch: 32비트 값의 수 1~4 */
+    uint32_t buffer_index;   /* per_patch: 버퍼 번호 = set 0 binding */
+    uint32_t offset;         /* per_patch: 속성 오프셋(4의 배수) */
+    uint32_t stride;         /* per_patch: 패치 사이 간격(4의 배수) */
+} vvair2spv_tess_attribute;
+vvair2spv_status vvair2spv_tessellation_shaders(uint32_t vertices_per_patch, const vvair2spv_tess_attribute *attributes,
+                                                size_t attribute_count, vvair2spv_result *vertex_out, vvair2spv_result *control_out);
 
 /* out이 가진 메모리를 해제하고 비운다. NULL이나 이미 비운 결과도 받는다. */
 void vvair2spv_result_free(vvair2spv_result *out);

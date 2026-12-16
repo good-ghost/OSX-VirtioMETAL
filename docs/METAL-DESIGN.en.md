@@ -321,7 +321,7 @@ SPIR-V Logical addressing has no pointer values. The converter splits a pointer 
 | Pointers read from buffers (argument buffers) | Not accepted through 0.15.0. From 0.16.0 handled as device addresses (`PhysicalStorageBuffer`) (§5.11) |
 
 - An app may leave a buffer argument unset when the shader chooses between it and other memory. The bundle binds a 4 KiB zero-filled buffer instead. Unused arguments (`air.arg_unused`) need no binding. Any other missing buffer is still a command buffer error.
-- Linked functions: `<name>.MTL_VISIBLE_FN_REF` calls are resolved from `linkedFunctions` (`functions`, `privateFunctions`) of the compute pipeline descriptor; their bitcode is read along and inlined. A missing one is refused by name. Function tables (calls chosen at run time) are out of scope.
+- Linked functions: `<name>.MTL_VISIBLE_FN_REF` calls are resolved from `linkedFunctions` (`functions`, `privateFunctions`) of the compute pipeline descriptor; their bitcode is read along and inlined. A missing one is refused by name. Function tables (calls chosen at run time) are supported from 0.16.2 through a branch on the function number (§10.8, MA-168).
 - For a selection inside a loop whose immediate post-dominator is reached only through the next iteration, the merge block is the block where the two branches meet within one iteration (§5.7).
 
 ### 5.11 Textures, fragment inputs and outputs, and argument buffers for apps (WI-30.005, REQ-136, MA-147)
@@ -341,6 +341,31 @@ SPIR-V Logical addressing has no pointer values. The converter splits a pointer 
 - Rejected with a named error: choosing between buffer pointers loaded from different slots, and argument buffers with indirect command buffers, function tables or acceleration structures.
 
 All needed Vulkan features are supported by the guest device (`tests/metal/vkcaps`): `textureCompressionBC`, `imageCubeArray`, `depthClamp`, `fillModeNonSolid`, `sampleRateShading`, `alphaToOne`, `occlusionQueryPrecise`, sample counts 1, 2, 4 and 8 (integer color 1 only), depth and stencil resolve, `bufferDeviceAddress`, `runtimeDescriptorArray`, partially bound, update after bind, non-uniform indexing.
+
+### 5.12 Multiple viewports, layered rendering and tessellation (WI-32.006, REQ-139, MA-170)
+
+| Metal | AIR (observed) | Vulkan (converter and bundle) |
+| ----- | -------------- | ----------------------------- |
+| `[[viewport_array_index]]` output and input | `air.viewport_array_index` | `ViewportIndex` (`ShaderViewportIndex`); viewports and scissors use `*_WITH_COUNT` dynamic state, up to 16 |
+| `[[render_target_array_index]]` output and input | `air.render_target_array_index` | `Layer` (`ShaderLayer`); attachments are 2D array views over `renderTargetArrayLength` layers from the slice, `layerCount` |
+| Post-tessellation vertex function | entry metadata `air.patch` (`triangle` or `quad`, control point count), arguments `air.position_in_patch` and `air.patch_id` | TES (`Triangles` or `Quads`; partition and winding from the pipeline descriptor), `TessCoord` |
+
+The vertex stage of a tessellation pipeline is three shaders. The converter builds the first two for each pipeline (`vvair2spv_tessellation_shaders`, `converter/src/spirv/TessShaders.cpp`).
+
+1. Pass-through vertex shader: passes stage_in control point attribute n (vertex input Location n, from PerPatchControlPoint buffers of the vertex descriptor) unchanged as 32-bit values in a uvec4 at Location n+1, and (vertex index / vertices per patch, instance index) at Location 0. Vertices per patch is the function's control point count when it has stage_in control points, otherwise 1.
+2. Pass-through control shader (output vertices = vertices per patch): copies the control point attributes; invocation 0 reads the half factors from the factor buffer (set 0 binding 31), applies the step function, `maxTessellationFactor` and pow2 rounding, and writes `TessLevel`. As Patch outputs it writes (patch index, instance index) (Location 0) and per-patch attributes (Location n+1). Per-patch attributes (PerPatch buffers) are read as 32-bit values from set 0 binding = buffer index at `patch index × stride + offset`. Push constants are the factor buffer offset, instanceStride and the patch index base.
+3. The converted TES reads `patch_id`, `instance_id` and per-patch attributes from Patch inputs, and turns calls to the control point function `<type>.MTL_CONTROL_POINT_FN(index, stage_in)` into reads of the control point input arrays.
+
+Draws map as follows.
+
+| Metal | Vulkan |
+| ----- | ------ |
+| `drawPatches` | `vkCmdDraw(patchCount × vertices per patch, instances, patchStart × vertices per patch, baseInstance)`; patch index = vertex index / vertices per patch |
+| `drawIndexedPatches` (control point index buffer) | `vkCmdDrawIndexed` (index type from `tessellationControlPointIndexType`, firstIndex = patchStart × vertices per patch). The vertex index is the control point index, so patch index = `PrimitiveId + patchStart` (push constant) |
+| Indirect `drawPatches` | Only with one vertex per patch: `MTLDrawPatchIndirectArguments` has the layout of `VkDrawIndirectCommand` |
+| Patch commands in indirect command buffers | Replayed through the methods above |
+
+Refused: patch index buffers, indirect indexed patch draws, indirect draws with stage_in control points, per-patch attribute formats that are not 32-bit, stage_in field types that are not 32-bit (half and so on), factor scaling (`tessellationFactorScaleEnabled`).
 
 ## 6. Test plan
 
@@ -515,3 +540,44 @@ Argument buffers (WI-30.009 and 010; the shader side is in §5.11):
 
 - Integer color attachments are cleared with integer values (before, the bits of a float were used, which was wrong).
 - The Metal validation layer (`MTL_DEBUG_LAYER`) decides most of these features with `supportsFamily:`, and our device does not claim any family (Q-34). So depth clamp, render barriers, depth resolve and Counting stop in the validation layer. With BC the validation layer crashes with a division by zero, so under validation the device answers that BC is not supported.
+
+### 10.8 P32 app feature additions (WI-32.001, REQ-139, Q-41 B)
+
+In the usage survey (MA-165) system frameworks only asked whether the features below are supported. Under Q-41 B (user decision 2026-12-16) all of them are added. Features the device lacks are added through bundle-side substitutes, and parts that cannot be substituted are reported as unsupported. The designs in the table are drafts that show the intent; when implementing, observed values and test results come first.
+
+| Feature | WI | Vulkan features needed (MA-165) | Design | Tests |
+| ------- | -- | ------------------------------- | ------ | ----- |
+| Counters (timestamps) | 32.002 | `timestampComputeAndGraphics`, queue `timestampValidBits` 64, `VK_EXT_calibrated_timestamps`, `hostQueryReset` | `counterSets` has one timestamp set. A sample buffer is a `VK_QUERY_TYPE_TIMESTAMP` query pool. `sampleCountersInBuffer:` and encoder boundary samples use `vkCmdWriteTimestamp`; `resolveCounterRange:` returns `NSData` converted to ns. `sampleTimestamps:gpuTimestamp:` reads CPU and GPU time together with calibrated timestamps | Values increase monotonically, before/after difference of an encoder > 0, correspondence with CPU time, `mtlcompat counter-sets` |
+| Indirect command buffers | 32.003 | `multiDrawIndirect`, `drawIndirectFirstInstance`, `drawIndirectCount` (the GPU-filling extension `device_generated_commands` is absent) | Keep `MTLIndirectCommandBuffer` as a bundle object and record commands in a CPU memory array. `executeCommandsInBuffer:withRange:` unrolls them into Vulkan draws and dispatches. GPU filling is tested within a set range (for example, only draw arguments written by the GPU, mapped to `drawIndirect`); the rest is reported as unsupported | Compute and render results filled on the CPU = direct-call results, `mtlcompat indirect-command-buffer` |
+| Function tables and more linked functions | 32.004 | (shader converter) no function pointers, so branch by index | When converting, include the visible function table's functions in the kernel and `switch` on the table's function index. `functionHandle` is the index | Compute results that pick functions through the table = reference |
+| ASTC | 32.005 | None (`textureCompressionASTC_LDR`=no) | Substitute: decode blocks on upload and store as RGBA8 (RGBA8 sRGB for sRGB). Shader writes, render targets and readback as ASTC are refused. The decoder is written from the public Khronos specification, or a permissively licensed library is used after approval (NFR-021) | Decode result per block size = reference image, memory size |
+| 3D BC | 32.005 | BC1 and BC7 3D images work | Allow `MTLTextureType3D` for BC formats | 3D BC upload, sampling, copy |
+| `Depth24Unorm_Stencil8` | 32.005 | None (`D24_UNORM_S8_UINT`=no), `D32_SFLOAT_S8_UINT` works | Substitute: create as D32S8 and convert depth to 24-bit unorm when copying to a buffer (and back). Depth compares in float32, so results are the same or more precise | Depth/stencil tests, copied values |
+| Multiple viewports | 32.006 | `multiViewport` (16), `shaderOutputViewportIndex` | `setViewports:count:`, `setScissorRects:count:`, shader `[[viewport_array_index]]` → `ViewportIndex` | Different areas drawn per viewport |
+| Per-layer drawing | 32.006 | `shaderOutputLayer`, 1,024 layers | Layered attachments through `renderTargetArrayLength`, `[[render_target_array_index]]` → `Layer` | Different color per layer |
+| Tessellation | 32.006 | `tessellationShader` (level 64, patch 32) | Generate a pass-through TCS that reads Metal's tessellation factor buffer, and convert the post-tessellation vertex function to a TES | Triangle count and image per factor |
+
+The order follows PROJECT-PLAN (32.002 → 32.006). Each feature adds tests to `mtlfeature` and checks that the matching `mtlcompat` item turns into ok.
+
+**Results (0.16.2, MA-166 to 171)**: every feature in the table is in, and `mtlcompat` refusals reached 0 (`mtlfeature` 387 with 0 failures). Differences from the draft:
+
+- Indirect command buffers: contents are read when `executeCommandsInBuffer:` is recorded. GPU encoding and execution ranges given in a GPU buffer are refused with a command buffer error because the device lacks the extension. Patch commands were connected together with tessellation (WI-32.006).
+- Function tables: compute pipelines only. The converter turns table calls into a `switch` over the linked functions of the same type at the LLVM level (§5.10).
+- ASTC: the decoder was written from the Khronos specification (`bundle/src/VVAstcDecode.h`, no external library).
+- `Depth24Unorm_Stencil8`: instead of converting depth to 24 bits on copy, buffer copies of the depth plane are refused (the stencil plane works).
+- Tessellation: §5.12. The converter builds the pass-through vertex and control shaders for each pipeline.
+
+### 10.9 Transparency decided again (WI-33.002, REQ-140, Q-42)
+
+With the new evidence from the P33 search (METAL-ANALYSIS MA-174), the candidates of §10.6 were reviewed and new ones added. Evidence is limited to what NFR-020 allows (SDK header and stub symbol names, public Info.plists, public runtime metadata, observed logs and requests).
+
+| Candidate | What it does | New evidence | Unknown values | Effort (days) | Verdict |
+| --------- | ------------ | ------------ | -------------- | ------------- | ------- |
+| H1, H2 | As in §10.6 | None | As in §10.6 | — | Still not done |
+| H3. Display pipe | Provide a display pipe paired with the framebuffer | 30 user-space API names (`IOAccelDisplayPipeCreate`, `…TransactionSetPlaneIOSurface` and so on), the capability property name and values | How CoreDisplay finds the framebuffer's display pipe (there is a table looked up by registry ID), the user client type, selectors and structures the API opens, what transactions mean | Unknown | Not possible (NFR-020). There are more names, but the calling convention is not in public material |
+| H5. Capability property only | Put `IOAccelDisplayPipeCapabilities` (same values as Intel and Paravirt) on the accelerator service | Public Info.plists | — | 0.5 | Tested (MA-174): CoreDisplay's decision does not change and no new requests arrive. No effect |
+| H6. AppleParavirtGPU path | Have QEMU imitate Apple's paravirt GPU (PCI `0xEEEE106B`) so Apple's driver provides the display pipe | Matching and capability values in Info.plists | The whole device protocol. The host uses the distribution's QEMU only | Unknown | Not possible (NFR-020, the host QEMU cannot be changed) |
+| H7. Backdrop substitute color | The color WindowServer uses when it cannot collect the backdrop (`CABackdropLayer.substituteColor`, `CARenderOGLSetBackdropSubstituteColor`) | Runtime metadata and symbol names | Where WindowServer sets it; it is a decision inside WindowServer, not the app | — | Not possible. Our device cannot change this value |
+| H4. Keep the current state | As in §10.6 | — | — | 0 | Possible |
+
+**Decision (Q-42, 2026-12-17, recommendation applied (user delegation 2026-12-16))**: following recommendation A, the case was decided again with the new evidence, but there is no basis for an implementation within NFR-020, so transparency effects (Dock blur, menu bar transparency, AC-20) are confirmed as a known limitation (H4). Pursuing the display pipe (H3) or the Paravirt path (H6) needs analysis of Apple binaries, so that work is handed over as a candidate for the separate project OSX-VirtioMETAL2 (Q-42 D). No prototype (WI-33.003) is built in this repository.

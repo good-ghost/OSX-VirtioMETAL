@@ -92,6 +92,10 @@ struct PointerValue {
 };
 
 constexpr uint32_t kDeriveFirstElement = 4;  // PendingLoad.derive: 배열의 첫 원소([[sample_mask]], WI-30.007)
+constexpr uint32_t kDerivePatchId = 5;        // 패치 값 uvec2의 x([[patch_id]], WI-32.006)
+constexpr uint32_t kDerivePatchInstance = 6;  // 패치 값 uvec2의 y(테셀레이션 뒤 [[instance_id]])
+constexpr uint32_t kDeriveTessCoordXY = 7;    // TessCoord의 xy(사각형 패치의 [[position_in_patch]])
+constexpr uint32_t kDeriveUnpack = 8;         // uvec4에 담은 속성을 인자 형식으로(패치 속성, WI-32.006)
 
 // 입구 블록에서 읽을 인자 값. compute 내장 변수는 uvec3에서 꺼내고(direct = false, variable 0이면 threadgroup 크기 spec 상수),
 // 정점·조각 입력은 변수를 그대로 읽는다(direct = true).
@@ -124,6 +128,7 @@ public:
     bool usesResourceHeap() const { return !mHeapVariables.empty(); }
     bool usesBufferAddresses() const { return mPhysicalAddresses; }
     uint32_t vertexInputMask() const { return mVertexInputMask; }
+    uint32_t patchInputMask() const { return mPatchInputMask; }
     uint32_t renderTargetMask() const { return mRenderTargetMask; }
 
 private:
@@ -243,6 +248,10 @@ private:
     void emitConvert(const ir::Instruction &instruction, uint32_t result);
     // 정점·조각(WI-15.004)
     bool graphics() const { return mFunction.stage != ir::Stage::Kernel; }
+    // 테셀레이션 뒤 정점 함수: Vulkan TES로 만든다(WI-32.006)
+    bool tessEval() const { return mFunction.patch != ir::PatchKind::None; }
+    uint32_t tessPatchIdsVariable();
+    uint32_t mTessPatchIds = 0;
     uint32_t interfaceVariable(StorageClass storage, ir::TypeId type);
     uint32_t builtinInputVariable(BuiltIn builtIn, ir::TypeId typeId);
     std::map<BuiltIn, std::pair<uint32_t, ir::TypeId>> mGraphicsBuiltins;
@@ -337,6 +346,14 @@ private:
     std::vector<uint32_t> mOutputVariables;  // ir::Function::outputs 순서
     std::vector<std::string> mVaryings;
     uint32_t mVertexInputMask = 0;
+    // stage_in 제어점·패치 속성(WI-32.006 2단계). 앞 단계가 속성 n을 uvec4로 담아 Location n+1에 넘긴다(Location 0은 패치 번호).
+    uint32_t mPatchInputMask = 0;
+    std::string mControlPointFunction;
+    std::vector<std::pair<uint32_t, bool>> mControlPointFields;
+    std::map<uint32_t, uint32_t> mControlPointVariables;  // 속성 번호 → Input uvec4[N] 변수
+    uint32_t controlPointVariable(uint32_t location);
+    uint32_t unpackAttribute(uint32_t packed, ir::TypeId target, const std::string &label);
+    void emitControlPoint(const ir::Instruction &in, uint32_t index);
     uint32_t mRenderTargetMask = 0;
     uint32_t mNextFragmentLocation = 0;  // 링크 목록 없이 조각 입력에 줄 다음 Location
     std::map<uint32_t, TextureVariable> mTextures;   // 인자 번호 → 텍스처 변수
@@ -354,6 +371,8 @@ private:
     ir::TypeId mFloat = 0;
     ir::TypeId mFloat2 = 0;
     ir::TypeId mFloat4 = 0;
+    ir::TypeId mFloat3 = 0;
+    ir::TypeId mUint4 = 0;
     StructureResult mStructure;
     std::vector<uint32_t> mLabels;   // 블록 → label id
     std::map<uint32_t, uint32_t> mGlobalBase;  // threadgroup 전역 변수의 상수 번호 → mBases 번호(WI-27.002)
@@ -1497,6 +1516,12 @@ void Generator::setupArguments()
         case ir::ArgumentRole::PointCoord:
         case ir::ArgumentRole::SampleId:
         case ir::ArgumentRole::SampleMaskIn:
+        case ir::ArgumentRole::ViewportIndexIn:
+        case ir::ArgumentRole::LayerIn:
+        case ir::ArgumentRole::PositionInPatch:
+        case ir::ArgumentRole::PatchId:
+        case ir::ArgumentRole::PatchControlPointInput:
+        case ir::ArgumentRole::PatchInput:
         case ir::ArgumentRole::FragmentInput:
             setupGraphicsInput(i);
             break;
@@ -1533,6 +1558,18 @@ void Generator::emitArgumentLoads()
                 const uint32_t xyz = mWriter.newId();
                 op(Op::IMul, {uintType, xyz, xy, parts[2]});
                 op(Op::ShiftRightLogical, {uintType, loaded, xyz, uintId(2)});
+            } else if (derive == kDerivePatchId || derive == kDerivePatchInstance) {
+                const uint32_t ids = mWriter.newId();
+                op(Op::Load, {type(mUint2), ids, variable});
+                op(Op::CompositeExtract, {uintType, loaded, ids, derive == kDerivePatchId ? 0u : 1u});
+            } else if (derive == kDeriveUnpack) {
+                const uint32_t packed = mWriter.newId();
+                op(Op::Load, {type(mUint4), packed, variable});
+                loaded = unpackAttribute(packed, arg.type, "argument '" + arg.name + "'");
+            } else if (derive == kDeriveTessCoordXY) {
+                const uint32_t coord = mWriter.newId();
+                op(Op::Load, {type(mFloat3), coord, variable});
+                op(Op::VectorShuffle, {type(arg.type), loaded, coord, coord, 0, 1});
             } else {
                 op(Op::Load, {derive == kDeriveFirstElement ? type(sampleMaskType()) : type(narrow || derive != 0 ? mUint : arg.type), loaded,
                               variable});
@@ -3230,6 +3267,104 @@ static bool isNumeric(const ir::Type &scalar)
 
 // 정점·조각 내장 입력 변수. 같은 내장 변수를 받는 인자가 여럿이어도(QuartzCore 조각 함수의 [[position]] 둘, WI-17.003)
 // Vulkan은 같은 BuiltIn의 입력 변수를 하나만 허용하므로 처음 만든 변수를 같이 쓴다(VUID-StandaloneSpirv-OpEntryPoint-09658).
+// 제어점 속성 n의 Input uvec4[제어점 수] 변수(Location n+1). 앞 단계(통과 제어 셰이더)가 비트를 그대로 담아 넘긴다(WI-32.006).
+uint32_t Generator::controlPointVariable(uint32_t location)
+{
+    const auto found = mControlPointVariables.find(location);
+    if (found != mControlPointVariables.end()) {
+        return found->second;
+    }
+    const uint32_t points = mFunction.patchControlPoints;
+    if (points == 0 || points > kMaxPatchControlPoints) {
+        unsupported("patch with " + std::to_string(points) + " control points");
+    }
+    const uint32_t length = uintId(points);
+    const uint32_t array = mWriter.newId();
+    mWriter.emit(Section::TypesConstantsGlobals, Op::TypeArray, {array, type(mUint4), length});
+    const uint32_t variable = mWriter.newId();
+    mWriter.emit(Section::TypesConstantsGlobals, Op::Variable,
+                 {pointerType(StorageClass::Input, array), variable, static_cast<uint32_t>(StorageClass::Input)});
+    mInterface.push_back(variable);
+    decorate(variable, Decoration::Location, {location + 1});
+    mControlPointVariables[location] = variable;
+    return variable;
+}
+
+// uvec4에 담긴 32비트 속성을 형식(float·int·uint 스칼라 또는 벡터 2~4)으로 꺼낸다. 정수는 SPIR-V에서 부호 없는 형식 하나다.
+uint32_t Generator::unpackAttribute(uint32_t packed, ir::TypeId target, const std::string &label)
+{
+    const ir::Type &t = irType(target);
+    const ir::Type &scalar = scalarOf(target);
+    const uint32_t count = t.kind == ir::TypeKind::Vector ? t.count : 1;
+    if (!((scalar.kind == ir::TypeKind::Float || scalar.kind == ir::TypeKind::Int) && scalar.bits == 32) || count > 4 ||
+        (t.kind != ir::TypeKind::Vector && t.kind != scalar.kind)) {
+        unsupported(label + " of type " + typeName(target), "tessellation stage_in attributes must be 32-bit float, int or uint");
+    }
+    const bool isFloat = scalar.kind == ir::TypeKind::Float;
+    uint32_t bits = packed;
+    if (count == 1) {
+        bits = mWriter.newId();
+        op(Op::CompositeExtract, {type(mUint), bits, packed, 0});
+    } else if (count < 4) {
+        ir::Type v;
+        v.kind = ir::TypeKind::Vector;
+        v.element = mUint;
+        v.count = count;
+        const ir::TypeId uintVector = mModule.internType(v);
+        bits = mWriter.newId();
+        std::vector<uint32_t> operands = {type(uintVector), bits, packed, packed};
+        for (uint32_t k = 0; k < count; ++k) {
+            operands.push_back(k);
+        }
+        mWriter.emitWords(Section::Functions, Op::VectorShuffle, operands);
+    }
+    if (!isFloat) {
+        return bits;
+    }
+    const uint32_t result = mWriter.newId();
+    op(Op::Bitcast, {type(target), result, bits});
+    return result;
+}
+
+// <형식>.MTL_CONTROL_POINT_FN(번호, stage_in): 필드마다 제어점 배열[번호]를 읽어 구조체를 만든다. 쓰지 않는 필드는 OpUndef.
+void Generator::emitControlPoint(const ir::Instruction &in, uint32_t index)
+{
+    const ir::Type &t = irType(in.type);
+    if (t.kind != ir::TypeKind::Struct || t.fields.size() != mControlPointFields.size() || in.operands.empty()) {
+        unsupported("control point function " + in.callee + " with a result that does not match its attributes");
+    }
+    const uint32_t point = value(in.operands[0]);
+    std::vector<uint32_t> fields;
+    for (size_t k = 0; k < t.fields.size(); ++k) {
+        const auto &[location, fieldUnused] = mControlPointFields[k];
+        if (fieldUnused) {
+            const uint32_t undef = mWriter.newId();
+            op(Op::Undef, {type(t.fields[k]), undef});
+            fields.push_back(undef);
+            continue;
+        }
+        const uint32_t pointer = mWriter.newId();
+        op(Op::AccessChain, {pointerType(StorageClass::Input, type(mUint4)), pointer, controlPointVariable(location), point});
+        const uint32_t packed = mWriter.newId();
+        op(Op::Load, {type(mUint4), packed, pointer});
+        fields.push_back(unpackAttribute(packed, t.fields[k], "control point attribute " + std::to_string(location)));
+    }
+    std::vector<uint32_t> operands = {type(in.type), mResults.at(index)};
+    operands.insert(operands.end(), fields.begin(), fields.end());
+    mWriter.emitWords(Section::Functions, Op::CompositeConstruct, operands);
+}
+
+// TCS가 낸 패치 값 uvec2(패치 번호, 인스턴스 번호)(WI-32.006)
+uint32_t Generator::tessPatchIdsVariable()
+{
+    if (mTessPatchIds == 0) {
+        mTessPatchIds = interfaceVariable(StorageClass::Input, mUint2);
+        decorate(mTessPatchIds, Decoration::Location, {kTessPatchIdsLocation});
+        decorate(mTessPatchIds, Decoration::Patch);
+    }
+    return mTessPatchIds;
+}
+
 uint32_t Generator::builtinInputVariable(BuiltIn builtIn, ir::TypeId typeId)
 {
     const auto found = mGraphicsBuiltins.find(builtIn);
@@ -3241,7 +3376,7 @@ uint32_t Generator::builtinInputVariable(BuiltIn builtIn, ir::TypeId typeId)
     }
     const uint32_t variable = interfaceVariable(StorageClass::Input, typeId);
     decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(builtIn)});
-    if (builtIn == BuiltIn::SampleId || builtIn == BuiltIn::SampleMask) {
+    if (builtIn == BuiltIn::SampleId || builtIn == BuiltIn::SampleMask || builtIn == BuiltIn::Layer || builtIn == BuiltIn::ViewportIndex) {
         decorate(variable, Decoration::Flat);  // 조각 단계의 정수 입력(VUID-StandaloneSpirv-Flat-04744)
     }
     mGraphicsBuiltins[builtIn] = {variable, typeId};
@@ -3273,11 +3408,67 @@ void Generator::setupGraphicsInput(uint32_t index)
     uint32_t variable = 0;
     uint32_t derive = 0;
     switch (arg.role) {
-    case ir::ArgumentRole::VertexId:
+    case ir::ArgumentRole::PositionInPatch: {
+        // Metal의 패치 안 위치와 Vulkan TessCoord는 같은 값이다: 삼각형은 무게중심 좌표(u, v, w), 사각형은 (u, v)(WI-32.006).
+        requireStage(tessEval());
+        const bool triangle = mFunction.patch == ir::PatchKind::Triangle;
+        requireType(arg.type == (triangle ? mFloat3 : mFloat2), triangle ? "float3" : "float2");
+        mCapabilities.insert(Capability::Tessellation);
+        variable = builtinInputVariable(BuiltIn::TessCoord, mFloat3);
+        derive = triangle ? 0 : kDeriveTessCoordXY;
+        break;
+    }
+    case ir::ArgumentRole::PatchControlPointInput:
+        // 값(포인터)은 제어점 함수 호출에만 쓰인다. 호출을 Input 배열 읽기로 바꾼다(emitControlPoint).
+        requireStage(tessEval());
+        mControlPointFunction = arg.controlPointFunction;
+        mControlPointFields = arg.controlPointFields;
+        for (const auto &[location, fieldUnused] : arg.controlPointFields) {
+            if (location >= kMaxInterfaceSlots - 1) {
+                unsupported(label + " (control point attribute " + std::to_string(location) + ")");
+            }
+            if (!fieldUnused) {
+                mVertexInputMask |= 1u << location;
+            }
+        }
+        return;
+    case ir::ArgumentRole::PatchInput: {
+        requireStage(tessEval());
+        if (!arg.locationIndex || *arg.locationIndex >= kMaxInterfaceSlots - 1) {
+            unsupported(label + " (patch attribute without an index below " + std::to_string(kMaxInterfaceSlots - 1) + ")");
+        }
+        if (arg.unused) {
+            return;
+        }
+        variable = interfaceVariable(StorageClass::Input, mUint4);
+        decorate(variable, Decoration::Location, {*arg.locationIndex + 1});
+        decorate(variable, Decoration::Patch);
+        mPatchInputMask |= 1u << *arg.locationIndex;
+        derive = kDeriveUnpack;
+        break;
+    }
+    case ir::ArgumentRole::PatchId:
+        // 패치 번호는 Vulkan PrimitiveId(그리기 안의 0부터 번호)가 아니라 patchStart를 더한 값이다. TCS가 넘긴 값을 읽는다.
+        requireStage(tessEval());
+        requireType(uintScalar || ushortScalar, "uint or ushort");
+        variable = tessPatchIdsVariable();
+        derive = kDerivePatchId;
+        narrow = ushortScalar;
+        break;
     case ir::ArgumentRole::InstanceId:
+        if (tessEval()) {
+            // TES에는 InstanceIndex가 없다. 통과 정점 셰이더가 읽어 TCS가 패치 값으로 넘긴다.
+            requireType(uintScalar || ushortScalar, "uint or ushort");
+            variable = tessPatchIdsVariable();
+            derive = kDerivePatchInstance;
+            narrow = ushortScalar;
+            break;
+        }
+        [[fallthrough]];
+    case ir::ArgumentRole::VertexId:
     case ir::ArgumentRole::BaseVertex:
     case ir::ArgumentRole::BaseInstance: {
-        requireStage(vertex);
+        requireStage(vertex && !tessEval());
         requireType(uintScalar || ushortScalar, "uint or ushort");
         // Metal의 vertex_id·instance_id는 시작 정점·인스턴스를 더한 값이고 Vulkan의 VertexIndex·InstanceIndex도 같다.
         BuiltIn builtIn = BuiltIn::VertexIndex;
@@ -3293,7 +3484,7 @@ void Generator::setupGraphicsInput(uint32_t index)
         break;
     }
     case ir::ArgumentRole::VertexInput: {
-        requireStage(vertex);
+        requireStage(vertex && !tessEval());
         if (!arg.locationIndex || *arg.locationIndex >= kMaxInterfaceSlots) {
             unsupported(label + " (vertex attribute without an index below " + std::to_string(kMaxInterfaceSlots) + ")");
         }
@@ -3328,6 +3519,17 @@ void Generator::setupGraphicsInput(uint32_t index)
         variable = builtinInputVariable(BuiltIn::SampleId, mUint);
         narrow = ushortScalar;
         break;
+    case ir::ArgumentRole::ViewportIndexIn:
+    case ir::ArgumentRole::LayerIn: {
+        // 조각이 속한 뷰포트·층 번호(WI-32.006). 같은 능력(ShaderViewportIndex·ShaderLayer)으로 읽는다.
+        requireStage(!vertex);
+        requireType(uintScalar || ushortScalar, "uint or ushort");
+        const bool layer = arg.role == ir::ArgumentRole::LayerIn;
+        mCapabilities.insert(layer ? Capability::ShaderLayer : Capability::ShaderViewportIndex);
+        variable = builtinInputVariable(layer ? BuiltIn::Layer : BuiltIn::ViewportIndex, mUint);
+        narrow = ushortScalar;
+        break;
+    }
     case ir::ArgumentRole::SampleMaskIn:
         // Vulkan의 SampleMask는 uint 배열이다. 표본은 많아야 8개라 첫 원소만 쓴다.
         requireStage(!vertex);
@@ -3426,6 +3628,18 @@ void Generator::setupOutputs()
             decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(BuiltIn::FragDepth)});
             mDepthOutput = true;
             break;
+        case ir::OutputRole::ViewportIndex:
+        case ir::OutputRole::Layer: {
+            // 그릴 뷰포트·층 번호(WI-32.006). 장치는 Vulkan 1.2 shaderOutputViewportIndex·shaderOutputLayer가 필요하다.
+            const bool layer = output.role == ir::OutputRole::Layer;
+            require(vertex, layer ? "render target array index output outside a vertex function"
+                                  : "viewport array index output outside a vertex function");
+            require(t.kind == ir::TypeKind::Int && t.bits == 32, "expected uint");
+            mCapabilities.insert(layer ? Capability::ShaderLayer : Capability::ShaderViewportIndex);
+            variable = interfaceVariable(StorageClass::Output, types[k]);
+            decorate(variable, Decoration::BuiltIn, {static_cast<uint32_t>(layer ? BuiltIn::Layer : BuiltIn::ViewportIndex)});
+            break;
+        }
         case ir::OutputRole::SampleMask:
             require(!vertex, "sample mask output outside a fragment function");
             require(t.kind == ir::TypeKind::Int && t.bits == 32, "expected uint");
@@ -5453,6 +5667,10 @@ void Generator::emitCall(const ir::Instruction &in, uint32_t index)
         emitConvert(in, result);
         return;
     }
+    if (!mControlPointFunction.empty() && in.callee == mControlPointFunction) {
+        emitControlPoint(in, index);
+        return;
+    }
     if (in.callee.rfind("air.atomic.", 0) == 0 && emitAtomic(in, result)) {
         return;
     }
@@ -5582,6 +5800,8 @@ std::vector<uint32_t> Generator::run()
         mUint2 = mModule.internType(v);
         v.count = 3;
         mUint3 = mModule.internType(v);
+        v.count = 4;
+        mUint4 = mModule.internType(v);
         ir::Type f32;
         f32.kind = ir::TypeKind::Float;
         f32.bits = 32;
@@ -5589,6 +5809,8 @@ std::vector<uint32_t> Generator::run()
         v.element = mFloat;
         v.count = 2;
         mFloat2 = mModule.internType(v);
+        v.count = 3;
+        mFloat3 = mModule.internType(v);
         v.count = 4;
         mFloat4 = mModule.internType(v);
     }
@@ -5645,6 +5867,9 @@ std::vector<uint32_t> Generator::run()
     }
     mWriter.emit(Section::Functions, Op::FunctionEnd, {});
 
+    if (tessEval()) {
+        mCapabilities.insert(Capability::Tessellation);
+    }
     for (Capability capability : mCapabilities) {
         mWriter.emit(Section::Capabilities, Op::Capability, {static_cast<uint32_t>(capability)});
     }
@@ -5654,7 +5879,8 @@ std::vector<uint32_t> Generator::run()
     mWriter.emit(Section::MemoryModel, Op::MemoryModel,
                  {static_cast<uint32_t>(mPhysicalAddresses ? AddressingModel::PhysicalStorageBuffer64 : AddressingModel::Logical),
                   static_cast<uint32_t>(MemoryModel::GLSL450)});
-    const ExecutionModel model = mFunction.stage == ir::Stage::Vertex     ? ExecutionModel::Vertex
+    const ExecutionModel model = tessEval()                                ? ExecutionModel::TessellationEvaluation
+                                 : mFunction.stage == ir::Stage::Vertex     ? ExecutionModel::Vertex
                                  : mFunction.stage == ir::Stage::Fragment ? ExecutionModel::Fragment
                                                                           : ExecutionModel::GLCompute;
     std::vector<uint32_t> entryPoint = {static_cast<uint32_t>(model), mainFunction};
@@ -5666,6 +5892,19 @@ std::vector<uint32_t> Generator::run()
         mWriter.emit(Section::ExecutionModes, Op::ExecutionMode,
                      {mainFunction, static_cast<uint32_t>(ExecutionMode::LocalSize), kDefaultLocalSize, kDefaultLocalSize,
                       kDefaultLocalSize});
+    } else if (model == ExecutionModel::TessellationEvaluation) {
+        // 분할 방식: Metal pow2(0)·integer(1)는 균등 분할이다(pow2는 TCS가 계수를 2의 거듭제곱으로 올림). fractionalOdd(2)·fractionalEven(3).
+        const uint32_t partition = mOptions.tessellationPartition;
+        const ExecutionMode spacing = partition == 2   ? ExecutionMode::SpacingFractionalOdd
+                                      : partition == 3 ? ExecutionMode::SpacingFractionalEven
+                                                       : ExecutionMode::SpacingEqual;
+        const ExecutionMode domain = mFunction.patch == ir::PatchKind::Quad ? ExecutionMode::Quads : ExecutionMode::Triangles;
+        // MTLWinding clockwise(0)·counterClockwise(1)를 그대로 옮긴다. 영역 원점은 Vulkan 기본(왼쪽 위)이고, 실제 Metal과 감는 방향이
+        // 같은지는 비교할 장치가 없어 확인하지 못했다(MA-170)
+        const ExecutionMode order = mOptions.tessellationWinding == 1 ? ExecutionMode::VertexOrderCcw : ExecutionMode::VertexOrderCw;
+        for (const ExecutionMode mode : {domain, spacing, order}) {
+            mWriter.emit(Section::ExecutionModes, Op::ExecutionMode, {mainFunction, static_cast<uint32_t>(mode)});
+        }
     } else if (model == ExecutionModel::Fragment) {
         mWriter.emit(Section::ExecutionModes, Op::ExecutionMode, {mainFunction, static_cast<uint32_t>(ExecutionMode::OriginUpperLeft)});
         if (mDepthOutput) {
@@ -5695,6 +5934,7 @@ GenerateResult generate(const ir::Module &module, const GenerateOptions &options
         result.optionalBufferMask = generator.optionalBufferMask();
         result.varyings = generator.varyings();
         result.vertexInputMask = generator.vertexInputMask();
+        result.patchInputMask = generator.patchInputMask();
         result.renderTargetMask = generator.renderTargetMask();
         result.bindings = generator.bindings();
         result.usesGridConstants = generator.usesGridConstants();

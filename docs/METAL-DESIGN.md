@@ -320,7 +320,7 @@ SPIR-V의 Logical 주소 지정에는 포인터 값이 없습니다. 변환기�
 | 버퍼에서 읽은 포인터(argument buffer) | 0.15.0까지 받지 않음. 0.16.0부터 장치 주소(`PhysicalStorageBuffer`)로 받음(§5.11) |
 
 - 다른 메모리와 골라 쓰는 버퍼 인자는 앱이 비워 둘 수 있습니다. 번들은 0으로 채운 4 KiB 버퍼를 대신 묶습니다. 쓰지 않는 인자(`air.arg_unused`)는 묶기를 요구하지 않습니다. 그 밖의 빠진 버퍼는 지금처럼 명령 버퍼 오류입니다.
-- 연결 함수: 셰이더가 부르는 `<이름>.MTL_VISIBLE_FN_REF`를 compute 파이프라인 서술자의 `linkedFunctions`(`functions`·`privateFunctions`)에서 찾아 비트코드를 함께 읽고 인라인합니다. 없으면 이름을 담아 거절합니다. 함수 테이블(실행 중에 고르는 호출)은 범위 밖입니다.
+- 연결 함수: 셰이더가 부르는 `<이름>.MTL_VISIBLE_FN_REF`를 compute 파이프라인 서술자의 `linkedFunctions`(`functions`·`privateFunctions`)에서 찾아 비트코드를 함께 읽고 인라인합니다. 없으면 이름을 담아 거절합니다. 함수 테이블(실행 중에 고르는 호출)은 0.16.2부터 함수 번호 분기로 지원합니다(§10.8, MA-168).
 - 반복문 안의 조건문에서 직후 후지배자가 다음 반복을 거쳐야 나오면, 반복 한 번 안에서 두 갈래가 만나는 블록을 합류 블록으로 씁니다(§5.7).
 
 ### 5.11 앱 기능의 텍스처·조각 입출력과 argument buffer (WI-30.005, REQ-136, MA-147)
@@ -340,6 +340,31 @@ SPIR-V의 Logical 주소 지정에는 포인터 값이 없습니다. 변환기�
 - 받지 않는 것(이름을 담은 오류): 서로 다른 자리에서 읽은 버퍼 포인터를 골라 쓰는 흐름, 간접 명령 버퍼·함수 테이블·가속 구조를 담은 argument buffer.
 
 필요한 Vulkan 기능과 게스트 장치의 값은 모두 "지원"입니다(`tests/metal/vkcaps`): `textureCompressionBC`, `imageCubeArray`, `depthClamp`, `fillModeNonSolid`, `sampleRateShading`, `alphaToOne`, `occlusionQueryPrecise`, 표본 수 1·2·4·8(정수 색은 1만), 깊이·스텐실 해결, `bufferDeviceAddress`, `runtimeDescriptorArray`, partially bound, update after bind, 비균일 색인.
+
+### 5.12 뷰포트 여러 개, 층마다 그리기, 테셀레이션 (WI-32.006, REQ-139, MA-170)
+
+| Metal | AIR(관찰) | Vulkan(변환·번들) |
+| ----- | --------- | ----------------- |
+| `[[viewport_array_index]]` 출력·입력 | `air.viewport_array_index` | `ViewportIndex`(`ShaderViewportIndex`), 뷰포트·가위는 `*_WITH_COUNT` 동적 상태, 최대 16 |
+| `[[render_target_array_index]]` 출력·입력 | `air.render_target_array_index` | `Layer`(`ShaderLayer`), 첨부는 slice부터 `renderTargetArrayLength`개 층의 2D 배열 뷰, `layerCount` |
+| 테셀레이션 뒤 정점 함수 | 진입 메타데이터 `air.patch`(`triangle`·`quad`, 제어점 수), 인자 `air.position_in_patch`·`air.patch_id` | TES(`Triangles`·`Quads`, 분할·감는 방향은 파이프라인 서술자), `TessCoord` |
+
+테셀레이션 파이프라인의 정점 단계는 세 셰이더입니다. 앞의 둘은 변환기가 파이프라인마다 만듭니다(`vvair2spv_tessellation_shaders`, `converter/src/spirv/TessShaders.cpp`).
+
+1. 통과 정점 셰이더: stage_in 제어점 속성 n(정점 입력 Location n, 정점 서술자의 PerPatchControlPoint 버퍼)을 32비트 그대로 uvec4에 담아 Location n+1로 넘기고, Location 0으로 (정점 번호 / 패치 정점 수, 인스턴스 번호)를 넘깁니다. 패치 정점 수는 stage_in 제어점이 있으면 함수의 제어점 수, 없으면 1입니다.
+2. 통과 제어 셰이더(출력 정점 = 패치 정점 수): 제어점 속성을 옮기고, 호출 0이 계수 버퍼(set 0 binding 31)에서 half 계수를 읽어 step function, `maxTessellationFactor`, pow2 올림을 적용해 `TessLevel`에 씁니다. Patch 출력으로 (패치 번호, 인스턴스 번호)(Location 0)와 패치 속성(Location n+1)을 냅니다. 패치 속성(PerPatch 버퍼)은 set 0 binding = 버퍼 번호에서 `패치 번호 × stride + offset`의 32비트 값을 읽습니다. push constant는 계수 버퍼 오프셋, instanceStride, 패치 번호 기준입니다.
+3. 변환한 TES: `patch_id`·`instance_id`·패치 속성을 Patch 입력에서, 제어점 함수 `<형식>.MTL_CONTROL_POINT_FN(번호, stage_in)` 호출을 제어점 입력 배열 읽기로 바꿉니다.
+
+그리기는 다음과 같습니다.
+
+| Metal | Vulkan |
+| ----- | ------ |
+| `drawPatches` | `vkCmdDraw(patchCount × 패치 정점 수, 인스턴스, patchStart × 패치 정점 수, baseInstance)`. 패치 번호는 정점 번호 / 패치 정점 수 |
+| `drawIndexedPatches`(제어점 색인 버퍼) | `vkCmdDrawIndexed`(색인 형식은 `tessellationControlPointIndexType`, firstIndex = patchStart × 패치 정점 수). 정점 번호가 제어점 색인이라 패치 번호는 `PrimitiveId + patchStart`(push constant) |
+| 간접 `drawPatches` | 패치 정점 수가 1일 때만: `MTLDrawPatchIndirectArguments`가 `VkDrawIndirectCommand`와 같은 배치 |
+| 간접 명령 버퍼의 패치 명령 | 실행할 때 위 메서드로 옮김 |
+
+거절하는 것: 패치 색인 버퍼, 색인 패치의 간접 그리기, stage_in 제어점이 있는 간접 그리기, 32비트가 아닌 패치 속성 형식, 32비트가 아닌 stage_in 필드 형식(half 등), 계수 배율(`tessellationFactorScaleEnabled`).
 
 ## 6. 시험 계획
 
@@ -514,3 +539,44 @@ argument buffer(WI-30.009·010, 셰이더 쪽은 §5.11):
 
 - 정수 색 첨부는 정수 값으로 지웁니다(전에는 실수의 비트가 들어가 틀렸습니다).
 - Metal 검증 레이어(`MTL_DEBUG_LAYER`)는 이 기능을 대부분 `supportsFamily:`로 판단하고, 우리 장치는 패밀리를 답하지 않습니다(Q-34). 그래서 깊이 clamp·렌더 장벽·깊이 해결·Counting은 검증 레이어에서 중단됩니다. BC는 검증 레이어가 0으로 나누다 죽으므로, 검증 모드에서는 지원하지 않는다고 답합니다.
+
+### 10.8 P32 앱 기능 추가 (WI-32.001, REQ-139, Q-41 B)
+
+쓰임 조사(MA-165)에서 시스템 프레임워크는 아래 기능을 지원 여부만 물었습니다. Q-41 B(사용자 결정 2026-12-16)에 따라 모두 넣습니다. 장치에 없는 기능은 번들 쪽 대체 구현으로 넣고, 대체할 수 없는 부분은 지원하지 않는다고 답합니다. 표의 설계는 의도를 보이는 초안이고, 구현할 때는 관찰값과 시험 결과가 우선입니다.
+
+| 기능 | WI | 필요한 Vulkan 기능(MA-165) | 설계 | 시험 |
+| ---- | -- | -------------------------- | ---- | ---- |
+| 카운터(타임스탬프) | 32.002 | `timestampComputeAndGraphics`, 큐 `timestampValidBits` 64, `VK_EXT_calibrated_timestamps`, `hostQueryReset` | `counterSets`는 timestamp 집합 하나. 샘플 버퍼는 `VK_QUERY_TYPE_TIMESTAMP` query pool. `sampleCountersInBuffer:`와 인코더 경계 샘플은 `vkCmdWriteTimestamp`, `resolveCounterRange:`는 결과를 ns로 바꾼 `NSData`. `sampleTimestamps:gpuTimestamp:`는 보정 타임스탬프로 CPU·GPU 시각을 함께 읽음 | 값의 단조 증가, 인코더 앞뒤 차이 > 0, CPU 시간과의 대응, `mtlcompat counter-sets` |
+| 간접 명령 버퍼 | 32.003 | `multiDrawIndirect`, `drawIndirectFirstInstance`, `drawIndirectCount`(GPU에서 채우는 확장 `device_generated_commands`는 없음) | `MTLIndirectCommandBuffer`를 번들 객체로 두고 명령을 CPU 메모리 배열에 기록. `executeCommandsInBuffer:withRange:`에서 Vulkan 그리기·dispatch로 풀어 냄. GPU에서 채우는 경우는 범위를 정해(예: 그리기 인자만 GPU가 쓰는 형태를 `drawIndirect`로) 시험하고, 나머지는 지원하지 않는다고 답함 | CPU로 채운 compute·렌더 결과 = 직접 호출 결과, `mtlcompat indirect-command-buffer` |
+| 함수 테이블과 연결 함수 확장 | 32.004 | (셰이더 변환기) 함수 포인터가 없어 번호로 고르는 분기 | visible function table의 함수를 변환할 때 커널에 함께 넣고, 표의 함수 번호로 `switch` 분기. `functionHandle`은 번호 | 표로 함수를 골라 부르는 compute 결과 = 기준값 |
+| ASTC | 32.005 | 없음(`textureCompressionASTC_LDR`=no) | 대체: 올릴 때 블록을 풀어 RGBA8(sRGB는 RGBA8 sRGB)로 저장. 셰이더 쓰기·렌더 대상·되돌리기(ASTC 그대로 읽기)는 거절. 해독기는 Khronos 공개 사양으로 쓰거나 허용 라이선스 라이브러리를 승인받아 씀(NFR-021) | 블록 크기별 해독 결과 = 기준 그림, 메모리 크기 |
+| 3D BC | 32.005 | BC1·BC7 3D 이미지 됨 | BC 형식에 `MTLTextureType3D`를 허용 | 3D BC 올리기·표본·복사 |
+| `Depth24Unorm_Stencil8` | 32.005 | 없음(`D24_UNORM_S8_UINT`=no), `D32_SFLOAT_S8_UINT` 됨 | 대체: D32S8로 만들고, 버퍼로 복사할 때 깊이를 24비트 unorm으로 바꿈(반대 방향도). 깊이 비교는 float32라 결과는 같거나 더 정확함 | 깊이·스텐실 시험, 복사 값 |
+| 뷰포트 여러 개 | 32.006 | `multiViewport`(16), `shaderOutputViewportIndex` | `setViewports:count:`·`setScissorRects:count:`, 셰이더 `[[viewport_array_index]]` → `ViewportIndex` | 뷰포트마다 다른 영역의 그림 |
+| 층마다 그리기 | 32.006 | `shaderOutputLayer`, 층 1,024 | `renderTargetArrayLength`로 층 첨부, `[[render_target_array_index]]` → `Layer` | 층마다 다른 색 |
+| 테셀레이션 | 32.006 | `tessellationShader`(단계 64, 패치 32) | Metal의 테셀레이션 계수 버퍼를 읽는 통과 TCS를 만들고, post-tessellation 정점 함수를 TES로 변환 | 계수별 삼각형 수·그림 |
+
+넣는 순서는 PROJECT-PLAN 순서(32.002 → 32.006)를 따릅니다. 각 기능은 `mtlfeature`에 시험을 더하고, `mtlcompat`의 해당 항목이 됨으로 바뀌는지 봅니다.
+
+**결과(0.16.2, MA-166~171)**: 표의 기능을 모두 넣었고 `mtlcompat`의 거절이 0이 됐습니다(`mtlfeature` 387 실패 0). 초안과 달라진 점은 다음과 같습니다.
+
+- 간접 명령 버퍼: 내용은 `executeCommandsInBuffer:`를 기록할 때 읽습니다. GPU가 채우는 경우와 GPU 버퍼로 주는 실행 범위는 장치 확장이 없어 명령 버퍼 오류로 거절합니다. 패치 명령은 테셀레이션(WI-32.006)과 함께 연결했습니다.
+- 함수 테이블: compute 파이프라인만입니다. 변환기가 LLVM 단계에서 테이블 호출을 같은 형식의 연결 함수들 사이의 `switch`로 바꿉니다(§5.10).
+- ASTC: 해독기는 Khronos 사양에 따라 직접 썼습니다(`bundle/src/VVAstcDecode.h`, 외부 라이브러리 없음).
+- `Depth24Unorm_Stencil8`: 깊이를 24비트로 바꾸는 복사 대신 깊이 면의 버퍼 복사를 거절합니다(스텐실 면은 됨).
+- 테셀레이션: §5.12. 통과 정점·제어 셰이더는 변환기가 파이프라인마다 만듭니다.
+
+### 10.9 투명 효과 재판정 (WI-33.002, REQ-140, Q-42)
+
+P33 조사(METAL-ANALYSIS MA-174)의 새 근거로 §10.6의 후보를 다시 보고 새 후보를 더했습니다. 근거는 NFR-020 안의 것(SDK 헤더·stub 심볼 이름, 공개 Info.plist, 공개 런타임 메타데이터, 관찰한 로그와 요청)만 씁니다.
+
+| 후보 | 하는 일 | 새 근거 | 모르는 값 | 공수(일) | 판단 |
+| ---- | ------- | ------- | --------- | -------- | ---- |
+| H1·H2 | §10.6과 같음 | 없음 | §10.6과 같음 | — | 그대로 하지 않음 |
+| H3. 디스플레이 파이프 | 프레임버퍼와 짝을 이루는 디스플레이 파이프를 제공 | 사용자 공간 API 이름 30개(`IOAccelDisplayPipeCreate`, `…TransactionSetPlaneIOSurface` 등), 능력 속성 이름과 값 | CoreDisplay가 프레임버퍼의 디스플레이 파이프를 찾는 조건(레지스트리 ID로 찾는 표가 있음), API가 여는 user client type·선택자·구조체, 트랜잭션의 뜻 | 알 수 없음 | 할 수 없음(NFR-020). 이름은 늘었지만 호출 규약은 공개 자료에 없음 |
+| H5. 능력 속성만 붙이기 | 가속기 서비스에 `IOAccelDisplayPipeCapabilities`(Intel·Paravirt와 같은 값) | 공개 Info.plist | — | 0.5 | 시험함(MA-174): CoreDisplay의 판단이 바뀌지 않고 새 요청도 없음. 효과 없음 |
+| H6. AppleParavirtGPU 경로 | QEMU가 Apple의 paravirt GPU(PCI `0xEEEE106B`)를 흉내 내 Apple 드라이버가 디스플레이 파이프를 제공하게 함 | Info.plist의 매칭·능력 값 | 장치 프로토콜 전부. 호스트 QEMU는 배포판 것만 씀 | 알 수 없음 | 할 수 없음(NFR-020, 호스트 QEMU 변경 불가) |
+| H7. 뒤 배경 대신할 색 | WindowServer가 뒤 배경을 모으지 못할 때 쓰는 색(`CABackdropLayer.substituteColor`, `CARenderOGLSetBackdropSubstituteColor`) | 런타임 메타데이터·심볼 이름 | WindowServer가 이 값을 정하는 곳. 앱이 아니라 WindowServer 안의 결정 | — | 할 수 없음. 우리 장치가 바꿀 수 있는 값이 아님 |
+| H4. 지금 상태 유지 | §10.6과 같음 | — | — | 0 | 가능 |
+
+**결정(Q-42, 2026-12-17, 권장안 적용(사용자 위임 2026-12-16))**: 권장안 A에 따라 새 근거로 다시 판정했으나 NFR-020 안에서 구현할 근거가 없으므로 투명 효과(Dock 흐림, 메뉴 막대 투명, AC-20)는 알려진 한계로 확정합니다(H4). 디스플레이 파이프(H3)·Paravirt 경로(H6)를 진행하려면 Apple 바이너리 분석이 필요하므로, 그 작업은 별도 프로젝트 OSX-VirtioMETAL2의 후보로 넘깁니다(Q-42 D). 이 저장소에서는 프로토타입(WI-33.003)을 만들지 않습니다.

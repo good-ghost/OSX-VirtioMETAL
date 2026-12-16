@@ -146,6 +146,12 @@ enum class ArgumentRole {
     PointCoord,        // air.point_coord (WI-16.003)
     SampleId,          // air.sample_id (WI-30.007)
     SampleMaskIn,      // air.sample_mask_in (WI-30.007)
+    ViewportIndexIn,   // 조각 입력 air.viewport_array_index (WI-32.006)
+    LayerIn,           // 조각 입력 air.render_target_array_index (WI-32.006)
+    PositionInPatch,   // 테셀레이션 뒤 정점 함수의 air.position_in_patch (WI-32.006): 삼각형 float3, 사각형 float2
+    PatchId,           // 테셀레이션 뒤 정점 함수의 air.patch_id (WI-32.006)
+    PatchControlPointInput,  // air.patch_control_point_input: stage_in 제어점(WI-32.006 2단계). 값은 제어점 함수에만 넘긴다
+    PatchInput,              // air.patch_input: 패치마다 하나인 stage_in 속성(locationIndex)
     FragmentInput,     // air.fragment_input: 정점 출력과 varying 이름으로 이어짐
     // 텍스처·샘플러(WI-15.005)
     Texture,           // air.texture: locationIndex = [[texture(n)]], textureAccess, argTypeName = "texture2d<float, sample>" 등
@@ -198,6 +204,10 @@ struct Argument {
     bool unused = false;         // air.arg_unused
     bool indirect = false;       // air.indirect_buffer: argument buffer(WI-30.009)
     TextureAccess textureAccess = TextureAccess::Sample;  // Texture
+    // PatchControlPointInput: 제어점 하나를 읽는 외부 함수(<형식>.MTL_CONTROL_POINT_FN(i32 번호, ptr))와 그 결과 구조체의
+    // 필드마다 [[attribute(n)]]의 n·쓰지 않음 표시(필드 순서, MA-170)
+    std::string controlPointFunction;
+    std::vector<std::pair<uint32_t, bool>> controlPointFields;
 };
 
 // 정점·조각 함수의 출력(반환값, 구조체면 필드마다 하나). MA-61.
@@ -208,6 +218,8 @@ enum class OutputRole {
     PointSize,     // air.point_size (정점, WI-16.003)
     Depth,         // air.depth (조각, WI-29.010b). 비교 방향(any·greater·less)은 힌트라 쓰지 않는다
     SampleMask,    // air.sample_mask (조각, WI-30.007)
+    ViewportIndex, // air.viewport_array_index (정점, WI-32.006): 그릴 뷰포트 번호
+    Layer,         // air.render_target_array_index (정점, WI-32.006): 그릴 층 번호
     Other,         // 그 밖(깊이, 점 크기 등). attribute에 이름을 남김
 };
 
@@ -221,9 +233,14 @@ struct Output {
     std::string name;
 };
 
+// 테셀레이션 뒤 정점 함수의 패치 종류(진입 메타데이터 air.patch, WI-32.006). None이면 보통 정점 함수.
+enum class PatchKind { None, Triangle, Quad };
+
 struct Function {
     std::string name;
     Stage stage = Stage::Kernel;
+    PatchKind patch = PatchKind::None;
+    uint32_t patchControlPoints = 0;  // air.patch_control_point
     TypeId returnType = 0;        // 반환 형식(커널은 void)
     std::vector<Argument> arguments;
     std::vector<Output> outputs;  // 정점·조각만

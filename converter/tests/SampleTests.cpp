@@ -14,7 +14,7 @@
 VV_TEST(sample_fragments_convert)
 {
     const char *const link[] = {"generated(2uvDv2_f)"};
-    const vvair2spv_options options = {1, link, 1, nullptr, 0};
+    const vvair2spv_options options = {1, link, 1, nullptr, 0, 0, 0};
     for (const char *function : {"3d_fragment", "minmax3_fragment", "half_derivative_fragment"}) {
         const std::vector<uint8_t> bitcode = vvair2spv::test::readFixture(std::string("sample.") + function + ".bc");
         const std::string entry = std::string("sample_") + function;

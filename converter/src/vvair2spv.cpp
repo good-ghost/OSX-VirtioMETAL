@@ -4,6 +4,7 @@
 #include "air/AirReader.hpp"
 #include "air/BitcodeWrapper.hpp"
 #include "spirv/Generator.hpp"
+#include "spirv/TessShaders.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <new>
 #include <string>
 #include <vector>
+
 
 namespace {
 
@@ -162,6 +164,10 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
         }
         generateOptions.varyings = std::move(varyings);
     }
+    if (options != nullptr) {
+        generateOptions.tessellationPartition = options->tessellation_partition;
+        generateOptions.tessellationWinding = options->tessellation_winding;
+    }
     std::vector<air::LinkedFunction> linked;
     for (size_t i = 0; options != nullptr && i < options->linked_function_count; ++i) {
         const vvair2spv_linked_function &function = options->linked_functions[i];
@@ -208,11 +214,14 @@ vvair2spv_status convert(const void *bitcode, size_t size, const char *functionN
                  : generated.stage == ir::Stage::Fragment ? VVAIR2SPV_STAGE_FRAGMENT
                                                           : VVAIR2SPV_STAGE_KERNEL;
     out->vertex_input_mask = generated.vertexInputMask;
+    out->patch_input_mask = generated.patchInputMask;
     out->render_target_mask = generated.renderTargetMask;
     out->uses_grid_constants = generated.usesGridConstants ? 1 : 0;
     out->uses_resource_heap = generated.usesResourceHeap ? 1 : 0;
     out->uses_buffer_addresses = generated.usesBufferAddresses ? 1 : 0;
     out->optional_buffer_mask = generated.optionalBufferMask;
+    out->patch_type = read.module.kernel.patch == ir::PatchKind::Triangle ? 1u : read.module.kernel.patch == ir::PatchKind::Quad ? 2u : 0u;
+    out->patch_control_points = read.module.kernel.patchControlPoints;
     if (!copyArguments(read.module.kernel, out)) {
         return VVAIR2SPV_INTERNAL;
     }
@@ -343,6 +352,52 @@ extern "C" void vvair2spv_result_free(vvair2spv_result *out)
     }
     std::free(out->arguments);
     clearResult(out);
+}
+
+extern "C" vvair2spv_status vvair2spv_tessellation_shaders(uint32_t vertices_per_patch, const vvair2spv_tess_attribute *attributes,
+                                                           size_t attribute_count, vvair2spv_result *vertex_out,
+                                                           vvair2spv_result *control_out)
+{
+    if (vertex_out == nullptr || control_out == nullptr) {
+        return VVAIR2SPV_INVALID_ARGUMENT;
+    }
+    *vertex_out = vvair2spv_result{};
+    *control_out = vvair2spv_result{};
+    if (attribute_count > 0 && attributes == nullptr) {
+        return fail(vertex_out, VVAIR2SPV_INVALID_ARGUMENT, "attributes is NULL but attribute_count is not 0");
+    }
+    try {
+        std::vector<spv::TessAttribute> list;
+        for (size_t i = 0; i < attribute_count; ++i) {
+            const vvair2spv_tess_attribute &a = attributes[i];
+            if (a.scalar > VVAIR2SPV_TESS_UINT) {
+                return fail(vertex_out, VVAIR2SPV_INVALID_ARGUMENT, "tessellation attribute with an unknown scalar kind");
+            }
+            list.push_back({a.location, static_cast<spv::TessScalar>(a.scalar), a.per_patch != 0, a.components, a.buffer_index, a.offset,
+                            a.stride});
+        }
+        const spv::TessShaderSet set = spv::buildTessellationShaders(vertices_per_patch, list);
+        if (!set.ok) {
+            return fail(vertex_out, VVAIR2SPV_UNSUPPORTED, set.error);
+        }
+        const auto copy = [](const std::vector<uint32_t> &words, vvair2spv_result *out) {
+            out->words = static_cast<uint32_t *>(std::malloc(words.size() * sizeof(uint32_t)));
+            if (out->words == nullptr) {
+                return false;
+            }
+            std::memcpy(out->words, words.data(), words.size() * sizeof(uint32_t));
+            out->word_count = words.size();
+            return true;
+        };
+        if (!copy(set.vertex, vertex_out) || !copy(set.control, control_out)) {
+            vvair2spv_result_free(vertex_out);
+            vvair2spv_result_free(control_out);
+            return VVAIR2SPV_INTERNAL;
+        }
+        return VVAIR2SPV_OK;
+    } catch (const std::bad_alloc &) {
+        return VVAIR2SPV_INTERNAL;
+    }
 }
 
 extern "C" const char *vvair2spv_version(void)

@@ -31,6 +31,7 @@ public:
                            IOUserClient **handler) override;
 
 private:
+    void publishDisplayPipeCapabilities();
     void publishStats(const vv::metal::RefusalCounts &counts);
 
     IOLock *mStatsLock = nullptr;  // newUserClient는 여러 프로세스에서 동시에 불릴 수 있다

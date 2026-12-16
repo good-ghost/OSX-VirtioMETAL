@@ -56,6 +56,22 @@ typedef struct {
     // (subgroupSizeControl이 없거나 32가 compute 단계에서 안 됨). 8·16비트 값의 subgroup 연산은 extended types가 필요하다.
     uint32_t computeSubgroupSize;
     BOOL subgroupExtendedTypes;
+    // 카운터(WI-32.002): 고른 큐에서 타임스탬프를 쓸 수 있는지, 틱 하나의 ns, 호스트에서 query를 초기화하는지,
+    // CPU·GPU 시각을 함께 읽는 VK_EXT_calibrated_timestamps(장치 시간 영역)를 켰는지
+    BOOL timestamps;
+    float timestampPeriod;
+    BOOL hostQueryReset;
+    BOOL calibratedTimestamps;
+    // 렌더 확장(WI-32.006): 뷰포트 여러 개(최대 수), 정점 함수의 층·뷰포트 번호 출력, 층으로 된 첨부의 최대 층 수
+    BOOL multiViewport;
+    uint32_t maxViewports;
+    BOOL shaderOutputLayer;
+    BOOL shaderOutputViewportIndex;
+    uint32_t maxFramebufferLayers;
+    // 테셀레이션(WI-32.006): 테셀레이션 셰이더와 최대 계수(maxTessellationGenerationLevel)
+    BOOL tessellation;
+    uint32_t maxTessellationLevel;
+    uint32_t maxPatchVertices;  // maxTessellationPatchSize
 } VVMetalVulkanFeatures;
 
 @class VVMetalResourceHeap;
@@ -88,6 +104,9 @@ typedef struct {
 // 이 형식·용도의 2D 이미지가 지원하는 표본 수(WI-30.007). 만들 수 없는 조합이면 0.
 - (VkSampleCountFlags)sampleCountsForFormat:(VkFormat)format usage:(VkImageUsageFlags)usage flags:(VkImageCreateFlags)flags;
 
+// 이 형식·용도의 3D 이미지를 만들 수 있는지(WI-32.005, 3D BC).
+- (BOOL)supports3DImageForFormat:(VkFormat)format usage:(VkImageUsageFlags)usage;
+
 // 최적 타일링 형식 기능(WI-15.003, 텍스처 형식이 용도를 지원하는지 확인).
 - (VkFormatFeatureFlags)optimalTilingFeaturesForFormat:(VkFormat)format;
 // 버퍼 형식 기능(WI-15.006, 정점 속성 형식 확인).
@@ -99,6 +118,10 @@ typedef struct {
 // 표시하면 그 사이의 호출은 막을 수 없다.
 @property(readonly) BOOL deviceLost;
 - (void)markDeviceLost;
+// GPU 타임스탬프(틱)와 그 순간의 CPU 시각(ns, CLOCK_UPTIME_RAW)을 함께 읽는다(WI-32.002). Venus의 보정 타임스탬프는
+// 호스트 시계라 게스트 시계와 다르므로, 장치 시간 영역만 읽고 그 앞뒤 게스트 시각의 가운데를 CPU 시각으로 쓴다.
+// 장치가 지원하지 않거나 실패하면 NO.
+- (BOOL)sampleCPUTime:(uint64_t *)cpuNanoseconds gpuTime:(uint64_t *)gpuTicks;
 // 논리 장치에서 함수를 찾는다(이후 WI의 버퍼·명령 구현용).
 - (PFN_vkVoidFunction _Nullable)deviceProcAddr:(const char *)name;
 

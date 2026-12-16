@@ -40,7 +40,7 @@ args=(
   -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
   -smp "$CPU_THREADS",cores="$CPU_CORES",sockets="$CPU_SOCKETS"
   -device usb-ehci,id=ehci
-  -device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"
+  # WI-30.002(2026-12-14): isa-applesmc를 뺐다. VirtualSMC와 함께 쓰면 종료·재시작이 가끔 멈춘다(MA-146). 원래 줄은 mac-venus.sh.pre-wi30002에 있다.
   -drive if=pflash,format=raw,readonly=on,file="$REPO_PATH/$OVMF_DIR/OVMF_CODE_4M.fd"
   -drive if=pflash,format=raw,file="$REPO_PATH/$OVMF_DIR/OVMF_VARS-1920x1080.fd"
   -smbios type=2
@@ -55,7 +55,7 @@ args=(
   -device ide-hd,bus=sata.3,drive=MacHDD,bootindex=1
   -netdev user,id=net0,hostfwd=tcp::2222-:22 -device virtio-net-pci,netdev=net0,id=net0,mac=52:54:00:00:00:01
   -monitor stdio
-  -device virtio-vga-gl
+  -device virtio-vga-gl,venus=on,blob=on,hostmem=256M
   -display gtk,gl=on
   -gdb tcp:127.0.0.1:1234
 )

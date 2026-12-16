@@ -1,6 +1,6 @@
 // mtlfeature: 앱이 쓰는 Metal 기능을 CPU 기준값과 비교한다 (P30, REQ-136).
 // BC 압축 텍스처·큐브 배열·texture buffer·깊이 clamp·선으로 채우기(WI-30.006), 다중 표본과 해결(WI-30.007),
-// 가림 질의·병렬 렌더 인코더(WI-30.008), argument buffer(WI-30.009·010). 큐브 배열 함수는 converter/tests/fixtures/appfeature.metal.
+// 가림 질의·병렬 렌더 인코더(WI-30.008), argument buffer(WI-30.009·010), 카운터(WI-32.002), 간접 명령 버퍼(WI-32.003), 함수 테이블(WI-32.004), 3D BC·Depth24Unorm_Stencil8·ASTC(WI-32.005), 뷰포트 여러 개·층·테셀레이션(WI-32.006). 큐브 배열 함수는 converter/tests/fixtures/appfeature.metal.
 // 사용: VVMETAL_ENABLE=1 mtlfeature <저장소>
 // 종료 코드: 0 = 모든 검사 통과, 1 = 실패 있음, 2 = 장치 없음·사용법 오류.
 #import <Foundation/Foundation.h>
@@ -26,6 +26,47 @@ static void check(BOOL condition, NSString *what)
 static NSString *const kSource =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
+     "[[visible]] uint vft_double(uint x) { return x * 2; }\n"
+     "[[visible]] uint vft_square(uint x) { return x * x; }\n"
+     "[[visible]] float vft_other(float x) { return x + 1.0f; }\n"
+     "kernel void vft_call(device uint *out [[buffer(0)]], visible_function_table<uint(uint)> table [[buffer(1)]],\n"
+     "                     constant uint &slots [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+     "    out[i] = table[i % slots](i);\n"
+     "}\n"
+     "struct TessV { float4 position [[position]]; float4 color [[flat]]; };\n"
+     "[[patch(quad, 4)]]\n"
+     "vertex TessV tq_vertex(const device float4 *stripes [[buffer(0)]], float2 uv [[position_in_patch]], uint patch [[patch_id]]) {\n"
+     "    const float4 s = stripes[patch]; TessV o;\n"
+     "    o.position = float4(mix(s.x, s.y, uv.x), mix(-1.0, 1.0, uv.y), 0.5, 1); o.color = float4(uv, 0.25 * float(patch), 1); return o;\n"
+     "}\n"
+     "[[patch(triangle, 3)]]\n"
+     "vertex TessV tt_vertex(const device float4 *points [[buffer(0)]], float3 bary [[position_in_patch]], uint inst [[instance_id]]) {\n"
+     "    TessV o; o.position = points[0] * bary.x + points[1] * bary.y + points[2] * bary.z;\n"
+     "    o.position.y -= float(inst); o.color = float4(bary, 1); return o;\n"
+     "}\n"
+     "fragment float4 tess_fragment(TessV in [[stage_in]]) { return in.color; }\n"
+     "struct TCPoint { float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; };\n"
+     "struct TCPatch { patch_control_point<TCPoint> points; float4 tint [[attribute(2)]]; };\n"
+     "[[patch(quad, 4)]]\n"
+     "vertex TessV tc_vertex(TCPatch p [[stage_in]], float2 uv [[position_in_patch]]) {\n"
+     "    const float4 top = mix(p.points[0].position, p.points[1].position, uv.x);\n"
+     "    const float4 bottom = mix(p.points[2].position, p.points[3].position, uv.x);\n"
+     "    TessV o; o.position = mix(top, bottom, uv.y); o.color = float4(p.tint.rg, p.points[3].color.b, 1); return o;\n"
+     "}\n"
+     "struct VPOut { float4 position [[position]]; uint viewport [[viewport_array_index]];\n"
+     "               uint layer [[render_target_array_index]]; float4 color; };\n"
+     "vertex VPOut vp_vertex(uint vid [[vertex_id]], uint iid [[instance_id]], constant uint &mode [[buffer(0)]]) {\n"
+     "    const float2 p[6] = {float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, -1), float2(1, 1), float2(-1, 1)};\n"
+     "    VPOut o; o.position = float4(p[vid], 0.5, 1); o.viewport = mode == 0 ? iid : 0; o.layer = mode == 1 ? iid : 0;\n"
+     "    o.color = float4(iid == 0 ? 1.0 : 0.0, iid == 1 ? 1.0 : 0.0, 0.5, 1); return o;\n"
+     "}\n"
+     "fragment float4 vp_fragment(VPOut in [[stage_in]]) { return float4(in.color.rg, 0.25 * in.layer, 1); }\n"
+     "kernel void read3d(texture3d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
+     "    out[(p.z * 8 + p.y) * 8 + p.x] = t.read(p);\n"
+     "}\n"
+     "kernel void icb_fill(device uint *o [[buffer(0)]], constant uint &v [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+     "    o[i] = v * 1000 + i;\n"
+     "}\n"
      "kernel void readLevel(texture2d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], constant uint &level [[buffer(1)]],\n"
      "                      uint2 p [[thread_position_in_grid]]) { out[p.y * t.get_width(level) + p.x] = t.read(p, level); }\n"
      "struct V { float4 position [[position]]; };\n"
@@ -1158,6 +1199,982 @@ static void testArgumentBuffer(void)
     }
 }
 
+#pragma mark - 3D BC (WI-32.005)
+
+// 8×8×3 BC1·BC7 3D 텍스처: 깊이 조각마다 다른 단색 블록을 올려 셰이더로 읽고, getBytes로 같은 블록을 되돌려 받는다.
+static void testBC3D(void)
+{
+    if (getenv("MTL_DEBUG_LAYER") != NULL) {
+        return;  // 검증 레이어는 BC를 다루지 못한다(testBC)
+    }
+    // supports3DBCTextures는 공개 헤더에 없는 장치 질의라 KVC로 읽는다(번들이 답하는 값)
+    check([[(NSObject *)gDevice valueForKey:@"supports3DBCTextures"] boolValue], @"3D BC: supports3DBCTextures");
+    id<MTLComputePipelineState> read = kernel(gLibrary, @"read3d");
+    const struct {
+        MTLPixelFormat format;
+        NSUInteger blockBytes;
+        const char *name;
+    } formats[] = {{MTLPixelFormatBC1_RGBA, 8, "BC1"}, {MTLPixelFormatBC7_RGBAUnorm, 16, "BC7"}};
+    enum { kDepth = 3, kBlocks = kSide / kBlock };
+    for (size_t f = 0; f < sizeof formats / sizeof formats[0] && read != nil; f++) {
+        MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
+        d.textureType = MTLTextureType3D;
+        d.pixelFormat = formats[f].format;
+        d.width = kSide;
+        d.height = kSide;
+        d.depth = kDepth;
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeManaged;
+        id<MTLTexture> texture = [gDevice newTextureWithDescriptor:d];
+        check(texture != nil && texture.textureType == MTLTextureType3D && texture.depth == kDepth,
+              [NSString stringWithFormat:@"3D BC: %s texture", formats[f].name]);
+        if (texture == nil) {
+            continue;
+        }
+        const NSUInteger rowBytes = kBlocks * formats[f].blockBytes, imageBytes = rowBytes * kBlocks;
+        uint8_t bytes[kDepth * kBlocks * kBlocks * kMaxBlockBytes] = {0}, back[sizeof bytes];
+        float colors[kDepth][4];
+        for (uint32_t z = 0; z < kDepth; z++) {
+            for (uint32_t b = 0; b < kBlocks * kBlocks; b++) {
+                solidBlock(formats[f].format, 40 + z, bytes + z * imageBytes + b * formats[f].blockBytes, colors[z]);
+            }
+        }
+        [texture replaceRegion:MTLRegionMake3D(0, 0, 0, kSide, kSide, kDepth) mipmapLevel:0 slice:0 withBytes:bytes bytesPerRow:rowBytes
+                 bytesPerImage:imageBytes];
+        id<MTLBuffer> out = [gDevice newBufferWithLength:kSide * kSide * kDepth * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+        memset(out.contents, 0xFF, out.length);
+        run(@"3D BC read", ^(id<MTLCommandBuffer> commands) {
+            id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+            [e setComputePipelineState:read];
+            [e setTexture:texture atIndex:0];
+            [e setBuffer:out offset:0 atIndex:0];
+            [e dispatchThreads:MTLSizeMake(kSide, kSide, kDepth) threadsPerThreadgroup:MTLSizeMake(kSide, kSide, 1)];
+            [e endEncoding];
+        });
+        const float(*got)[4] = out.contents;
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < kSide * kSide * kDepth; i++) {
+            const uint32_t z = i / (kSide * kSide);
+            for (int c = 0; c < 4; c++) {
+                bad += fabsf(got[i][c] - colors[z][c]) <= 1.0f / 255.0f ? 0 : 1;
+            }
+        }
+        check(bad == 0, [NSString stringWithFormat:@"3D BC: %s slices sample their own colors (%u wrong, z2 got %g %g %g want %g %g %g)",
+                                                   formats[f].name, bad, (double)got[2 * kSide * kSide][0],
+                                                   (double)got[2 * kSide * kSide][1], (double)got[2 * kSide * kSide][2],
+                                                   (double)colors[2][0], (double)colors[2][1], (double)colors[2][2]]);
+        [texture getBytes:back bytesPerRow:rowBytes bytesPerImage:imageBytes fromRegion:MTLRegionMake3D(0, 0, 0, kSide, kSide, kDepth)
+              mipmapLevel:0 slice:0];
+        check(memcmp(back, bytes, kDepth * imageBytes) == 0, [NSString stringWithFormat:@"3D BC: %s getBytes returns the blocks", formats[f].name]);
+    }
+}
+
+#pragma mark - Depth24Unorm_Stencil8 (WI-32.005)
+
+// D32S8로 대체한 D24S8: 깊이·스텐실 시험으로 그린 그림이 Depth32Float_Stencil8과 같고, 스텐실 면은 복사되며, 깊이 면 복사는
+// 명령 버퍼 오류로 끝난다.
+static void testDepth24Stencil8(void)
+{
+    check(gDevice.depth24Stencil8PixelFormatSupported, @"D24S8: depth24Stencil8PixelFormatSupported");
+    const MTLPixelFormat formats[2] = {MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth24Unorm_Stencil8};
+    uint8_t images[2][kMSTarget * kMSTarget * 4];
+    uint8_t stencils[2][kMSTarget * kMSTarget];
+    for (int f = 0; f < 2; f++) {
+        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.vertexFunction = [gFixtures newFunctionWithName:@"feature_vertex"];
+        pd.fragmentFunction = [gFixtures newFunctionWithName:@"feature_fragment"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.depthAttachmentPixelFormat = formats[f];
+        pd.stencilAttachmentPixelFormat = formats[f];
+        NSError *error = nil;
+        id<MTLRenderPipelineState> state = [gDevice newRenderPipelineStateWithDescriptor:pd error:&error];
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[f] width:kMSTarget height:kMSTarget
+                                                                                  mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> depth = [gDevice newTextureWithDescriptor:dd];
+        check(state != nil && depth != nil,
+              [NSString stringWithFormat:@"D24S8: pipeline and texture for format %lu (%@)", (unsigned long)formats[f], error.localizedDescription]);
+        if (state == nil || depth == nil) {
+            return;
+        }
+        MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+        dsd.depthCompareFunction = MTLCompareFunctionLess;
+        dsd.depthWriteEnabled = YES;
+        MTLStencilDescriptor *stencil = [[MTLStencilDescriptor alloc] init];
+        stencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        stencil.depthStencilPassOperation = MTLStencilOperationIncrementClamp;
+        dsd.frontFaceStencil = stencil;
+        dsd.backFaceStencil = stencil;
+        id<MTLDepthStencilState> ds = [gDevice newDepthStencilStateWithDescriptor:dsd];
+        id<MTLTexture> color = target(MTLPixelFormatRGBA8Unorm, 1);
+        id<MTLBuffer> stencilOut = [gDevice newBufferWithLength:kMSTarget * kMSTarget options:MTLResourceStorageModeShared];
+        run(f == 0 ? @"D32S8 reference" : @"D24S8 draws", ^(id<MTLCommandBuffer> commands) {
+            MTLRenderPassDescriptor *pass = plainPass(color, depth);
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+            pass.stencilAttachment.texture = depth;
+            pass.stencilAttachment.loadAction = MTLLoadActionClear;
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            pass.stencilAttachment.clearStencil = 0;
+            id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+            [e setRenderPipelineState:state];
+            [e setDepthStencilState:ds];
+            // 먼 사각형을 먼저, 가까운 사각형을 겹치게, 다시 먼 사각형(가려짐)을 그린다
+            const float zs[3] = {0.7f, 0.3f, 0.5f};
+            const float xs[3] = {2, 6, 4};
+            for (int i = 0; i < 3; i++) {
+                setQuad(e, xs[i], xs[i], 8, 8, zs[i]);
+                [e setVertexBytes:colorFor(i + 3) length:16 atIndex:1];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+            [b copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(kMSTarget, kMSTarget, 1)
+                      toBuffer:stencilOut destinationOffset:0 destinationBytesPerRow:kMSTarget destinationBytesPerImage:kMSTarget * kMSTarget
+                       options:MTLBlitOptionStencilFromDepthStencil];
+            [b synchronizeResource:color];
+            [b endEncoding];
+        });
+        [color getBytes:images[f] bytesPerRow:kMSTarget * 4 fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0];
+        memcpy(stencils[f], stencilOut.contents, sizeof stencils[f]);
+        if (f == 1) {
+            // 깊이 면을 버퍼로 복사하면 24비트 정수가 아니므로 명령 버퍼 오류로 끝난다
+            id<MTLBuffer> depthOut = [gDevice newBufferWithLength:kMSTarget * kMSTarget * 4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> refused = [gQueue commandBuffer];
+            id<MTLBlitCommandEncoder> b = [refused blitCommandEncoder];
+            [b copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(kMSTarget, kMSTarget, 1)
+                      toBuffer:depthOut destinationOffset:0 destinationBytesPerRow:kMSTarget * 4
+                 destinationBytesPerImage:kMSTarget * kMSTarget * 4 options:MTLBlitOptionDepthFromDepthStencil];
+            [b endEncoding];
+            [refused commit];
+            [refused waitUntilCompleted];
+            check(refused.status == MTLCommandBufferStatusError, @"D24S8: depth-plane copy to a buffer is refused");
+        }
+    }
+    check(memcmp(images[0], images[1], sizeof images[0]) == 0 && images[1][(9 * kMSTarget + 9) * 4 + 3] == 255,
+          @"D24S8: depth-tested image = Depth32Float_Stencil8");
+    check(memcmp(stencils[0], stencils[1], sizeof stencils[0]) == 0 && stencils[1][9 * kMSTarget + 9] >= 2,
+          [NSString stringWithFormat:@"D24S8: stencil plane copies (center %u)", stencils[1][9 * kMSTarget + 9]]);
+}
+
+#pragma mark - ASTC (WI-32.005)
+
+// 단색 void-extent ASTC 블록(사양 C.2.23): 좌표는 모두 1, 색은 UNORM16 RGBA
+static void astcSolidBlock(uint8_t block[16], uint16_t r, uint16_t g, uint16_t b, uint16_t a)
+{
+    memset(block, 0xFF, 8);  // 비트 0..63: 모드·좌표(아래에서 낮은 비트를 고친다)
+    block[0] = 0xFC;         // 비트 8:0 = 1 1111 1100
+    block[1] = 0xFD;         // 비트 8 = 1, 비트 9 = 0(LDR), 비트 11:10 = 11, 비트 15:12 = 1111
+    const uint16_t colors[4] = {r, g, b, a};
+    for (int c = 0; c < 4; c++) {
+        block[8 + 2 * c] = (uint8_t)(colors[c] & 0xFF);
+        block[9 + 2 * c] = (uint8_t)(colors[c] >> 8);
+    }
+}
+
+// ASTC 4×4·6×6(가장자리 블록 포함) LDR·sRGB: 블록마다 다른 단색을 올려(CPU·blit) 셰이더로 읽은 값이 그 색이다.
+static void testASTC(void)
+{
+    check([[(NSObject *)gDevice valueForKey:@"supportsASTCTextureCompression"] boolValue], @"ASTC: supportsASTCTextureCompression");
+    const struct {
+        MTLPixelFormat format;
+        NSUInteger bw, bh;
+        BOOL srgb;
+        const char *name;
+    } formats[] = {{MTLPixelFormatASTC_4x4_LDR, 4, 4, NO, "4x4"}, {MTLPixelFormatASTC_6x6_LDR, 6, 6, NO, "6x6"},
+                   {MTLPixelFormatASTC_8x5_sRGB, 8, 5, YES, "8x5 sRGB"}};
+    for (size_t f = 0; f < sizeof formats / sizeof formats[0]; f++) {
+        const NSUInteger bw = formats[f].bw, bh = formats[f].bh;
+        const NSUInteger blocksWide = (kSide + bw - 1) / bw, blocksHigh = (kSide + bh - 1) / bh;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[f].format width:kSide height:kSide
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeManaged;
+        for (int path = 0; path < 2; path++) {  // 0: replaceRegion, 1: 버퍼 → 텍스처 blit
+            id<MTLTexture> texture = [gDevice newTextureWithDescriptor:d];
+            check(texture != nil, [NSString stringWithFormat:@"ASTC %s texture", formats[f].name]);
+            if (texture == nil) {
+                break;
+            }
+            const NSUInteger rowBytes = blocksWide * 16;
+            uint8_t blocks[4 * 4 * 16];
+            uint16_t want[4][4][4];
+            for (NSUInteger by = 0; by < blocksHigh; by++) {
+                for (NSUInteger bx = 0; bx < blocksWide; bx++) {
+                    const uint16_t r = (uint16_t)(0x1111 * (bx + 1)), g = (uint16_t)(0x2222 * (by + 1)), b = 0x8080, a = 0xFFFF;
+                    astcSolidBlock(blocks + by * rowBytes + bx * 16, r, g, b, a);
+                    want[by][bx][0] = r;
+                    want[by][bx][1] = g;
+                    want[by][bx][2] = b;
+                    want[by][bx][3] = a;
+                }
+            }
+            if (path == 0) {
+                [texture replaceRegion:MTLRegionMake2D(0, 0, kSide, kSide) mipmapLevel:0 withBytes:blocks bytesPerRow:rowBytes];
+            } else {
+                id<MTLBuffer> source = [gDevice newBufferWithBytes:blocks length:rowBytes * blocksHigh options:MTLResourceStorageModeShared];
+                run(@"ASTC blit", ^(id<MTLCommandBuffer> commands) {
+                    id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+                    [b copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:rowBytes sourceBytesPerImage:rowBytes * blocksHigh
+                           sourceSize:MTLSizeMake(kSide, kSide, 1) toTexture:texture destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [b endEncoding];
+                });
+            }
+            static id<MTLComputePipelineState> read;
+            if (read == nil) {
+                read = kernel(gLibrary, @"readLevel");
+            }
+            id<MTLBuffer> out = [gDevice newBufferWithLength:kSide * kSide * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+            const uint32_t level = 0;
+            run(@"ASTC read", ^(id<MTLCommandBuffer> commands) {
+                id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+                [e setComputePipelineState:read];
+                [e setTexture:texture atIndex:0];
+                [e setBuffer:out offset:0 atIndex:0];
+                [e setBytes:&level length:sizeof level atIndex:1];
+                [e dispatchThreadgroups:MTLSizeMake(kSide, kSide, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [e endEncoding];
+            });
+            const float(*got)[4] = out.contents;
+            uint32_t bad = 0;
+            for (NSUInteger y = 0; y < kSide; y++) {
+                for (NSUInteger x = 0; x < kSide; x++) {
+                    for (int c = 0; c < 4; c++) {
+                        const uint16_t v = want[y / bh][x / bw][c];
+                        // 저장값: 선형은 가장 가까운 8비트, sRGB 색은 위 8비트를 sRGB로(셰이더가 선형으로 읽는다)
+                        float expected = formats[f].srgb && c < 3 ? srgbToLinear((float)(v >> 8) / 255.0f)
+                                                                  : (float)((v * 255u + 32767u) / 65535u) / 255.0f;
+                        bad += fabsf(got[y * kSide + x][c] - expected) <= 1.0f / 255.0f ? 0 : 1;
+                    }
+                }
+            }
+            check(bad == 0, [NSString stringWithFormat:@"ASTC %s via %s: texels have their block's color (%u wrong, (7,7) %g %g %g)",
+                                                       formats[f].name, path == 0 ? "replaceRegion" : "blit", bad,
+                                                       (double)got[kSide * kSide - 1][0], (double)got[kSide * kSide - 1][1],
+                                                       (double)got[kSide * kSide - 1][2]]);
+        }
+    }
+    MTLTextureDescriptor *target = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_4x4_LDR width:8 height:8
+                                                                                  mipmapped:NO];
+    target.usage = MTLTextureUsageRenderTarget;
+    check([gDevice newTextureWithDescriptor:target] == nil, @"ASTC: render target refused");
+}
+
+#pragma mark - 테셀레이션 (WI-32.006, 1단계: 제어점을 버퍼에서 patch_id로 읽음)
+
+static id<MTLRenderPipelineState> tessPipeline(NSString *vertex, MTLTessellationFactorStepFunction step)
+{
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = [gLibrary newFunctionWithName:vertex];
+    d.fragmentFunction = [gLibrary newFunctionWithName:@"tess_fragment"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.tessellationPartitionMode = MTLTessellationPartitionModeInteger;
+    d.tessellationFactorStepFunction = step;
+    d.maxTessellationFactor = 16;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> state = [gDevice newRenderPipelineStateWithDescriptor:d error:&error];
+    check(state != nil, [NSString stringWithFormat:@"tessellation pipeline %@ (%@)", vertex, error.localizedDescription]);
+    return state;
+}
+
+// 영역 [x0, x1)의 픽셀에서: 그려진 수와 서로 다른 색 수(flat 색 = 작은 삼각형의 첫 정점 위치라 잘게 나뉠수록 많다)
+static void stripeStats(const uint8_t *pixels, int x0, int x1, int y0, int y1, int *covered, int *distinct)
+{
+    uint32_t seen[kMSTarget * kMSTarget];
+    int seenCount = 0;
+    *covered = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            uint32_t v;
+            memcpy(&v, pixels + (y * kMSTarget + x) * 4, 4);
+            if ((v >> 24) == 0) {
+                continue;
+            }
+            (*covered)++;
+            BOOL found = NO;
+            for (int i = 0; i < seenCount && !found; i++) {
+                found = seen[i] == v;
+            }
+            if (!found) {
+                seen[seenCount++] = v;
+            }
+        }
+    }
+    *distinct = seenCount;
+}
+
+static uint16_t halfOf(float f)
+{
+    return f == 4.0f ? 0x4400 : f == 1.0f ? 0x3C00 : f == 3.0f ? 0x4200 : 0;
+}
+
+// 투명하게 지우는 패스: 그려진 픽셀만 알파가 1이다
+static MTLRenderPassDescriptor *clearPass(id<MTLTexture> color)
+{
+    MTLRenderPassDescriptor *pass = plainPass(color, nil);
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    return pass;
+}
+
+static void testTessellation(void)
+{
+    // 사각형 패치 셋: 세로 띠 왼쪽(계수 4), 가운데(계수 1), 오른쪽(바깥 계수 0 = 버림). 계수는 패치마다(PerPatch).
+    id<MTLRenderPipelineState> quad = tessPipeline(@"tq_vertex", MTLTessellationFactorStepFunctionPerPatch);
+    id<MTLRenderPipelineState> triangle = tessPipeline(@"tt_vertex", MTLTessellationFactorStepFunctionConstant);
+    if (quad == nil || triangle == nil) {
+        return;
+    }
+    const float third = 2.0f / 3.0f;
+    const float stripes[3][4] = {{-1, -1 + third, 0, 0}, {-1 + third, 1 - third, 0, 0}, {1 - third, 1, 0, 0}};
+    id<MTLBuffer> stripeBuffer = [gDevice newBufferWithBytes:stripes length:sizeof stripes options:MTLResourceStorageModeShared];
+    uint16_t quadFactors[3][6];
+    const float levels[3] = {4, 1, 0};
+    for (int p = 0; p < 3; p++) {
+        for (int k = 0; k < 6; k++) {
+            quadFactors[p][k] = halfOf(p == 2 && k > 0 ? 1.0f : levels[p]);  // 오른쪽 패치는 첫 바깥 계수만 0
+        }
+    }
+    id<MTLBuffer> quadFactorBuffer = [gDevice newBufferWithBytes:quadFactors length:sizeof quadFactors options:MTLResourceStorageModeShared];
+    id<MTLTexture> color = target(MTLPixelFormatRGBA8Unorm, 1);
+    // 같은 그리기를 간접 인자(MTLDrawPatchIndirectArguments)로도 한다
+    const MTLDrawPatchIndirectArguments indirect = {3, 1, 0, 0};
+    id<MTLBuffer> arguments = [gDevice newBufferWithBytes:&indirect length:sizeof indirect options:MTLResourceStorageModeShared];
+    uint8_t pixels[2][kMSTarget * kMSTarget * 4];
+    for (int pass = 0; pass < 2; pass++) {
+        run(pass == 0 ? @"tessellated quads" : @"tessellated quads (indirect)", ^(id<MTLCommandBuffer> commands) {
+            id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:clearPass(color)];
+            [e setRenderPipelineState:quad];
+            [e setVertexBuffer:stripeBuffer offset:0 atIndex:0];
+            [e setTessellationFactorBuffer:quadFactorBuffer offset:0 instanceStride:0];
+            if (pass == 0) {
+                [e drawPatches:0 patchStart:0 patchCount:3 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+            } else {
+                [e drawPatches:0 patchIndexBuffer:nil patchIndexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:0];
+            }
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+            [b synchronizeResource:color];
+            [b endEncoding];
+        });
+        [color getBytes:pixels[pass] bytesPerRow:kMSTarget * 4 fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0];
+    }
+    // 띠 경계의 픽셀은 빼고 본다(16픽셀을 셋으로 나누므로)
+    int covered[3], distinct[3];
+    stripeStats(pixels[0], 0, 5, 0, kMSTarget, &covered[0], &distinct[0]);
+    stripeStats(pixels[0], 6, 10, 0, kMSTarget, &covered[1], &distinct[1]);
+    stripeStats(pixels[0], 11, kMSTarget, 0, kMSTarget, &covered[2], &distinct[2]);
+    check(covered[0] == 5 * kMSTarget && distinct[0] >= 6,
+          [NSString stringWithFormat:@"tessellation: factor 4 patch covers its stripe in many pieces (%d px, %d colors)", covered[0], distinct[0]]);
+    check(covered[1] == 4 * kMSTarget && distinct[1] <= 2,
+          [NSString stringWithFormat:@"tessellation: factor 1 patch is two triangles (%d px, %d colors)", covered[1], distinct[1]]);
+    check(covered[2] == 0, [NSString stringWithFormat:@"tessellation: patch with a zero edge factor is culled (%d px)", covered[2]]);
+    check(memcmp(pixels[0], pixels[1], sizeof pixels[0]) == 0, @"tessellation: indirect drawPatches draws the same image");
+
+    // 삼각형 패치, 계수 하나(Constant), 인스턴스 둘: 인스턴스 1은 아래로 1만큼 내린다([[instance_id]]가 TES까지 온다)
+    const float points[3][4] = {{-1, 1, 0.5f, 1}, {1, 1, 0.5f, 1}, {-1, 0, 0.5f, 1}};
+    id<MTLBuffer> pointBuffer = [gDevice newBufferWithBytes:points length:sizeof points options:MTLResourceStorageModeShared];
+    const uint16_t triangleFactors[4] = {halfOf(3), halfOf(3), halfOf(3), halfOf(3)};
+    id<MTLBuffer> triangleFactorBuffer = [gDevice newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    memcpy((uint8_t *)triangleFactorBuffer.contents + 16, triangleFactors, sizeof triangleFactors);  // 오프셋 16에 둔다
+    // 간접 명령 버퍼의 패치 명령으로 같은 그리기를 한 번 더 한다
+    MTLIndirectCommandBufferDescriptor *icbDescriptor = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icbDescriptor.commandTypes = MTLIndirectCommandTypeDrawPatches;
+    icbDescriptor.inheritPipelineState = YES;
+    icbDescriptor.inheritBuffers = NO;
+    icbDescriptor.maxVertexBufferBindCount = 1;
+    id<MTLIndirectCommandBuffer> icb = [gDevice newIndirectCommandBufferWithDescriptor:icbDescriptor maxCommandCount:1 options:0];
+    check(icb != nil, @"tessellation: indirect command buffer with patch commands");
+    id<MTLIndirectRenderCommand> command = [icb indirectRenderCommandAtIndex:0];
+    [command setVertexBuffer:pointBuffer offset:0 atIndex:0];
+    [command drawPatches:3 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:2 baseInstance:0
+        tessellationFactorBuffer:triangleFactorBuffer tessellationFactorBufferOffset:16 tessellationFactorBufferInstanceStride:0];
+    for (int pass = 0; pass < 2; pass++) {
+        run(pass == 0 ? @"tessellated triangles" : @"tessellated triangles (icb)", ^(id<MTLCommandBuffer> commands) {
+            id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:clearPass(color)];
+            [e setRenderPipelineState:triangle];
+            if (pass == 0) {
+                [e setVertexBuffer:pointBuffer offset:0 atIndex:0];
+                [e setTessellationFactorBuffer:triangleFactorBuffer offset:16 instanceStride:0];
+                [e drawPatches:3 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:2 baseInstance:0];
+            } else {
+                [e useResource:pointBuffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+                [e executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            }
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+            [b synchronizeResource:color];
+            [b endEncoding];
+        });
+        [color getBytes:pixels[pass] bytesPerRow:kMSTarget * 4 fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0];
+    }
+    // 위 절반: 인스턴스 0의 삼각형(왼쪽 위 직각), 아래 절반: 인스턴스 1. 각 절반의 왼쪽 위 1/4은 꼭 덮인다.
+    int topCovered, topDistinct, bottomCovered, bottomDistinct;
+    stripeStats(pixels[0], 0, 4, 0, 4, &topCovered, &topDistinct);
+    stripeStats(pixels[0], 0, 4, 8, 12, &bottomCovered, &bottomDistinct);
+    int fullTop, fullTopDistinct;
+    stripeStats(pixels[0], 0, kMSTarget, 0, kMSTarget / 2, &fullTop, &fullTopDistinct);
+    check(topCovered == 16 && bottomCovered == 16,
+          [NSString stringWithFormat:@"tessellation: both instances draw their triangle (%d, %d px)", topCovered, bottomCovered]);
+    check(fullTopDistinct >= 4, [NSString stringWithFormat:@"tessellation: triangle patch is subdivided (%d colors)", fullTopDistinct]);
+    check(memcmp(pixels[0], pixels[1], sizeof pixels[0]) == 0, @"tessellation: patch command in an indirect command buffer draws the same image");
+
+    // 테셀레이션 파이프라인에 drawPrimitives는 실패해야 한다(명령 버퍼 오류)
+    id<MTLCommandBuffer> wrong = [gQueue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [wrong renderCommandEncoderWithDescriptor:clearPass(color)];
+    [e setRenderPipelineState:quad];
+    [e setVertexBuffer:stripeBuffer offset:0 atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    [wrong commit];
+    [wrong waitUntilCompleted];
+    check(wrong.status == MTLCommandBufferStatusError, @"tessellation: drawPrimitives with a tessellation pipeline is an error");
+}
+
+// 2단계: stage_in 제어점(정점 서술자, PerPatchControlPoint)과 패치 속성(PerPatch), 색인 패치(제어점 색인 버퍼)
+static id<MTLRenderPipelineState> controlPointPipeline(MTLTessellationControlPointIndexType indexType)
+{
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = [gLibrary newFunctionWithName:@"tc_vertex"];
+    d.fragmentFunction = [gLibrary newFunctionWithName:@"tess_fragment"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.tessellationPartitionMode = MTLTessellationPartitionModeInteger;
+    d.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionConstant;
+    d.tessellationControlPointIndexType = indexType;
+    MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
+    v.attributes[0].format = MTLVertexFormatFloat4;
+    v.attributes[0].bufferIndex = 0;
+    v.attributes[1].format = MTLVertexFormatFloat4;
+    v.attributes[1].offset = 16;
+    v.attributes[1].bufferIndex = 0;
+    v.layouts[0].stride = 32;
+    v.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+    v.attributes[2].format = MTLVertexFormatFloat4;
+    v.attributes[2].bufferIndex = 1;
+    v.layouts[1].stride = 16;
+    v.layouts[1].stepFunction = MTLVertexStepFunctionPerPatch;
+    d.vertexDescriptor = v;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> state = [gDevice newRenderPipelineStateWithDescriptor:d error:&error];
+    check(state != nil, [NSString stringWithFormat:@"tessellation stage_in pipeline (%@)", error.localizedDescription]);
+    return state;
+}
+
+static void testTessellationControlPoints(void)
+{
+    id<MTLRenderPipelineState> plain = controlPointPipeline(MTLTessellationControlPointIndexTypeNone);
+    id<MTLRenderPipelineState> indexed = controlPointPipeline(MTLTessellationControlPointIndexTypeUInt16);
+    if (plain == nil || indexed == nil) {
+        return;
+    }
+    // 제어점 8개: 0~3은 왼쪽 절반(파랑 0.5), 4~7은 오른쪽 절반(파랑 0.25). 순서: 위 왼쪽, 위 오른쪽, 아래 왼쪽, 아래 오른쪽
+    float points[8][8];
+    for (int patch = 0; patch < 2; patch++) {
+        const float x0 = patch == 0 ? -1 : 0, x1 = patch == 0 ? 0 : 1;
+        const float corners[4][2] = {{x0, 1}, {x1, 1}, {x0, -1}, {x1, -1}};
+        for (int k = 0; k < 4; k++) {
+            const float row[8] = {corners[k][0], corners[k][1], 0.5f, 1, 0, 0, patch == 0 ? 0.5f : 0.25f, 1};
+            memcpy(points[patch * 4 + k], row, sizeof row);
+        }
+    }
+    const float tints[2][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}};  // 패치 0 빨강, 패치 1 초록
+    const uint16_t indices[8] = {4, 5, 6, 7, 0, 1, 2, 3};    // 색인 그리기는 패치 0이 오른쪽 제어점을 쓴다
+    const uint16_t factors[6] = {0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000};  // 모두 2
+    id<MTLBuffer> pointBuffer = [gDevice newBufferWithBytes:points length:sizeof points options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tintBuffer = [gDevice newBufferWithBytes:tints length:sizeof tints options:MTLResourceStorageModeShared];
+    id<MTLBuffer> indexBuffer = [gDevice newBufferWithBytes:indices length:sizeof indices options:MTLResourceStorageModeShared];
+    id<MTLBuffer> factorBuffer = [gDevice newBufferWithBytes:factors length:sizeof factors options:MTLResourceStorageModeShared];
+    id<MTLTexture> color = target(MTLPixelFormatRGBA8Unorm, 1);
+    uint8_t pixels[3][kMSTarget * kMSTarget * 4];
+    for (int pass = 0; pass < 3; pass++) {
+        run(@"tessellation stage_in", ^(id<MTLCommandBuffer> commands) {
+            id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:clearPass(color)];
+            [e setRenderPipelineState:pass == 0 ? plain : indexed];
+            [e setVertexBuffer:pointBuffer offset:0 atIndex:0];
+            [e setVertexBuffer:tintBuffer offset:0 atIndex:1];
+            [e setTessellationFactorBuffer:factorBuffer offset:0 instanceStride:0];
+            if (pass == 0) {
+                [e drawPatches:4 patchStart:0 patchCount:2 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+            } else {
+                // pass 1: 두 패치, pass 2: patchStart 1부터 하나(패치 번호가 1이어야 초록)
+                [e drawIndexedPatches:4 patchStart:pass == 1 ? 0 : 1 patchCount:pass == 1 ? 2 : 1 patchIndexBuffer:nil
+                    patchIndexBufferOffset:0 controlPointIndexBuffer:indexBuffer controlPointIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+            }
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+            [b synchronizeResource:color];
+            [b endEncoding];
+        });
+        [color getBytes:pixels[pass] bytesPerRow:kMSTarget * 4 fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0];
+    }
+    const uint8_t *left = pixels[0] + (8 * kMSTarget + 3) * 4, *right = pixels[0] + (8 * kMSTarget + 12) * 4;
+    check(left[0] == 255 && left[1] == 0 && abs(left[2] - 128) <= 1 && right[0] == 0 && right[1] == 255 && abs(right[2] - 64) <= 1,
+          [NSString stringWithFormat:@"tessellation stage_in: control points and per-patch tint (left %u %u %u, right %u %u %u)", left[0],
+                                     left[1], left[2], right[0], right[1], right[2]]);
+    left = pixels[1] + (8 * kMSTarget + 3) * 4;
+    right = pixels[1] + (8 * kMSTarget + 12) * 4;
+    check(left[0] == 0 && left[1] == 255 && abs(left[2] - 128) <= 1 && right[0] == 255 && right[1] == 0 && abs(right[2] - 64) <= 1,
+          [NSString stringWithFormat:@"tessellation: indexed patches use the control point index buffer (left %u %u %u, right %u %u %u)",
+                                     left[0], left[1], left[2], right[0], right[1], right[2]]);
+    left = pixels[2] + (8 * kMSTarget + 3) * 4;
+    right = pixels[2] + (8 * kMSTarget + 12) * 4;
+    check(left[0] == 0 && left[1] == 255 && left[3] == 255 && right[3] == 0,
+          [NSString stringWithFormat:@"tessellation: indexed patchStart gives the patch id (left %u %u %u %u, right alpha %u)", left[0],
+                                     left[1], left[2], left[3], right[3]]);
+}
+
+#pragma mark - 뷰포트 여러 개·층마다 그리기 (WI-32.006)
+
+static id<MTLRenderPipelineState> viewportPipeline(void)
+{
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = [gLibrary newFunctionWithName:@"vp_vertex"];
+    d.fragmentFunction = [gLibrary newFunctionWithName:@"vp_fragment"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;  // 층으로 그릴 때 Metal이 요구한다
+    NSError *error = nil;
+    id<MTLRenderPipelineState> state = [gDevice newRenderPipelineStateWithDescriptor:d error:&error];
+    check(state != nil, [NSString stringWithFormat:@"viewport/layer pipeline (%@)", error.localizedDescription]);
+    return state;
+}
+
+// 인스턴스 둘이 [[viewport_array_index]]로 왼쪽·오른쪽 뷰포트를 고른다. 층 셋은 [[render_target_array_index]]로 고르고, 조각 함수가
+// 같은 번호를 입력으로 읽는다.
+static void testViewportsAndLayers(void)
+{
+    id<MTLRenderPipelineState> state = viewportPipeline();
+    if (state == nil) {
+        return;
+    }
+    // 뷰포트 둘
+    id<MTLTexture> color = target(MTLPixelFormatRGBA8Unorm, 1);
+    const uint32_t viewportMode = 0;
+    run(@"two viewports", ^(id<MTLCommandBuffer> commands) {
+        id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:plainPass(color, nil)];
+        [e setRenderPipelineState:state];
+        const MTLViewport viewports[2] = {{0, 0, kMSTarget / 2, kMSTarget, 0, 1}, {kMSTarget / 2, 0, kMSTarget / 2, kMSTarget, 0, 1}};
+        [e setViewports:viewports count:2];
+        [e setVertexBytes:&viewportMode length:sizeof viewportMode atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:2];
+        [e endEncoding];
+        id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+        [b synchronizeResource:color];
+        [b endEncoding];
+    });
+    uint8_t pixels[kMSTarget * kMSTarget * 4];
+    [color getBytes:pixels bytesPerRow:kMSTarget * 4 fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0];
+    int bad = 0;
+    for (int y = 0; y < kMSTarget; y++) {
+        for (int x = 0; x < kMSTarget; x++) {
+            const uint8_t *p = pixels + (y * kMSTarget + x) * 4;
+            const BOOL left = x < kMSTarget / 2;
+            bad += (p[0] == (left ? 255 : 0) && p[1] == (left ? 0 : 255) && p[3] == 255) ? 0 : 1;
+        }
+    }
+    check(bad == 0, [NSString stringWithFormat:@"viewports: each instance fills its own viewport (%d wrong)", bad]);
+
+    // 층 셋
+    enum { kLayers = 3 };
+    MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kMSTarget
+                                                                                height:kMSTarget mipmapped:NO];
+    ad.textureType = MTLTextureType2DArray;
+    ad.arrayLength = kLayers;
+    ad.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    ad.storageMode = MTLStorageModeManaged;
+    id<MTLTexture> layered = [gDevice newTextureWithDescriptor:ad];
+    check(layered != nil, @"layers: 2D array render target");
+    if (layered == nil) {
+        return;
+    }
+    const uint32_t layerMode = 1;
+    run(@"three layers", ^(id<MTLCommandBuffer> commands) {
+        MTLRenderPassDescriptor *pass = plainPass(layered, nil);
+        pass.renderTargetArrayLength = kLayers;
+        id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+        [e setRenderPipelineState:state];
+        [e setVertexBytes:&layerMode length:sizeof layerMode atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:kLayers];
+        [e endEncoding];
+        id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+        [b synchronizeResource:layered];
+        [b endEncoding];
+    });
+    for (uint32_t layer = 0; layer < kLayers; layer++) {
+        [layered getBytes:pixels bytesPerRow:kMSTarget * 4 bytesPerImage:sizeof pixels
+               fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0 slice:layer];
+        const uint8_t wantR = layer == 0 ? 255 : 0, wantG = layer == 1 ? 255 : 0, wantB = (uint8_t)(64 * layer);
+        int wrong = 0;
+        for (int i = 0; i < kMSTarget * kMSTarget; i++) {
+            const uint8_t *p = pixels + i * 4;
+            wrong += (p[0] == wantR && p[1] == wantG && abs((int)p[2] - wantB) <= 1 && p[3] == 255) ? 0 : 1;
+        }
+        check(wrong == 0, [NSString stringWithFormat:@"layers: layer %u has its own color and reads its index (%d wrong, got %u %u %u)",
+                                                     layer, wrong, pixels[0], pixels[1], pixels[2]]);
+    }
+}
+
+#pragma mark - 함수 테이블 (WI-32.004)
+
+// 연결 함수 3개(형식이 다른 것 하나 포함) 가운데 테이블 칸으로 골라 부르고, 빈 칸은 0을 준다.
+static void testFunctionTable(void)
+{
+    check(gDevice.supportsFunctionPointers, @"function table: supportsFunctionPointers");
+    id<MTLFunction> other = [gLibrary newFunctionWithName:@"vft_other"];
+    id<MTLFunction> twice = [gLibrary newFunctionWithName:@"vft_double"];
+    id<MTLFunction> square = [gLibrary newFunctionWithName:@"vft_square"];
+    id<MTLFunction> call = [gLibrary newFunctionWithName:@"vft_call"];
+    if (other == nil || twice == nil || square == nil || call == nil) {
+        check(NO, @"function table: library functions");
+        return;
+    }
+    MTLComputePipelineDescriptor *d = [[MTLComputePipelineDescriptor alloc] init];
+    d.computeFunction = call;
+    MTLLinkedFunctions *linked = [MTLLinkedFunctions linkedFunctions];
+    linked.functions = @[ other, twice, square ];  // 형식이 다른 것을 앞에 두어 번호 매김과 후보 거르기를 함께 본다
+    d.linkedFunctions = linked;
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone
+                                                                              reflection:nil error:&error];
+    check(pipeline != nil, [NSString stringWithFormat:@"function table: pipeline (%@)", error.localizedDescription]);
+    if (pipeline == nil) {
+        return;
+    }
+    id<MTLFunctionHandle> doubleHandle = [pipeline functionHandleWithFunction:twice];
+    id<MTLFunctionHandle> squareHandle = [pipeline functionHandleWithFunction:square];
+    check(doubleHandle != nil && squareHandle != nil && [doubleHandle.name isEqualToString:@"vft_double"],
+          @"function table: handles for linked functions");
+    check([pipeline functionHandleWithFunction:call] == nil, @"function table: no handle for a function that is not linked");
+    enum { kSlots = 3, kThreads = 64 };
+    MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+    td.functionCount = kSlots;
+    id<MTLVisibleFunctionTable> table = [pipeline newVisibleFunctionTableWithDescriptor:td];
+    check(table != nil, @"function table: newVisibleFunctionTableWithDescriptor");
+    if (table == nil) {
+        return;
+    }
+    [table setFunction:doubleHandle atIndex:0];
+    [table setFunction:squareHandle atIndex:1];  // 2번 칸은 비워 둔다
+    id<MTLBuffer> out = [gDevice newBufferWithLength:kThreads * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xEE, out.length);
+    const uint32_t slots = kSlots;
+    run(@"function table", ^(id<MTLCommandBuffer> commands) {
+        id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+        [e setComputePipelineState:pipeline];
+        [e setBuffer:out offset:0 atIndex:0];
+        [e setVisibleFunctionTable:table atBufferIndex:1];
+        [e setBytes:&slots length:sizeof slots atIndex:2];
+        [e dispatchThreads:MTLSizeMake(kThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+        [e endEncoding];
+    });
+    const uint32_t *o = out.contents;
+    int bad = 0;
+    for (uint32_t i = 0; i < kThreads; i++) {
+        const uint32_t expected = i % kSlots == 0 ? i * 2 : i % kSlots == 1 ? i * i : 0;
+        bad += o[i] == expected ? 0 : 1;
+    }
+    check(bad == 0, [NSString stringWithFormat:@"function table: calls through the table (%d wrong, out[1]=%u out[2]=%u out[3]=%u)", bad,
+                                               o[1], o[2], o[3]]);
+}
+
+#pragma mark - 간접 명령 버퍼 (WI-32.003)
+
+enum { kICBDraws = 8, kICBSlots = 10, kICBCopiedFrom = 2, kICBCopiedTo = 8, kICBReset = 6, kICBIndexed = 3 };
+
+// 사각형 하나의 정점 6개(float4)를 그 자리에 쓴다(setQuad와 같은 좌표).
+static void quadVertices(float *v, float x, float y, float w, float h)
+{
+    const float left = x / kMSTarget * 2 - 1, right = (x + w) / kMSTarget * 2 - 1;
+    const float top = 1 - y / kMSTarget * 2, bottom = 1 - (y + h) / kMSTarget * 2;
+    const float q[24] = {left, top, 0.5f, 1, right, top, 0.5f, 1, left, bottom, 0.5f, 1,
+                         right, top, 0.5f, 1, right, bottom, 0.5f, 1, left, bottom, 0.5f, 1};
+    memcpy(v, q, sizeof q);
+}
+
+// CPU로 채운 렌더·compute 명령의 결과가 직접 호출과 같고, blit 초기화·복사가 반영되는지.
+static void testIndirectCommandBuffer(void)
+{
+    // 설명자 검사: 렌더와 compute를 섞거나 개수 0이면 거절
+    MTLIndirectCommandBufferDescriptor *bad = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    bad.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeConcurrentDispatch;
+    check([gDevice newIndirectCommandBufferWithDescriptor:bad maxCommandCount:4 options:0] == nil, @"icb: mixed render and compute refused");
+    bad.commandTypes = MTLIndirectCommandTypeDraw;
+    check([gDevice newIndirectCommandBufferWithDescriptor:bad maxCommandCount:0 options:0] == nil, @"icb: zero commands refused");
+
+    // 렌더: 겹치는 사각형 8개. 3번은 색인 그리기, 6번은 blit으로 지우고, 2번을 8번 자리로 복사한다.
+    id<MTLRenderPipelineState> state = samplePipeline(@"feature_fragment", NO, 1);
+    if (state == nil) {
+        return;
+    }
+    check(state.supportIndirectCommandBuffers, @"icb: render pipeline supports indirect command buffers");
+    id<MTLBuffer> positions = [gDevice newBufferWithLength:kICBDraws * 24 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> colors = [gDevice newBufferWithLength:kICBDraws * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> indices = [gDevice newBufferWithLength:6 * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+    for (int n = 0; n < kICBDraws; n++) {
+        quadVertices((float *)positions.contents + n * 24, (float)(n * 5 % 11), (float)(n * 7 % 9), 6, 7);
+        memcpy((float *)colors.contents + n * 4, colorFor(n), 4 * sizeof(float));
+    }
+    for (uint16_t i = 0; i < 6; i++) {
+        ((uint16_t *)indices.contents)[i] = i;
+    }
+    MTLIndirectCommandBufferDescriptor *d = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    d.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+    d.inheritPipelineState = YES;
+    d.inheritBuffers = NO;
+    d.maxVertexBufferBindCount = 2;
+    d.maxFragmentBufferBindCount = 0;
+    id<MTLIndirectCommandBuffer> icb = [gDevice newIndirectCommandBufferWithDescriptor:d maxCommandCount:kICBSlots options:0];
+    check(icb != nil && icb.size == kICBSlots && icb.device == gDevice, @"icb: render indirect command buffer");
+    if (icb == nil) {
+        return;
+    }
+    for (int n = 0; n < kICBDraws; n++) {
+        id<MTLIndirectRenderCommand> c = [icb indirectRenderCommandAtIndex:n];
+        [c setVertexBuffer:positions offset:n * 24 * sizeof(float) atIndex:0];
+        [c setVertexBuffer:colors offset:n * 4 * sizeof(float) atIndex:1];
+        if (n == kICBIndexed) {
+            [c drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0
+                       instanceCount:1 baseVertex:0 baseInstance:0];
+        } else {
+            [c drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:1 baseInstance:0];
+        }
+    }
+    uint8_t images[2][kMSTarget * kMSTarget * 4];
+    for (int pass = 0; pass < 2; pass++) {
+        id<MTLTexture> color = target(MTLPixelFormatRGBA8Unorm, 1);
+        run(pass == 0 ? @"icb reference draws" : @"icb draws", ^(id<MTLCommandBuffer> commands) {
+            if (pass == 1) {
+                id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+                [b resetCommandsInBuffer:icb withRange:NSMakeRange(kICBReset, 1)];
+                [b copyIndirectCommandBuffer:icb sourceRange:NSMakeRange(kICBCopiedFrom, 1) destination:icb destinationIndex:kICBCopiedTo];
+                [b optimizeIndirectCommandBuffer:icb withRange:NSMakeRange(0, kICBSlots)];
+                [b endEncoding];
+            }
+            id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:plainPass(color, nil)];
+            [e setRenderPipelineState:state];
+            if (pass == 0) {
+                const int order[] = {0, 1, 2, 3, 4, 5, 7, kICBCopiedFrom};  // 6은 지웠고, 2를 8번 자리에 복사했다
+                for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+                    [e setVertexBuffer:positions offset:order[i] * 24 * sizeof(float) atIndex:0];
+                    [e setVertexBuffer:colors offset:order[i] * 4 * sizeof(float) atIndex:1];
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                }
+            } else {
+                [e useResource:positions usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+                [e executeCommandsInBuffer:icb withRange:NSMakeRange(0, kICBSlots)];
+            }
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+            [b synchronizeResource:color];
+            [b endEncoding];
+        });
+        [color getBytes:images[pass] bytesPerRow:kMSTarget * 4 fromRegion:MTLRegionMake2D(0, 0, kMSTarget, kMSTarget) mipmapLevel:0];
+    }
+    check(memcmp(images[0], images[1], sizeof images[0]) == 0 && images[0][(5 * kMSTarget + 8) * 4 + 3] == 255,
+          @"icb: render commands draw the same image as direct draws (indexed, reset, copy)");
+
+    // compute: 명령마다 다른 파이프라인 묶음 없이(파이프라인은 명령이 정함) 다른 버퍼 구간에 쓴다
+    id<MTLComputePipelineState> fill = kernel(gLibrary, @"icb_fill");
+    if (fill == nil) {
+        return;
+    }
+    enum { kComputeCommands = 4, kThreads = 16 };
+    id<MTLBuffer> out = [gDevice newBufferWithLength:kComputeCommands * kThreads * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> values = [gDevice newBufferWithLength:kComputeCommands * 256 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xEE, out.length);
+    for (uint32_t i = 0; i < kComputeCommands; i++) {
+        *(uint32_t *)((uint8_t *)values.contents + i * 256) = i + 1;
+    }
+    MTLIndirectCommandBufferDescriptor *cd = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    cd.commandTypes = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+    cd.inheritPipelineState = NO;
+    cd.inheritBuffers = NO;
+    cd.maxKernelBufferBindCount = 2;
+    id<MTLIndirectCommandBuffer> cicb = [gDevice newIndirectCommandBufferWithDescriptor:cd maxCommandCount:kComputeCommands options:0];
+    check(cicb != nil, @"icb: compute indirect command buffer");
+    if (cicb == nil) {
+        return;
+    }
+    for (uint32_t i = 0; i < kComputeCommands; i++) {
+        id<MTLIndirectComputeCommand> c = [cicb indirectComputeCommandAtIndex:i];
+        [c setComputePipelineState:fill];
+        [c setKernelBuffer:out offset:i * kThreads * sizeof(uint32_t) atIndex:0];
+        [c setKernelBuffer:values offset:i * 256 atIndex:1];
+        if (i == 1) {
+            [c concurrentDispatchThreads:MTLSizeMake(kThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+        } else {
+            [c concurrentDispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+        }
+        [c setBarrier];
+    }
+    run(@"icb compute", ^(id<MTLCommandBuffer> commands) {
+        id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+        [e executeCommandsInBuffer:cicb withRange:NSMakeRange(0, kComputeCommands)];
+        [e endEncoding];
+    });
+    BOOL same = YES;
+    const uint32_t *o = out.contents;
+    for (uint32_t i = 0; i < kComputeCommands; i++) {
+        for (uint32_t t = 0; t < kThreads; t++) {
+            same = same && o[i * kThreads + t] == (i + 1) * 1000 + t;
+        }
+    }
+    check(same, [NSString stringWithFormat:@"icb: compute commands write their ranges (first %u, last %u)", o[0],
+                                           o[kComputeCommands * kThreads - 1]]);
+
+    // 지원하지 않는 범위(METAL-DESIGN §10.8): GPU 버퍼에서 읽는 실행 범위와 셰이더에서 채우기(argument buffer의 ICB)는
+    // 조용히 틀린 결과를 내지 않고 명령 버퍼 오류로 끝난다
+    id<MTLBuffer> range = [gDevice newBufferWithLength:sizeof(MTLIndirectCommandBufferExecutionRange) options:MTLResourceStorageModeShared];
+    *(MTLIndirectCommandBufferExecutionRange *)range.contents = (MTLIndirectCommandBufferExecutionRange){0, kComputeCommands};
+    id<MTLCommandBuffer> refused = [gQueue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [refused computeCommandEncoder];
+    [e executeCommandsInBuffer:cicb indirectBuffer:range indirectBufferOffset:0];
+    [e endEncoding];
+    [refused commit];
+    [refused waitUntilCompleted];
+    check(refused.status == MTLCommandBufferStatusError, @"icb: GPU-provided execution range refused with a command buffer error");
+    check(cicb.gpuResourceID._impl == 0, @"icb: no GPU resource ID (shader encoding not supported)");
+}
+
+#pragma mark - 카운터 (WI-32.002)
+
+enum {
+    kCounterSamples = 16,
+    kComputeStart = 0, kComputeEnd = 1, kComputeDispatch = 2,
+    kBlitStart = 3, kBlitEnd = 4, kBlitBoundary = 5,
+    kRenderVertexStart = 6, kRenderVertexEnd = 7, kRenderFragmentStart = 8, kRenderFragmentEnd = 9, kRenderDraw = 10,
+    kCounterWritten = 11,  // 0..10을 쓰고 11부터는 쓰지 않는다
+};
+
+// 타임스탬프 집합, 샘플 버퍼, 세 인코더의 시작·끝과 경계 샘플, CPU·GPU 해석, sampleTimestamps와의 대응.
+static void testCounters(void)
+{
+    NSArray<id<MTLCounterSet>> *sets = gDevice.counterSets;
+    check(sets.count == 1 && [sets[0].name isEqualToString:MTLCommonCounterSetTimestamp] && sets[0].counters.count == 1 &&
+              [sets[0].counters[0].name isEqualToString:MTLCommonCounterTimestamp],
+          [NSString stringWithFormat:@"counters: counterSets (%lu)", (unsigned long)sets.count]);
+    if (sets.count != 1) {
+        return;
+    }
+    check([gDevice supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] &&
+              [gDevice supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] &&
+              [gDevice supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] &&
+              [gDevice supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary] &&
+              ![gDevice supportsCounterSampling:MTLCounterSamplingPointAtTileDispatchBoundary],
+          @"counters: supportsCounterSampling");
+    MTLCounterSampleBufferDescriptor *descriptor = [[MTLCounterSampleBufferDescriptor alloc] init];
+    descriptor.counterSet = sets[0];
+    descriptor.sampleCount = kCounterSamples;
+    descriptor.storageMode = MTLStorageModeShared;
+    descriptor.label = @"mtlfeature counters";
+    NSError *error = nil;
+    id<MTLCounterSampleBuffer> samples = [gDevice newCounterSampleBufferWithDescriptor:descriptor error:&error];
+    check(samples != nil && samples.sampleCount == kCounterSamples && [samples.label isEqualToString:descriptor.label],
+          [NSString stringWithFormat:@"counters: sample buffer (%@)", error.localizedDescription]);
+    descriptor.sampleCount = 0;
+    error = nil;
+    check([gDevice newCounterSampleBufferWithDescriptor:descriptor error:&error] == nil && error != nil, @"counters: size 0 refused");
+    if (samples == nil) {
+        return;
+    }
+    id<MTLComputePipelineState> pipeline = kernel(gLibrary, @"readLevel");
+    id<MTLTexture> texture = [gDevice newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+                                                                    MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO]];
+    id<MTLBuffer> out = [gDevice newBufferWithLength:64 * 16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> level = [gDevice newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> scratch = [gDevice newBufferWithLength:1 << 20 options:MTLResourceStorageModePrivate];
+    MTLTextureDescriptor *targetDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                width:16 height:16 mipmapped:NO];
+    targetDescriptor.usage = MTLTextureUsageRenderTarget;
+    targetDescriptor.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [gDevice newTextureWithDescriptor:targetDescriptor];
+    MTLTimestamp cpuBefore = 0, gpuBefore = 0, cpuAfter = 0, gpuAfter = 0;
+    [gDevice sampleTimestamps:&cpuBefore gpuTimestamp:&gpuBefore];
+    const BOOL done = run(@"counters", ^(id<MTLCommandBuffer> commands) {
+        MTLComputePassDescriptor *computePass = [MTLComputePassDescriptor computePassDescriptor];
+        computePass.sampleBufferAttachments[0].sampleBuffer = samples;
+        computePass.sampleBufferAttachments[0].startOfEncoderSampleIndex = kComputeStart;
+        computePass.sampleBufferAttachments[0].endOfEncoderSampleIndex = kComputeEnd;
+        id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoderWithDescriptor:computePass];
+        [compute setComputePipelineState:pipeline];
+        [compute setTexture:texture atIndex:0];
+        [compute setBuffer:out offset:0 atIndex:0];
+        [compute setBuffer:level offset:0 atIndex:1];
+        [compute dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [compute sampleCountersInBuffer:samples atSampleIndex:kComputeDispatch withBarrier:YES];
+        [compute endEncoding];
+        MTLBlitPassDescriptor *blitPass = [MTLBlitPassDescriptor blitPassDescriptor];
+        blitPass.sampleBufferAttachments[0].sampleBuffer = samples;
+        blitPass.sampleBufferAttachments[0].startOfEncoderSampleIndex = kBlitStart;
+        blitPass.sampleBufferAttachments[0].endOfEncoderSampleIndex = kBlitEnd;
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoderWithDescriptor:blitPass];
+        [blit fillBuffer:scratch range:NSMakeRange(0, scratch.length) value:7];
+        [blit sampleCountersInBuffer:samples atSampleIndex:kBlitBoundary withBarrier:YES];
+        [blit endEncoding];
+        MTLRenderPassDescriptor *renderPass = [MTLRenderPassDescriptor renderPassDescriptor];
+        renderPass.colorAttachments[0].texture = target;
+        renderPass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        renderPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        renderPass.sampleBufferAttachments[0].sampleBuffer = samples;
+        renderPass.sampleBufferAttachments[0].startOfVertexSampleIndex = kRenderVertexStart;
+        renderPass.sampleBufferAttachments[0].endOfVertexSampleIndex = kRenderVertexEnd;
+        renderPass.sampleBufferAttachments[0].startOfFragmentSampleIndex = kRenderFragmentStart;
+        renderPass.sampleBufferAttachments[0].endOfFragmentSampleIndex = kRenderFragmentEnd;
+        id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:renderPass];
+        [render sampleCountersInBuffer:samples atSampleIndex:kRenderDraw withBarrier:YES];
+        [render endEncoding];
+    });
+    [gDevice sampleTimestamps:&cpuAfter gpuTimestamp:&gpuAfter];
+    if (!done) {
+        return;
+    }
+    NSData *resolved = [samples resolveCounterRange:NSMakeRange(0, kCounterSamples)];
+    check(resolved.length == kCounterSamples * sizeof(MTLCounterResultTimestamp), @"counters: resolveCounterRange size");
+    if (resolved.length != kCounterSamples * sizeof(MTLCounterResultTimestamp)) {
+        return;
+    }
+    const MTLCounterResultTimestamp *t = resolved.bytes;
+    BOOL written = YES;
+    for (NSUInteger i = 0; i < kCounterWritten; i++) {
+        written = written && t[i].timestamp != MTLCounterErrorValue && t[i].timestamp != 0;
+    }
+    check(written, @"counters: every sampled index has a value");
+    check(t[kCounterWritten].timestamp == MTLCounterErrorValue && t[kCounterSamples - 1].timestamp == MTLCounterErrorValue,
+          @"counters: unsampled index is MTLCounterErrorValue");
+    // 같은 큐에서 차례로 기록했으므로 시각이 줄지 않는다
+    const NSUInteger order[] = {kComputeStart, kComputeDispatch, kComputeEnd, kBlitStart, kBlitBoundary, kBlitEnd,
+                                kRenderVertexStart, kRenderDraw, kRenderVertexEnd};
+    BOOL monotonic = YES;
+    for (size_t i = 1; i < sizeof order / sizeof order[0]; i++) {
+        monotonic = monotonic && t[order[i - 1]].timestamp <= t[order[i]].timestamp;
+    }
+    check(monotonic && t[kRenderFragmentStart].timestamp <= t[kRenderFragmentEnd].timestamp, @"counters: timestamps do not decrease");
+    check(t[kBlitEnd].timestamp > t[kBlitStart].timestamp, @"counters: blit pass takes time");
+    // sampleTimestamps로 읽은 앞뒤 GPU 시각 사이에 샘플이 있고, CPU·GPU 시각이 함께 늘어난다
+    check(gpuBefore != 0 && cpuAfter > cpuBefore && gpuAfter > gpuBefore,
+          [NSString stringWithFormat:@"counters: sampleTimestamps cpu %llu→%llu gpu %llu→%llu", cpuBefore, cpuAfter, gpuBefore, gpuAfter]);
+    check(t[kComputeStart].timestamp >= gpuBefore && t[kRenderVertexEnd].timestamp <= gpuAfter,
+          [NSString stringWithFormat:@"counters: samples between sampleTimestamps (%llu..%llu, %llu..%llu)", gpuBefore, gpuAfter,
+                                     t[kComputeStart].timestamp, t[kRenderVertexEnd].timestamp]);
+    // GPU 쪽 해석은 CPU 쪽과 같은 값이고, 쓰지 않은 자리는 오류 값이다
+    id<MTLBuffer> destination = [gDevice newBufferWithLength:(kCounterSamples + 1) * sizeof(MTLCounterResultTimestamp)
+                                                     options:MTLResourceStorageModeShared];
+    memset(destination.contents, 0, destination.length);
+    run(@"counters resolve", ^(id<MTLCommandBuffer> commands) {
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        [blit resolveCounters:samples inRange:NSMakeRange(0, kCounterSamples) destinationBuffer:destination
+            destinationOffset:sizeof(MTLCounterResultTimestamp)];
+        [blit endEncoding];
+    });
+    const MTLCounterResultTimestamp *g = destination.contents;
+    check(g[0].timestamp == 0 && memcmp(g + 1, t, kCounterSamples * sizeof(MTLCounterResultTimestamp)) == 0,
+          @"counters: resolveCounters (GPU) = resolveCounterRange (CPU)");
+    // Private 저장은 CPU에서 해석하지 않는다(Metal과 같음)
+    descriptor.sampleCount = 4;
+    descriptor.storageMode = MTLStorageModePrivate;
+    id<MTLCounterSampleBuffer> privateSamples = [gDevice newCounterSampleBufferWithDescriptor:descriptor error:&error];
+    check(privateSamples != nil && [privateSamples resolveCounterRange:NSMakeRange(0, 4)] == nil, @"counters: private buffer");
+}
+
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
@@ -1201,6 +2218,15 @@ int main(int argc, const char *argv[])
         if (getenv("MTL_DEBUG_LAYER") == NULL) {
             testArgumentBuffer();  // 검증 레이어는 우리 장치의 함수에 없는 인자 목록을 요구한다(MA-148)
         }
+        testCounters();
+        testIndirectCommandBuffer();
+        testFunctionTable();
+        testBC3D();
+        testDepth24Stencil8();
+        testASTC();
+        testViewportsAndLayers();
+        testTessellation();
+        testTessellationControlPoints();
         printf("checks=%d failures=%d\n", gChecks, gFailures);
         return gFailures == 0 ? 0 : 1;
     }

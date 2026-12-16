@@ -18,6 +18,7 @@ constexpr size_t kStatsBytes = 384;
 // 시험용(WI-14.005·23.002, PHASE-PLAN-23 §3): boot-arg에 kEnable 비트가 있으면 type 0·4를 기록용 user client로 열어 준다.
 constexpr const char *kProbeBootArg = "vvideo_metal_ucprobe";
 constexpr UInt32 kProbedTypes[] = {0, 4};
+constexpr UInt32 kMetalDeviceConnectionType = 5;  // MTLIOAccelDevice가 여는 type(거절해도 정상, MA-14·22)
 
 uint32_t probeFlags()
 {
@@ -57,6 +58,9 @@ VVMetalAccelerator *VVMetalAccelerator::publish(VirtioGpuDevice *device, bool al
     device->describeRender(&info, true);
     service->setProperty(m::kWindowServerQuotaKey, info.maxMappedBytes, kQuotaPropertyBits);
     service->publishStats(service->mRefusals);
+    if ((service->mProbeFlags & vv::ucprobe::kPublishDisplayPipeCaps) != 0) {
+        service->publishDisplayPipeCapabilities();
+    }
     if (!service->attach(device)) {
         service->release();
         return nullptr;
@@ -93,6 +97,21 @@ void VVMetalAccelerator::free()
     IOAccelerator::free();
 }
 
+// 시험용(WI-33.001): Intel·Paravirt 가속기 Info.plist의 값과 같은 사전. 값의 뜻은 이름에서 짐작할 뿐이고, 붙였을 때
+// WindowServer·CoreDisplay가 무엇을 더 요청하는지 보려는 것이다.
+void VVMetalAccelerator::publishDisplayPipeCapabilities()
+{
+    OSDictionary *caps = OSDictionary::withCapacity(2);
+    if (caps == nullptr) {
+        return;
+    }
+    caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
+    caps->setObject("TransactionsSupported", kOSBooleanTrue);
+    setProperty("IOAccelDisplayPipeCapabilities", caps);
+    caps->release();
+    VV_LOG_INFO("ucprobe: published IOAccelDisplayPipeCapabilities");
+}
+
 void VVMetalAccelerator::publishStats(const m::RefusalCounts &counts)
 {
     char summary[kStatsBytes];
@@ -119,7 +138,8 @@ IOReturn VVMetalAccelerator::newUserClient(task_t owningTask, void *securityID, 
         !isInactive()) {
         return VirtioGpuUserClient::open(this, mDevice, owningTask, securityID, type, true, handler);
     }
-    if ((mProbeFlags & vv::ucprobe::kEnable) != 0 && probedType(type) && handler != nullptr && !isInactive()) {
+    const bool probeOther = (mProbeFlags & vv::ucprobe::kProbeOtherTypes) != 0 && type != kMetalDeviceConnectionType;
+    if ((mProbeFlags & vv::ucprobe::kEnable) != 0 && (probedType(type) || probeOther) && handler != nullptr && !isInactive()) {
         *handler = VVAccelProbeUserClient::open(this, owningTask, securityID, type, mProbeFlags);
         if (*handler != nullptr) {
             return kIOReturnSuccess;

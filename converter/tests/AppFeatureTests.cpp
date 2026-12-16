@@ -28,7 +28,7 @@ Converted convert(const std::string &function, const std::vector<std::string> *l
             names.push_back(name.c_str());
         }
     }
-    const vvair2spv_options options = {link != nullptr ? 1 : 0, names.data(), names.size(), nullptr, 0};
+    const vvair2spv_options options = {link != nullptr ? 1 : 0, names.data(), names.size(), nullptr, 0, 0, 0};
     const std::string entry = "feature_" + function;
     vvair2spv_result result;
     Converted out;

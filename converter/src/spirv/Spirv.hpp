@@ -222,6 +222,7 @@ enum class GlslOp : uint32_t {
     Sqrt = 31,
     InverseSqrt = 32,
     FMin = 37,
+    UnpackHalf2x16 = 62,  // 테셀레이션 계수(half 두 개, WI-32.006)
     UMin = 38,
     SMin = 39,
     FMax = 40,
@@ -255,6 +256,10 @@ enum class Capability : uint32_t {
     Int16 = 22,
     Int8 = 39,
     SampleRateShading = 35,  // Sample 장식(조각 입력 air.sample, WI-15.004)
+    // 정점 함수가 층·뷰포트 번호를 정함(WI-32.006, SPIR-V 1.5 핵심, Vulkan 1.2 shaderOutputLayer·shaderOutputViewportIndex)
+    Tessellation = 3,  // WI-32.006
+    ShaderLayer = 69,
+    ShaderViewportIndex = 70,
     DrawParameters = 4427,   // BaseVertex·BaseInstance 내장 변수(SPIR-V 1.3부터 핵심)
     // 텍스처(WI-15.005)
     MinLod = 42,
@@ -309,6 +314,8 @@ enum class MemoryModel : uint32_t {
 // §3.3 Execution Model, §3.6 Execution Mode
 enum class ExecutionModel : uint32_t {
     Vertex = 0,
+    TessellationControl = 1,     // WI-32.006
+    TessellationEvaluation = 2,  // 테셀레이션 뒤 정점 함수(WI-32.006)
     Fragment = 4,
     GLCompute = 5,
 };
@@ -316,6 +323,15 @@ enum class ExecutionMode : uint32_t {
     DepthReplacing = 12,  // 조각 함수의 [[depth]] 출력(WI-29.010b)
     OriginUpperLeft = 7,  // Vulkan 조각 셰이더의 필수 모드(Metal [[position]]도 왼쪽 위가 원점)
     LocalSize = 17,
+    // 테셀레이션(WI-32.006)
+    SpacingEqual = 1,
+    OutputVertices = 26,
+    SpacingFractionalEven = 2,
+    SpacingFractionalOdd = 3,
+    VertexOrderCw = 4,
+    VertexOrderCcw = 5,
+    Triangles = 22,
+    Quads = 24,
 };
 
 // §3.24 Function Control
@@ -342,6 +358,7 @@ enum class Decoration : uint32_t {
     BuiltIn = 11,
     NoPerspective = 13,
     Flat = 14,
+    Patch = 15,  // 패치마다 하나인 테셀레이션 입출력(WI-32.006)
     Centroid = 16,
     Sample = 17,
     NonWritable = 24,
@@ -358,6 +375,13 @@ enum class Decoration : uint32_t {
 enum class BuiltIn : uint32_t {
     Position = 0,
     PointSize = 1,
+    PrimitiveId = 7,     // WI-32.006
+    InvocationId = 8,    // WI-32.006
+    Layer = 9,           // WI-32.006
+    ViewportIndex = 10,  // WI-32.006
+    TessLevelOuter = 11,
+    TessLevelInner = 12,
+    TessCoord = 13,
     FragCoord = 15,
     PointCoord = 16,
     FrontFacing = 17,

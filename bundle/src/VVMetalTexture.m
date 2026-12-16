@@ -8,6 +8,7 @@
 // - IOSurface 텍스처의 내용은 IOSurface 메모리다. CPU 접근은 IOSurface를 바로 읽고 쓴다. 명령 버퍼가 처음 쓸 때(인코딩
 //   시점) IOSurface 내용을 이미지로 올리고, GPU가 썼으면 완료 뒤 IOSurface로 되돌린다. 그래서 (1) 인코딩 뒤 커밋 전에 CPU가
 //   쓴 내용은 그 명령 버퍼에 보이지 않고, (2) 명령 버퍼 실행 중 CPU가 IOSurface에 쓴 내용은 되돌리기가 덮어쓴다.
+#import "VVMetalAstc.h"
 #import "VVMetalTexture.h"
 
 #import "VVMetalResourceHeap.h"
@@ -771,12 +772,20 @@ static NSString *checkDescriptor(MTLTextureDescriptor *d, VVMetalVulkan *vulkan,
         if (!vulkan.features.textureCompressionBC) {
             return [NSString stringWithFormat:@"pixel format %lu (the device has no BC support)", (unsigned long)d.pixelFormat];
         }
-        if (volume || line) {
+        // 3D BC(WI-32.005)는 장치가 그 형식의 3D 이미지를 만들 수 있을 때만. 블록은 4×4×1이라 깊이는 그대로다
+        if (line || (volume && ![vulkan supports3DImageForFormat:format->format
+                                                           usage:VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT])) {
             return [NSString stringWithFormat:@"compressed format with texture type %lu", (unsigned long)type];
         }
         if ((d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) {
             return @"compressed texture as a render target or shader-write texture";
         }
+    }
+    // ASTC(WI-32.005): 2D 계열만, 렌더 대상·셰이더 쓰기·다중 표본은 거절(블록을 풀어 담는 저장 형식이라 쓰면 ASTC가 아니다)
+    if (format->astcWidth != 0 &&
+        (volume || line || multisampled || (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0)) {
+        return [NSString stringWithFormat:@"ASTC texture of type %lu or as a render target or shader-write texture", (unsigned long)type];
     }
     if (format->alphaOnly && (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) {
         return @"A8Unorm texture as a render target or shader-write texture";  // 알파가 R 채널에 쓰일 것이라 맞지 않음
@@ -1164,7 +1173,13 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (VkImageView)viewOfKind:(VVViewKind)kind level:(NSUInteger)level slice:(NSUInteger)slice
 {
-    const uint64_t key = ((uint64_t)kind << 48) | ((uint64_t)level << 24) | slice;
+    return [self viewOfKind:kind level:level slice:slice layers:1];
+}
+
+// layers > 1은 층으로 그리는 첨부 뷰(WI-32.006)
+- (VkImageView)viewOfKind:(VVViewKind)kind level:(NSUInteger)level slice:(NSUInteger)slice layers:(uint32_t)layers
+{
+    const uint64_t key = ((uint64_t)kind << 56) | ((uint64_t)(layers - 1) << 40) | ((uint64_t)level << 24) | slice;
     os_unfair_lock_lock(&_viewLock);
     NSNumber *cached = _views[@(key)];
     os_unfair_lock_unlock(&_viewLock);
@@ -1188,6 +1203,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
         viewType = kind == VVViewStorage ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
     } else if (whole && _textureType == MTLTextureTypeCubeArray) {
         viewType = kind == VVViewStorage ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    } else if (layers > 1) {
+        viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     }
     // 깊이+스텐실 형식을 셰이더가 읽을 때는 깊이 면만(Metal도 깊이 값을 읽는다)
     VkImageAspectFlags aspects = _formatInfo.aspects;
@@ -1215,7 +1232,7 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
                                                  componentSwizzle(_swizzle.alpha, _formatInfo.alphaOnly)}
                           : (VkComponentMapping){0, 0, 0, 0},
         .subresourceRange = {aspects, _baseLevel + (uint32_t)(whole ? 0 : level), whole ? (uint32_t)_mipmapLevelCount : 1,
-                             _baseLayer + (uint32_t)(whole ? 0 : slice), whole ? (uint32_t)_sliceCount : 1},
+                             _baseLayer + (uint32_t)(whole ? 0 : slice), whole ? (uint32_t)_sliceCount : layers},
     };
     VkImageView view = VK_NULL_HANDLE;
     const VkResult result = create(vulkan.device, &info, NULL, &view);
@@ -1285,11 +1302,16 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 
 - (VkImageView)attachmentViewForLevel:(NSUInteger)level slice:(NSUInteger)slice
 {
-    if (level >= _mipmapLevelCount || slice >= _sliceCount || _textureType == MTLTextureType3D || _textureType == MTLTextureType1D ||
-        _textureType == MTLTextureType1DArray) {
+    return [self attachmentViewForLevel:level slice:slice layers:1];
+}
+
+- (VkImageView)attachmentViewForLevel:(NSUInteger)level slice:(NSUInteger)slice layers:(uint32_t)layers
+{
+    if (layers < 1 || level >= _mipmapLevelCount || slice >= _sliceCount || layers > _sliceCount - slice ||
+        _textureType == MTLTextureType3D || _textureType == MTLTextureType1D || _textureType == MTLTextureType1DArray) {
         return VK_NULL_HANDLE;
     }
-    return [self viewOfKind:VVViewAttachment level:level slice:slice];
+    return [self viewOfKind:VVViewAttachment level:level slice:slice layers:layers];
 }
 
 - (uint32_t)imageWidth
@@ -1474,6 +1496,20 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage
 {
+    // ASTC(WI-32.005): 블록을 풀어 저장 형식(RGBA8)의 텍셀로 올린다
+    NSData *decoded = nil;
+    if (_formatInfo.astcWidth != 0 && pixelBytes != NULL) {
+        NSString *reason = nil;
+        decoded = VVMetalAstcDecodeRegion(_formatInfo, region.origin, region.size, MAX(self.width >> level, (NSUInteger)1),
+                                          MAX(self.height >> level, (NSUInteger)1), pixelBytes, bytesPerRow, bytesPerImage, &reason);
+        if (decoded == nil) {
+            os_log_error(VVMetalLog(), "texture: replaceRegion: %{public}@, ignored", reason);
+            return;
+        }
+        pixelBytes = decoded.bytes;
+        bytesPerRow = region.size.width * 4;
+        bytesPerImage = bytesPerRow * region.size.height;
+    }
     if (pixelBytes == NULL ||
         ![self checkCPUAccess:"replaceRegion" region:region level:level slice:slice bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage]) {
         return;
@@ -1485,7 +1521,8 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
 {
     // 3D 영역이면 층 사이 간격은 줄 × 높이(bytesPerImage가 없는 메서드)
     [self replaceRegion:region mipmapLevel:level slice:0 withBytes:pixelBytes bytesPerRow:bytesPerRow
-          bytesPerImage:bytesPerRow * VVMetalFormatBlocks(_formatInfo, region.size.height)];
+          bytesPerImage:bytesPerRow * (_formatInfo.astcWidth != 0 ? VVMetalAstcBlockRows(_formatInfo, region.size.height)
+                                                                  : VVMetalFormatBlocks(_formatInfo, region.size.height))];
 }
 
 - (void)getBytes:(void *)pixelBytes
@@ -1495,6 +1532,11 @@ static VkComponentSwizzle componentSwizzle(MTLTextureSwizzle swizzle, BOOL alpha
       mipmapLevel:(NSUInteger)level
             slice:(NSUInteger)slice
 {
+    if (_formatInfo.astcWidth != 0) {
+        // ASTC는 풀어서 저장하므로 원래 블록으로 되돌릴 수 없다(WI-32.005)
+        os_log_error(VVMetalLog(), "texture: getBytes on an ASTC texture is not supported");
+        return;
+    }
     if (pixelBytes == NULL ||
         ![self checkCPUAccess:"getBytes" region:region level:level slice:slice bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage]) {
         return;

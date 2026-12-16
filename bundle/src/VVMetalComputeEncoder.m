@@ -3,6 +3,9 @@
 // dispatch 하나마다: 파이프라인의 threadgroup 크기·메모리 길이에 맞는 VkPipeline을 고르고, descriptor set 0의 binding n에
 // [[buffer(n)]]으로 묶은 버퍼(offset 포함)를 쓴 뒤 vkCmdDispatch를 기록한다(METAL-DESIGN §5.3). 명령 사이 장벽은
 // VVMetalRecording이 넣는다. dispatchType이 concurrent여도 명령 사이에 장벽을 넣으므로 serial과 같게 동작한다.
+#import "VVMetalFunctionTable.h"
+#import "VVMetalIndirectCommandBuffer.h"
+#import "VVMetalCounters.h"
 #import "VVMetalComputeEncoder.h"
 
 #import "VVMetalResourceHeap.h"
@@ -138,6 +141,7 @@ static const NSUInteger kMinUploadAlignment = 16;
 #pragma mark - 인코더
 
 @implementation VVMetalComputeEncoder {
+    VVMetalPassCounters *_passCounters;  // 패스 설명자의 샘플 자리(WI-32.002)
     id<VVMetalEncoderOwner> _owner;
     VVMetalRecording *_recording;
     id<MTLDevice> _device;
@@ -611,6 +615,9 @@ static const NSUInteger kMinUploadAlignment = 16;
     if (_ended) {
         return;
     }
+    if (_passCounters != nil && _recording != nil) {
+        [_passCounters recordEndIn:_recording commandBuffer:_recording.commandBuffer];
+    }
     _ended = YES;
     // 기록은 명령 버퍼가 완료까지 쥔다. 인코더는 자동 해제 풀에 오래 남을 수 있으므로 여기서 놓아, GPU가 끝나면 기록이 쥔
     // 임시 버퍼가 바로 풀에 돌아오게 한다(WI-28.003, METAL-ANALYSIS MA-119). 이 뒤의 기록 메서드는 canRecord에서 막힌다.
@@ -739,15 +746,22 @@ static const NSUInteger kMinUploadAlignment = 16;
     [self unsupported:"setBytes:length:attributeStride:atIndex"];
 }
 
+// 함수 테이블(WI-32.004): 테이블의 칸 버퍼를 그 버퍼 번호에 묶는다(변환기는 테이블 인자를 읽기 버퍼로 다룬다).
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atBufferIndex:(NSUInteger)bufferIndex
 {
-    [self unsupported:"setVisibleFunctionTable"];
+    if (visibleFunctionTable != nil && ![(id)visibleFunctionTable isKindOfClass:[VVMetalVisibleFunctionTable class]]) {
+        [self fail:@"setVisibleFunctionTable: not a function table of this device"];
+        return;
+    }
+    [self setBuffer:((VVMetalVisibleFunctionTable *)visibleFunctionTable).vvBuffer offset:0 atIndex:bufferIndex];
 }
 
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> _Nullable[_Nonnull])visibleFunctionTables
                  withBufferRange:(NSRange)range
 {
-    [self unsupported:"setVisibleFunctionTables"];
+    for (NSUInteger i = 0; i < range.length; i++) {
+        [self setVisibleFunctionTable:visibleFunctionTables[i] atBufferIndex:range.location + i];
+    }
 }
 
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex
@@ -835,9 +849,20 @@ static const NSUInteger kMinUploadAlignment = 16;
     [self unsupported:"setStageInRegionWithIndirectBuffer"];
 }
 
+// 간접 명령 버퍼(WI-32.003): CPU에서 채운 명령을 이 인코더의 메서드로 풀어 낸다.
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange
 {
-    [self unsupported:"executeCommandsInBuffer:withRange"];
+    if (![self canRecord:"executeCommandsInBuffer:withRange"]) {
+        return;
+    }
+    if (![(id)indirectCommandBuffer isKindOfClass:[VVMetalIndirectCommandBuffer class]]) {
+        [self fail:@"executeCommandsInBuffer: not an indirect command buffer of this device"];
+        return;
+    }
+    NSString *problem = [(VVMetalIndirectCommandBuffer *)indirectCommandBuffer executeRange:executionRange onComputeEncoder:self];
+    if (problem != nil) {
+        [self fail:problem];
+    }
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer
@@ -847,11 +872,28 @@ static const NSUInteger kMinUploadAlignment = 16;
     [self unsupported:"executeCommandsInBuffer:indirectBuffer"];
 }
 
+// 카운터(WI-32.002): 앞 dispatch가 끝난 뒤의 시각을 쓴다. dispatch 사이 장벽은 늘 있으므로 withBarrier와 관계없이 같다.
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier
 {
-    [self unsupported:"sampleCountersInBuffer"];
+    if (![self canRecord:"sampleCountersInBuffer"]) {
+        return;
+    }
+    if (!VVMetalCounterIndexValid(sampleBuffer, sampleIndex)) {
+        [self unsupported:"sampleCountersInBuffer with an invalid sample buffer or index"];
+        return;
+    }
+    VVMetalCounterRecordReset(_recording, _recording.commandBuffer, sampleBuffer, sampleIndex);
+    VVMetalCounterRecordWrite(_recording, _recording.commandBuffer, sampleBuffer, sampleIndex, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+}
+
+- (void)vvBeginPassCounters:(VVMetalPassCounters *)counters
+{
+    _passCounters = counters;
+    if ([self canRecord:"sampleBufferAttachments"]) {
+        [counters recordStartIn:_recording commandBuffer:_recording.commandBuffer];
+    }
 }
 
 @end

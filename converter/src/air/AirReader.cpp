@@ -15,6 +15,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
@@ -36,6 +37,8 @@ constexpr const char *kAirTriplePrefix = "air64";
 constexpr const char *kKernelListName = "air.kernel";
 constexpr const char *kVertexListName = "air.vertex";
 constexpr const char *kFragmentListName = "air.fragment";
+// AIR 주소 공간 1: 장치 메모리(MA-27). 함수 테이블 인자에 쓴다(WI-32.004).
+constexpr uint32_t kDeviceAddressSpace = 1;
 
 std::string describe(const llvm::Type *type)
 {
@@ -62,6 +65,7 @@ public:
     bool readCallees(llvm::Function &entry);
     bool readKernelMetadata(const llvm::MDNode *kernel);
     bool readOutputMetadata(const llvm::MDNode *entry);
+    bool readPatchMetadata(const llvm::MDNode *entry);
     uint32_t globalConstant(llvm::GlobalVariable *global) { return constant(global); }
 
 private:
@@ -556,6 +560,12 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
             arg.indirect = true;
         } else if (role == "air.buffer") {
             arg.role = ir::ArgumentRole::Buffer;
+        } else if (role == "air.visible_function_table") {
+            // 함수 테이블(WI-32.004): 칸마다 8바이트에 함수 번호를 담은 장치 메모리의 읽기 버퍼로 다룬다
+            // (rewriteFunctionTableCalls). 메타데이터에 air.address_space가 없어 여기서 정한다.
+            arg.role = ir::ArgumentRole::Buffer;
+            arg.addressSpace = kDeviceAddressSpace;
+            arg.access = ir::Access::Read;
         } else if (role == "air.thread_position_in_grid") {
             arg.role = ir::ArgumentRole::ThreadPositionInGrid;
         } else if (role == "air.thread_position_in_threadgroup") {
@@ -592,6 +602,47 @@ bool Reader::readKernelMetadata(const llvm::MDNode *kernel)
             arg.role = ir::ArgumentRole::SampleId;
         } else if (role == "air.sample_mask_in") {
             arg.role = ir::ArgumentRole::SampleMaskIn;
+        } else if (role == "air.viewport_array_index") {
+            arg.role = ir::ArgumentRole::ViewportIndexIn;  // WI-32.006
+        } else if (role == "air.render_target_array_index") {
+            arg.role = ir::ArgumentRole::LayerIn;
+        } else if (role == "air.position_in_patch") {
+            arg.role = ir::ArgumentRole::PositionInPatch;  // WI-32.006
+        } else if (role == "air.patch_id") {
+            arg.role = ir::ArgumentRole::PatchId;
+        } else if (role == "air.patch_input") {
+            arg.role = ir::ArgumentRole::PatchInput;  // air.location_index는 아래 키 읽기에서
+        } else if (role == "air.patch_control_point_input") {
+            // !{번호, "air.patch_control_point_input", !{"air.patch_control_point_function", ptr @f}, !{"air.location_index", n, 1, ...}...}
+            arg.role = ir::ArgumentRole::PatchControlPointInput;
+            for (unsigned i = 2; i < node->getNumOperands(); ++i) {
+                const auto *item = llvm::dyn_cast_or_null<llvm::MDNode>(node->getOperand(i).get());
+                const llvm::MDString *key = item != nullptr && item->getNumOperands() >= 2 ? asString(item->getOperand(0)) : nullptr;
+                if (key == nullptr) {
+                    continue;
+                }
+                if (key->getString() == "air.patch_control_point_function") {
+                    if (auto *f = llvm::mdconst::dyn_extract_or_null<llvm::Function>(item->getOperand(1))) {
+                        arg.controlPointFunction = f->getName().str();
+                    }
+                } else if (key->getString() == "air.location_index") {
+                    const std::optional<uint32_t> location = asUint(item->getOperand(1));
+                    if (!location) {
+                        mError = "control point attribute without a location";
+                        return false;
+                    }
+                    bool unused = false;
+                    for (unsigned k = 2; k < item->getNumOperands(); ++k) {
+                        const llvm::MDString *flag = asString(item->getOperand(k));
+                        unused = unused || (flag != nullptr && flag->getString() == "air.arg_unused");
+                    }
+                    arg.controlPointFields.emplace_back(*location, unused);
+                }
+            }
+            if (arg.controlPointFunction.empty()) {
+                mError = "air.patch_control_point_input without a control point function";
+                return false;
+            }
         } else if (role == "air.vertex_id") {
             arg.role = ir::ArgumentRole::VertexId;
         } else if (role == "air.instance_id") {
@@ -712,6 +763,10 @@ bool Reader::readOutputMetadata(const llvm::MDNode *entry)
             output.role = ir::OutputRole::Depth;
         } else if (role == "air.sample_mask") {
             output.role = ir::OutputRole::SampleMask;
+        } else if (role == "air.viewport_array_index") {
+            output.role = ir::OutputRole::ViewportIndex;  // WI-32.006
+        } else if (role == "air.render_target_array_index") {
+            output.role = ir::OutputRole::Layer;
         } else if (role == "air.render_target") {
             const std::optional<uint32_t> target = node->getNumOperands() > 1 ? asUint(node->getOperand(1)) : std::nullopt;
             const std::optional<uint32_t> index = node->getNumOperands() > 2 ? asUint(node->getOperand(2)) : std::nullopt;
@@ -736,6 +791,35 @@ bool Reader::readOutputMetadata(const llvm::MDNode *entry)
             }
         }
         mModule.kernel.outputs.push_back(output);
+    }
+    return readPatchMetadata(entry);
+}
+
+// 테셀레이션 뒤 정점 함수는 진입 메타데이터 끝에 {"air.patch", "triangle"|"quad", "air.patch_control_point", N}을 단다
+// (WI-32.006, METAL-ANALYSIS MA-170: 시험 셰이더를 컴파일해 관찰).
+bool Reader::readPatchMetadata(const llvm::MDNode *entry)
+{
+    for (unsigned k = 3; k < entry->getNumOperands(); ++k) {
+        const auto *node = llvm::dyn_cast_or_null<llvm::MDNode>(entry->getOperand(k).get());
+        const llvm::MDString *key = node != nullptr && node->getNumOperands() >= 2 ? asString(node->getOperand(0)) : nullptr;
+        if (key == nullptr || key->getString() != "air.patch") {
+            continue;
+        }
+        const llvm::MDString *kind = asString(node->getOperand(1));
+        if (kind != nullptr && kind->getString() == "triangle") {
+            mModule.kernel.patch = ir::PatchKind::Triangle;
+        } else if (kind != nullptr && kind->getString() == "quad") {
+            mModule.kernel.patch = ir::PatchKind::Quad;
+        } else {
+            mError = "air.patch with an unknown patch kind";
+            return false;
+        }
+        for (unsigned i = 2; i + 1 < node->getNumOperands(); ++i) {
+            const llvm::MDString *name = asString(node->getOperand(i));
+            if (name != nullptr && name->getString() == "air.patch_control_point") {
+                mModule.kernel.patchControlPoints = asUint(node->getOperand(i + 1)).value_or(0);
+            }
+        }
     }
     return true;
 }
@@ -859,6 +943,113 @@ bool readLinkedFunctions(const std::vector<LinkedFunction> &linked, ir::Module &
     }
 }
 
+// 함수 형식을 글로 나타낸다. 서로 다른 LLVMContext의 형식을 비교할 때 쓴다.
+std::string functionTypeText(llvm::FunctionType *type)
+{
+    std::string text;
+    llvm::raw_string_ostream stream(text);
+    type->print(stream);
+    return stream.str();
+}
+
+// 함수 테이블 호출(WI-32.004, METAL-DESIGN §10.8, MA-168). SPIR-V에는 함수 포인터가 없다. AIR은 테이블 호출을
+// air.get_function_pointer_visible_function_table(테이블, 번호)로 포인터를 얻어 간접 호출한다. 이것을
+//   번호 = 테이블[번호] (칸마다 8바이트, 아래 32비트가 함수 번호. 0은 빈 칸)
+//   switch 번호 { case k: r = <연결 함수 k-1>.MTL_VISIBLE_FN_REF(인자...) }
+// 로 바꾼다. 함수 번호는 파이프라인이 변환기에 넘긴 연결 함수 목록의 순번 + 1이고(번들의 functionHandleWithFunction:과
+// 같음), 후보는 호출과 함수 형식이 같은 연결 함수만이다. 빈 칸·맞지 않는 번호는 0(또는 아무 일 없음)이다. 연결 함수는 이후
+// readLinkedFunctions가 읽고 인라인한다.
+bool rewriteFunctionTableCalls(llvm::Module &module, const std::vector<LinkedFunction> &linked, std::string &error)
+{
+    llvm::Function *getter = module.getFunction("air.get_function_pointer_visible_function_table");
+    if (getter == nullptr) {
+        return true;
+    }
+    // 연결 함수마다 함수 형식(읽지 못하면 빈 글: 후보에서 빠짐)
+    std::vector<std::string> linkedTypes(linked.size());
+    for (size_t i = 0; i < linked.size(); ++i) {
+        llvm::LLVMContext context;
+        std::string ignored;
+        const std::unique_ptr<llvm::Module> parsed = parseModule(linked[i].bitcode, context, ignored);
+        llvm::Function *function = parsed != nullptr ? parsed->getFunction(linked[i].name) : nullptr;
+        if (function != nullptr && !function->isDeclaration()) {
+            linkedTypes[i] = functionTypeText(function->getFunctionType());
+        }
+    }
+    std::vector<llvm::CallInst *> lookups;
+    for (llvm::User *user : getter->users()) {
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(user); call != nullptr && call->getCalledOperand() == getter) {
+            lookups.push_back(call);
+        }
+    }
+    llvm::IntegerType *i32 = llvm::Type::getInt32Ty(module.getContext());
+    llvm::IntegerType *i64 = llvm::Type::getInt64Ty(module.getContext());
+    for (llvm::CallInst *lookup : lookups) {
+        // 포인터를 거쳐 가는 bitcast와 그 포인터로 부르는 호출을 모은다. 다른 쓰임(저장, 비교 등)은 받지 않는다.
+        std::vector<llvm::Value *> pending{lookup};
+        std::vector<llvm::Instruction *> casts;
+        std::vector<llvm::CallInst *> calls;
+        while (!pending.empty()) {
+            llvm::Value *value = pending.back();
+            pending.pop_back();
+            for (llvm::User *user : value->users()) {
+                if (auto *cast = llvm::dyn_cast<llvm::CastInst>(user); cast != nullptr && cast->getType()->isPointerTy()) {
+                    casts.push_back(cast);
+                    pending.push_back(cast);
+                } else if (auto *call = llvm::dyn_cast<llvm::CallInst>(user); call != nullptr && call->getCalledOperand() == value) {
+                    calls.push_back(call);
+                } else {
+                    error = "a visible function table entry is used other than for a call";
+                    return false;
+                }
+            }
+        }
+        llvm::IRBuilder<> builder(lookup);
+        llvm::Value *slot = builder.CreateGEP(i64, lookup->getArgOperand(0), builder.CreateZExt(lookup->getArgOperand(1), i64));
+        llvm::Value *id = builder.CreateTrunc(builder.CreateLoad(i64, slot), i32, "vft.id");
+        for (llvm::CallInst *call : calls) {
+            llvm::FunctionType *type = call->getFunctionType();
+            const std::string typeText = functionTypeText(type);
+            llvm::BasicBlock *before = call->getParent();
+            llvm::BasicBlock *after = before->splitBasicBlock(call, "vft.after");
+            before->getTerminator()->eraseFromParent();
+            llvm::Function *parent = before->getParent();
+            llvm::BasicBlock *fallback = llvm::BasicBlock::Create(module.getContext(), "vft.none", parent, after);
+            llvm::IRBuilder<>(fallback).CreateBr(after);
+            llvm::SwitchInst *choose = llvm::IRBuilder<>(before).CreateSwitch(id, fallback);
+            llvm::PHINode *result = nullptr;
+            if (!type->getReturnType()->isVoidTy()) {
+                result = llvm::PHINode::Create(type->getReturnType(), 0, "vft.result", &*after->getFirstInsertionPt());
+                result->addIncoming(llvm::Constant::getNullValue(type->getReturnType()), fallback);
+            }
+            std::vector<llvm::Value *> arguments(call->arg_begin(), call->arg_end());
+            for (size_t k = 0; k < linked.size(); ++k) {
+                if (linkedTypes[k] != typeText) {
+                    continue;
+                }
+                llvm::BasicBlock *pick = llvm::BasicBlock::Create(module.getContext(), "vft.call", parent, after);
+                llvm::IRBuilder<> pickBuilder(pick);
+                llvm::FunctionCallee callee = module.getOrInsertFunction(linked[k].name + ".MTL_VISIBLE_FN_REF", type);
+                llvm::CallInst *direct = pickBuilder.CreateCall(callee, arguments);
+                pickBuilder.CreateBr(after);
+                if (result != nullptr) {
+                    result->addIncoming(direct, pick);
+                }
+                choose->addCase(llvm::ConstantInt::get(i32, k + 1), pick);
+            }
+            if (result != nullptr) {
+                call->replaceAllUsesWith(result);
+            }
+            call->eraseFromParent();
+        }
+        for (auto it = casts.rbegin(); it != casts.rend(); ++it) {
+            (*it)->eraseFromParent();
+        }
+        lookup->eraseFromParent();
+    }
+    return true;
+}
+
 // 진입 함수를 찾아 읽는다. graphics면 정점·조각 목록도 찾는다.
 ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bool graphics, const std::vector<LinkedFunction> &linked)
 {
@@ -935,6 +1126,10 @@ ReadResult readFunction(BitcodeSpan bitcode, const std::string &functionName, bo
         return result;
     }
     result.module.kernel.stage = stage;
+    if (!rewriteFunctionTableCalls(module, linked, result.error)) {
+        result.status = ReadStatus::Unsupported;
+        return result;
+    }
     Reader reader(result.module, module.getDataLayout(), result.error);
     if (!reader.readFunction(*function, result.module.kernel) || !reader.readCallees(*function) || !reader.readKernelMetadata(entry) ||
         (stage != ir::Stage::Kernel && !reader.readOutputMetadata(entry))) {

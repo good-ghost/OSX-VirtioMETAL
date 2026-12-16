@@ -160,3 +160,13 @@
 | 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
 | 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/appfeature.metal` (개발 VM, 2026-12-15) |
 | 파일 이름 | `feature_<이름>.source.bc` → `appfeature.<이름>.bc`. argument buffer 함수는 `argbuffer.metal`에서 같은 방법으로 만든 `argbuffer.<이름>.bc`(WI-30.009에서 씀) |
+
+## 테셀레이션 fixture (WI-32.006)
+
+`tess.<이름>.bc`는 `tess.metal`의 테셀레이션 뒤 정점 함수 4개입니다: 제어점을 버퍼에서 `patch_id`로 읽는 `tess_triangle`·`tess_quad`, stage_in 제어점과 패치 속성을 읽는 `tess_control_points`, 버퍼 값으로 제어점을 고르는 `tess_dynamic_point`. `TessTests.cpp`가 TES로 변환해 `tess_<이름>_p<분할>w<감는 방향>.spv`로 남기면 `spirv-val`로 검사합니다. 그림은 VM의 `tests/metal/mtlfeature.m`이 확인합니다.
+
+| 항목 | 내용 |
+| ---- | ---- |
+| 컴파일러 | `Apple metal version 32023.622 (metalfe-32023.622)`(VM의 `MTLCompilerService`, AIR 2.7) |
+| 만든 명령 | `SRCLIB_DUMP_DIR=<폴더> VVMETAL_ENABLE=1 build/metal-tools/srclib converter/tests/fixtures/tess.metal` (개발 VM, 2026-12-16) |
+| 파일 이름 | `tess_<이름>.source.bc` → `tess.<이름>.bc` |

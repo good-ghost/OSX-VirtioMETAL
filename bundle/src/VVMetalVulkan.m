@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include <time.h>
 
 // 번들 안의 ICD 위치(scripts/build-bundle.sh가 넣는다).
 static NSString *const kICDRelativePath = @"Contents/Frameworks/libvulkan_virtio.dylib";
@@ -36,6 +37,49 @@ static const uint32_t kMetalMinConstantBufferAlignment = 256;
 static const uint32_t kMetalSimdWidth = 32;
 
 typedef VkResult (*PFN_NegotiateICDInterface)(uint32_t *version);
+
+// 장치에 VK_EXT_calibrated_timestamps가 있고 장치 시간 영역을 읽을 수 있는지(WI-32.002, MA-165)
+static BOOL supportsDeviceTimeDomain(PFN_vkGetInstanceProcAddr getProc, VkInstance instance, VkPhysicalDevice device)
+{
+    PFN_vkEnumerateDeviceExtensionProperties enumerate =
+        (PFN_vkEnumerateDeviceExtensionProperties)getProc(instance, "vkEnumerateDeviceExtensionProperties");
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT getDomains =
+        (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT)getProc(instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+    if (enumerate == NULL || getDomains == NULL) {
+        return NO;
+    }
+    uint32_t count = 0;
+    if (enumerate(device, NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+        return NO;
+    }
+    VkExtensionProperties *extensions = calloc(count, sizeof(*extensions));
+    if (extensions == NULL) {
+        return NO;
+    }
+    BOOL present = NO;
+    if (enumerate(device, NULL, &count, extensions) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count && !present; i++) {
+            present = strcmp(extensions[i].extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0;
+        }
+    }
+    free(extensions);
+    if (!present) {
+        return NO;
+    }
+    uint32_t domainCount = 0;
+    VkTimeDomainEXT domains[8];
+    domainCount = sizeof domains / sizeof domains[0];
+    const VkResult result = getDomains(device, &domainCount, domains);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+        return NO;
+    }
+    for (uint32_t i = 0; i < domainCount; i++) {
+        if (domains[i] == VK_TIME_DOMAIN_DEVICE_EXT) {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 // argument buffer에 필요한 기능이 모두 있는지(WI-30.010, METAL-DESIGN §5.11)
 static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
@@ -308,6 +352,18 @@ static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
                 .argumentBuffers = supportsArgumentBuffers(&features12) && features.features.shaderInt64,
                 .computeSubgroupSize = computeSubgroupSize,
                 .subgroupExtendedTypes = features12.shaderSubgroupExtendedTypes,
+                .timestamps = properties.limits.timestampComputeAndGraphics && families[chosen].timestampValidBits > 0,
+                .timestampPeriod = properties.limits.timestampPeriod,
+                .hostQueryReset = features12.hostQueryReset,
+                .calibratedTimestamps = supportsDeviceTimeDomain(_getInstanceProcAddr, _instance, devices[i]),
+                .multiViewport = features.features.multiViewport,
+                .maxViewports = features.features.multiViewport ? properties.limits.maxViewports : 1,
+                .shaderOutputLayer = features12.shaderOutputLayer,
+                .shaderOutputViewportIndex = features12.shaderOutputViewportIndex,
+                .maxFramebufferLayers = properties.limits.maxFramebufferLayers,
+                .tessellation = features.features.tessellationShader,
+                .maxTessellationLevel = features.features.tessellationShader ? properties.limits.maxTessellationGenerationLevel : 0,
+                .maxPatchVertices = features.features.tessellationShader ? properties.limits.maxTessellationPatchSize : 0,
             };
             return YES;
         }
@@ -343,6 +399,9 @@ static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
         .pNext = api13 ? (void *)&features13 : NULL,
         .timelineSemaphore = VK_TRUE,
         .samplerMirrorClampToEdge = _supportsSamplerMirrorClampToEdge,  // MTLSamplerAddressModeMirrorClampToEdge(WI-15.002)
+        .hostQueryReset = _features.hostQueryReset,  // 카운터 샘플 버퍼를 만들 때 초기화(WI-32.002)
+        .shaderOutputLayer = _features.shaderOutputLayer,                  // 정점 함수의 층 번호(WI-32.006)
+        .shaderOutputViewportIndex = _features.shaderOutputViewportIndex,  // 정점 함수의 뷰포트 번호(WI-32.006)
         .shaderFloat16 = _features.shaderFloat16,
         .shaderInt8 = _features.shaderInt8,
         .shaderSubgroupExtendedTypes = _features.subgroupExtendedTypes,  // half·short의 SIMD 함수(WI-27.003)
@@ -383,12 +442,18 @@ static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
         .fillModeNonSolid = _features.fillModeNonSolid,
         .alphaToOne = _features.alphaToOne,
         .occlusionQueryPrecise = _features.occlusionQueryPrecise,
+        .multiViewport = _features.multiViewport,  // 뷰포트 여러 개(WI-32.006)
+        .tessellationShader = _features.tessellation,  // drawPatches(WI-32.006)
     };
+    // CPU·GPU 시각 맞추기(WI-32.002): 장치 시간 영역이 있을 때만 켠다
+    const char *const extensions[] = {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME};
     const VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features11,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queueInfo,
+        .enabledExtensionCount = _features.calibratedTimestamps ? 1 : 0,
+        .ppEnabledExtensionNames = _features.calibratedTimestamps ? extensions : NULL,
         .pEnabledFeatures = &features,
     };
     const VkResult result = createDevice(_physicalDevice, &info, NULL, &_device);
@@ -450,6 +515,30 @@ static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
             _limits.hostVisibleOnlyMemorySize += h->size;
         }
     }
+}
+
+- (BOOL)sampleCPUTime:(uint64_t *)cpuNanoseconds gpuTime:(uint64_t *)gpuTicks
+{
+    if (!_features.calibratedTimestamps || self.deviceLost) {
+        return NO;
+    }
+    PFN_vkGetCalibratedTimestampsEXT getTimestamps =
+        (PFN_vkGetCalibratedTimestampsEXT)[self deviceProcAddr:"vkGetCalibratedTimestampsEXT"];
+    if (getTimestamps == NULL) {
+        return NO;
+    }
+    const VkCalibratedTimestampInfoEXT info = {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,
+                                               .timeDomain = VK_TIME_DOMAIN_DEVICE_EXT};
+    uint64_t deviation = 0;
+    const uint64_t before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const VkResult result = getTimestamps(_device, 1, &info, gpuTicks, &deviation);
+    const uint64_t after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (result != VK_SUCCESS) {
+        os_log_error(VVMetalLog(), "vkGetCalibratedTimestampsEXT %d", result);
+        return NO;
+    }
+    *cpuNanoseconds = before + (after - before) / 2;
+    return YES;
 }
 
 - (PFN_vkVoidFunction)deviceProcAddr:(const char *)name
@@ -561,6 +650,14 @@ static BOOL supportsArgumentBuffers(const VkPhysicalDeviceVulkan12Features *f)
         return 0;
     }
     return properties.sampleCounts;
+}
+
+- (BOOL)supports3DImageForFormat:(VkFormat)format usage:(VkImageUsageFlags)usage
+{
+    PFN_vkGetPhysicalDeviceImageFormatProperties get =
+        (PFN_vkGetPhysicalDeviceImageFormatProperties)_getInstanceProcAddr(_instance, "vkGetPhysicalDeviceImageFormatProperties");
+    VkImageFormatProperties properties;
+    return get != NULL && get(_physicalDevice, format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &properties) == VK_SUCCESS;
 }
 
 - (BOOL)deviceLost

@@ -79,6 +79,11 @@ enum { VVMetalStageVertex = 0, VVMetalStageFragment = 1, VVMetalStageCount = 2, 
 @property(nonatomic, readonly) uint32_t colorAttachmentCount;
 @property(nonatomic, readonly) BOOL hasDepth;
 @property(nonatomic, readonly) BOOL hasStencil;
+@property(nonatomic, readonly) uint32_t patchType;
+@property(nonatomic, readonly) uint32_t verticesPerPatch;     // Vulkan 패치의 정점 수(stage_in 제어점이 없으면 1)
+@property(nonatomic, readonly) uint32_t patchControlPoints;   // 함수의 제어점 수(air.patch_control_point)
+@property(nonatomic, readonly) uint32_t patchBufferMask;      // 패치 속성을 담은 버퍼 번호(set 0 binding n)
+@property(nonatomic, readonly) MTLTessellationControlPointIndexType controlPointIndexType;  // 테셀레이션 뒤 정점 함수의 MTLPatchType(WI-32.006). 0이 아니면 drawPatches로만 그린다
 @property(nonatomic, readonly) BOOL usesResourceHeap;     // set 2에 VVMetalResourceHeap을 묶어야 한다(WI-30.010)
 @property(nonatomic, readonly) uint32_t sampleCount;  // 래스터 표본 수(WI-30.007)
 

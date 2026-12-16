@@ -27,12 +27,14 @@
 
 #include <unistd.h>
 
+#import "VVMetalIndirectCommandBuffer.h"
 #import "VVMetalAnswers.h"
 #import "VVMetalArgumentEncoder.h"
 #import "VVMetalBlitEncoder.h"
 #import "VVMetalBuffer.h"
 #import "VVMetalCommandQueue.h"
 #import "VVMetalComputePipeline.h"
+#import "VVMetalCounters.h"
 #import "VVMetalFence.h"
 #import "VVMetalHeap.h"
 #import "VVMetalLibraryCheck.h"
@@ -243,9 +245,17 @@ static BOOL adoptDeviceProtocols(Class cls)
     return NO;
 }
 
+// D24S8은 D32S8로 대체한다(WI-32.005). 깊이 면의 버퍼 복사만 지원하지 않는다.
 - (BOOL)isDepth24Stencil8PixelFormatSupported
 {
-    return NO;
+    VVMetalFormatInfo info;
+    return VVMetalFormatLookup(MTLPixelFormatDepth24Unorm_Stencil8, &info) &&
+           ([[self vvVulkan] optimalTilingFeaturesForFormat:info.format] & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+}
+
+- (BOOL)depth24Stencil8PixelFormatSupported
+{
+    return [self isDepth24Stencil8PixelFormatSupported];
 }
 
 - (BOOL)supportPriorityBand
@@ -253,8 +263,85 @@ static BOOL adoptDeviceProtocols(Class cls)
     return NO;
 }
 
+#pragma mark ASTC (WI-32.005, METAL-DESIGN §10.8)
+
+// 장치에 ASTC가 없어 올릴 때 풀어 RGBA8로 담는다(VVAstcDecode.h). LDR 2D만이고 HDR·3D는 지원하지 않는다.
+- (BOOL)supportsASTCTextureCompression
+{
+    return YES;
+}
+
+- (BOOL)supportsASTCHDRTextureCompression
+{
+    return NO;
+}
+
+- (BOOL)supports3DASTCTextures
+{
+    return NO;
+}
+
+#pragma mark 함수 포인터 (WI-32.004, METAL-DESIGN §10.8)
+
+// compute 파이프라인의 함수 테이블은 변환기의 분기로 지원한다. 렌더 단계의 테이블과 raytracing은 지원하지 않는다.
+- (BOOL)supportsFunctionPointers
+{
+    return YES;
+}
+
+- (BOOL)supportsFunctionPointersFromRender
+{
+    return NO;
+}
+
+#pragma mark 간접 명령 버퍼 (WI-32.003, METAL-DESIGN §10.8)
+
+- (nullable id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                                maxCommandCount:(NSUInteger)maxCount
+                                                                        options:(MTLResourceOptions)options
+{
+    return [VVMetalIndirectCommandBuffer bufferWithDevice:(id<MTLDevice>)self descriptor:descriptor maxCommandCount:maxCount
+                                                  options:options];
+}
+
+#pragma mark 카운터 (WI-32.002, METAL-DESIGN §10.8)
+
+- (nullable NSArray<id<MTLCounterSet>> *)counterSets
+{
+    return VVMetalCounterSets([self vvVulkan]);
+}
+
+- (nullable id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
+                                                                       error:(NSError **)error
+{
+    return [VVMetalCounterSampleBuffer bufferWithDevice:(id<MTLDevice>)self vulkan:[self vvVulkan] descriptor:descriptor error:error];
+}
+
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint
+{
+    return VVMetalCounterSamplingSupported([self vvVulkan], samplingPoint);
+}
+
+// CPU 시각은 ns(CLOCK_UPTIME_RAW, 인텔 Mac의 mach_absolute_time과 같은 단위), GPU 시각은 샘플 버퍼와 같은 틱이다.
+// 장치가 보정 타임스탬프를 지원하지 않으면 둘 다 0(앱이 단위를 바꿀 수 없다는 뜻).
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp
+{
+    uint64_t cpu = 0;
+    uint64_t gpu = 0;
+    if (![[self vvVulkan] sampleCPUTime:&cpu gpuTime:&gpu]) {
+        cpu = 0;
+        gpu = 0;
+    }
+    if (cpuTimestamp != NULL) {
+        *cpuTimestamp = cpu;
+    }
+    if (gpuTimestamp != NULL) {
+        *gpuTimestamp = gpu;
+    }
+}
+
 // 상위 구현은 아래를 늘 YES로 답한다. 앱이 이 답을 믿고 압축 텍스처를 고르므로 실제로 되는 것만 답한다(WI-29.009, METAL-ANALYSIS
-// MA-134). BC는 장치가 지원하면 된다(WI-30.006). 32비트 실수 형식의 여러 표본(MSAA)도 장치에 묻는다(WI-30.007). 3D BC는 만들지 못한다. is…·…3D…·…bpc…는 같은 뜻의
+// MA-134). BC는 장치가 지원하면 된다(WI-30.006). 32비트 실수 형식의 여러 표본(MSAA)도 장치에 묻는다(WI-30.007). 3D BC는 장치가 3D 이미지를 만들 수 있을 때 된다(WI-32.005). is…·…3D…·…bpc…는 같은 뜻의
 // 비공개 이름이다.
 - (BOOL)supportsBCTextureCompression
 {
@@ -266,9 +353,13 @@ static BOOL adoptDeviceProtocols(Class cls)
     return [self supportsBCTextureCompression];
 }
 
+// 3D BC(WI-32.005): BC를 지원하고 대표 형식(BC1·BC7)의 3D 이미지를 만들 수 있을 때.
 - (BOOL)supports3DBCTextures
 {
-    return NO;
+    VVMetalVulkan *vulkan = [self vvVulkan];
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return vulkan.features.textureCompressionBC && [vulkan supports3DImageForFormat:VK_FORMAT_BC1_RGBA_UNORM_BLOCK usage:usage] &&
+           [vulkan supports3DImageForFormat:VK_FORMAT_BC7_UNORM_BLOCK usage:usage];
 }
 
 - (BOOL)supports32BitMSAA
@@ -999,16 +1090,10 @@ static id rejectLibrary(NSString *what, NSString *reason, NSError **error)
 }
 
 
-- (id)newIndirectCommandBufferWithDescriptor:(id)descriptor
-                             maxCommandCount:(NSUInteger)maxCount
-                                     options:(MTLResourceOptions)options
-{
-    return nil;
-}
-
+// 비공개 이름(maxCount:)도 같은 뜻으로 받는다(WI-32.003).
 - (id)newIndirectCommandBufferWithDescriptor:(id)descriptor maxCount:(NSUInteger)maxCount options:(MTLResourceOptions)options
 {
-    return nil;
+    return [self newIndirectCommandBufferWithDescriptor:descriptor maxCommandCount:maxCount options:options];
 }
 
 // argument buffer 하나에 넣을 수 있는 샘플러 수. VVMetalResourceHeap의 샘플러 자리(2048)보다 작게 답한다.

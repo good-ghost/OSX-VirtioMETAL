@@ -4,7 +4,7 @@ English | [한국어](README.md)
 
 A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to macOS guests running on OSX-KVM (QEMU/KVM). It is based on [VirtioVGA](https://github.com/good-ghost/OSX-VirtioVGA) 0.9.3 (a virtio-gpu 2D framebuffer driver and guest Vulkan).
 
-> **Status: testing (2026-12-16, 0.16.1).** On test VMs (SIP 0x203) running macOS 13, 14, 15 or 26 (per-build differences in [docs/INSTALL.en.md](docs/INSTALL.en.md#supported-macos-builds)), allowed processes run Metal compute kernels and basic rendering. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
+> **Status: testing (2026-12-16, 0.16.2).** On test VMs (SIP 0x203) running macOS 13, 14, 15 or 26 (per-build differences in [docs/INSTALL.en.md](docs/INSTALL.en.md#supported-macos-builds)), allowed processes run Metal compute kernels and basic rendering. WindowServer compositing the screen with this Metal device is an **experimental feature, off by default**, turned on and off in the VirtioVGA pane of System Settings (no transparency effects, and turning it on disables AMFI). Without `vvideo_metal` the driver behaves as VirtioVGA 0.9.3. See [docs/METAL.en.md](docs/METAL.en.md) for how to turn it on and its limitations.
 
 ## Goals and stages
 
@@ -21,6 +21,8 @@ A project to **provide a Metal device through QEMU `virtio-vga-gl` (Venus)** to 
 | P29 → `v0.15.0` | 13.7.8 and 14.8.9 added to the builds allowed for WindowServer compositing, memory mapping failures and screen stalls with compositing on fixed, compatibility of allowed apps (uneven grids, reflection, shared events, array and cube textures, MPSGraph, the API validation layer), `display-modes.sh` to show HiDPI and 1:1 resolutions together, a script for checking new macOS builds | Done (2026-12-14, `v0.15.0`): no binary release. 26.7.3 is not allowed because WindowServer crashes with compositing on |
 | P30 → `v0.16.0` | More Metal features for apps (BC compressed textures, cube arrays, texture buffers, depth clamp, line fill, MSAA, occlusion queries, parallel render encoders, argument buffers Tier 1), shorter completion latency on 13 and 14 (about 15 → 9 ms), guidance on the configuration behind the shutdown and restart hang (`VirtualSMC` together with `isa-applesmc`), settings pane layout fix, support for 15.8.4 and 26.7.4 | Done (2026-12-15, `v0.16.0`): no binary release. 26.7.4 is not allowed either, because WindowServer crashes with compositing on |
 | P31 → `v0.16.1` | Investigation of the macOS 26 WindowServer compositing crash (it crashes in Core Animation's transient surface tracking when menu bar items attach at the start of the login session, and driver-side changes did not prevent it), `opencore-setup.sh` no longer lowers SIP 0x203 on test VMs | Done (2026-12-16, `v0.16.1`): no binary release. Compositing stays not allowed on 26 |
+| P32 → `v0.16.2` | More Metal features for apps (timestamp counters, indirect command buffers, compute function tables, ASTC LDR, 3D BC and `Depth24Unorm_Stencil8`, multiple viewports, layered rendering, tessellation) | Done (2026-12-16, `v0.16.2`): no binary release |
+| P33 | Transparency effects (Dock blur, menu bar) revisited: new evidence from SDKs, public symbols and Info.plists, plus an observation experiment | Decided (2026-12-17): even with new evidence there is no way to implement them within NFR-020, so they are confirmed as a known limitation. Paths that need binary analysis are candidates for a separate project |
 
 The structure has three parts. The kernel (kext) publishes an `IOAccelerator` service for Metal, a user-space Metal bundle implements the Metal API on top of Venus Vulkan, and a converter turns Metal shaders (AIR/metallib) into SPIR-V. Metal is enabled only with the boot-arg `vvideo_metal=1` (off by default).
 
@@ -53,9 +55,9 @@ For the guest Vulkan (Mesa) build, follow [docs/VULKAN.en.md](docs/VULKAN.en.md)
 | Document | Content |
 | -------- | ------- |
 | [docs/METAL.en.md](docs/METAL.en.md) | Metal guide: what works, turning it on, limitations, diagnostics, rollback |
-| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.25 (Metal: §2.7, §5.10) |
+| [docs/REQUIREMENT.en.md](docs/REQUIREMENT.en.md) | Requirements v4.33 (Metal: §2.7, §5.10) |
 | [docs/METAL-DESIGN.en.md](docs/METAL-DESIGN.en.md) | Metal driver design (K2 default, M6 decision) |
-| [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P29 Metal) |
+| [docs/PROJECT-PLAN.en.md](docs/PROJECT-PLAN.en.md) | Project plan and progress (P0 to P8 VirtioVGA record, P9 to P33 Metal) |
 | [docs/VENUS-DESIGN.en.md](docs/VENUS-DESIGN.en.md) | Venus transport design |
 | [docs/VULKAN.en.md](docs/VULKAN.en.md) | Guest Vulkan usage and limitations |
 | [docs/INSTALL.en.md](docs/INSTALL.en.md) | Development install and replacement, settings, rollback |

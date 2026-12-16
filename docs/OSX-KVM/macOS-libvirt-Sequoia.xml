@@ -145,13 +145,22 @@
     <memballoon model="none"/>
   </devices>
   <qemu:commandline>
-    <qemu:arg value="-device"/>
-    <qemu:arg value="isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"/>
+    <!-- isa-applesmc를 뺐다. VirtualSMC와 함께 쓰면 종료·재시작이 가끔 멈춘다(MA-146). 원래 줄은 mac-venus.sh.pre-wi30002에 있다. -->
+    <!--qemu:arg value="-device"/>
+    <qemu:arg value="isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"/-->
     <qemu:arg value="-smbios"/>
     <qemu:arg value="type=2"/>
     <!-- The -cpu string from mac.sh as is (including MY_OPTIONS) -->
     <qemu:arg value="-cpu"/>
     <qemu:arg value="Skylake-Client-v4,-hle,-pcid,-rtm,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"/>
+    <!-- virtio-vga-gl arguments begin -->
+    <qemu:arg value='-set'/>
+    <qemu:arg value='device.video0.blob=on'/>
+    <qemu:arg value='-set'/>
+    <qemu:arg value='device.video0.hostmem=4G'/>
+    <qemu:arg value='-set'/>
+    <qemu:arg value='device.video0.venus=on'/>
+    <!-- virtio-vga-gl arguments end -->
     <qemu:arg value="-gdb"/>
     <qemu:arg value="tcp:127.0.0.1:1234"/>
   </qemu:commandline>

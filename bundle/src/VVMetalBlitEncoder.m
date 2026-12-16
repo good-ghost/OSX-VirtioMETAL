@@ -2,6 +2,9 @@
 //
 // 범위를 벗어난 명령은 Metal 검증 레이어라면 프로세스를 멈추는 사용 오류다. 이 구현은 그 명령을 기록하지 않고 로그를 남긴다
 // (GPU 메모리를 넘겨 쓰지 않는 것이 우선, NFR-014).
+#import "VVMetalAstc.h"
+#import "VVMetalIndirectCommandBuffer.h"
+#import "VVMetalCounters.h"
 #import "VVMetalBlitEncoder.h"
 
 #import "VVMetalPolicy.h"
@@ -16,6 +19,8 @@ static BOOL rangeFits(NSUInteger offset, NSUInteger size, NSUInteger length)
 }
 
 @implementation VVMetalBlitEncoder {
+    VVMetalPassCounters *_passCounters;  // 패스 설명자의 샘플 자리(WI-32.002)
+    BOOL _copyingDecodedAstc;            // ASTC를 푼 임시 버퍼를 복사하는 중(WI-32.005)
     id<VVMetalEncoderOwner> _owner;
     VVMetalRecording *_recording;
     id<MTLDevice> _device;
@@ -167,6 +172,9 @@ static BOOL rangeFits(NSUInteger offset, NSUInteger size, NSUInteger length)
     if (_ended) {
         return;
     }
+    if (_passCounters != nil && _recording != nil) {
+        [_passCounters recordEndIn:_recording commandBuffer:_recording.commandBuffer];
+    }
     _ended = YES;
     // 기록은 명령 버퍼가 완료까지 쥔다. 인코더는 자동 해제 풀에 오래 남을 수 있으므로 여기서 놓아, GPU가 끝나면 기록이 쥔
     // 임시 버퍼가 바로 풀에 돌아오게 한다(WI-28.003, METAL-ANALYSIS MA-119). 이 뒤의 기록 메서드는 canRecord에서 막힌다.
@@ -281,10 +289,43 @@ static BOOL regionsOverlap(MTLOrigin a, MTLOrigin b, MTLSize size)
         return;
     }
     const VVMetalFormatInfo format = target.formatInfo;
+    if (format.astcWidth != 0 && !_copyingDecodedAstc) {
+        // ASTC(WI-32.005): 버퍼의 블록을 지금(인코딩 때) 풀어 임시 버퍼에 담고 그것을 복사한다. 그래서 이 복사보다 앞서 GPU가
+        // 그 버퍼에 쓴 내용은 반영되지 않는다. 되돌리기는 다시 부호화할 수 없어 지원하지 않는다.
+        if (!toTexture) {
+            [self failUnsupported:"copyFromTexture:toBuffer on an ASTC texture"];
+            return;
+        }
+        if (offset > buffer.length || buffer.contents == NULL) {
+            [self failUnsupported:"copyFromBuffer:toTexture for ASTC with an unreadable buffer"];
+            return;
+        }
+        NSString *reason = nil;
+        NSData *decoded = VVMetalAstcDecodeRegion(format, origin, size, MAX(target.width >> level, (NSUInteger)1),
+                                                  MAX(target.height >> level, (NSUInteger)1), (const uint8_t *)buffer.contents + offset,
+                                                  bytesPerRow, bytesPerImage, &reason);
+        id<MTLBuffer> staging = decoded != nil ? [_device newBufferWithLength:MAX(decoded.length, (NSUInteger)4)
+                                                                      options:MTLResourceStorageModeShared]
+                                               : nil;
+        if (staging == nil) {
+            [_owner encoderFailed:[NSString stringWithFormat:@"%s: %@", command, reason ?: @"staging buffer not created"]];
+            return;
+        }
+        memcpy(staging.contents, decoded.bytes, decoded.length);
+        _copyingDecodedAstc = YES;
+        [self copyBuffer:staging offset:0 bytesPerRow:size.width * 4 bytesPerImage:size.width * 4 * size.height size:size texture:texture
+                   slice:slice level:level origin:origin options:options toTexture:YES];
+        _copyingDecodedAstc = NO;
+        return;
+    }
     VkImageAspectFlags aspect = format.aspects;
     NSUInteger bytesPerPixel = format.bytesPerPixel;
     if (format.aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-        if ((options & MTLBlitOptionDepthFromDepthStencil) != 0) {
+        if ((options & MTLBlitOptionDepthFromDepthStencil) != 0 && format.depthSubstitute) {
+            // D32S8로 대체한 Depth24Unorm_Stencil8(WI-32.005): 깊이 값이 24비트 정수가 아니라 복사하지 않는다
+            [self failUnsupported:"depth copy of Depth24Unorm_Stencil8"];
+            return;
+        } else if ((options & MTLBlitOptionDepthFromDepthStencil) != 0) {
             aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
             bytesPerPixel = 4;  // Depth32Float_Stencil8의 깊이 면
         } else if ((options & MTLBlitOptionStencilFromDepthStencil) != 0) {
@@ -645,9 +686,15 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
 {
 }
 
+// 간접 명령 버퍼(WI-32.003): 명령은 실행을 인코딩할 때 풀어 내므로, 초기화·복사도 기록하는 때 바로 반영하면 순서가 맞다.
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
 {
-    [self failUnsupported:"resetCommandsInBuffer"];
+    if (![self canRecord:"resetCommandsInBuffer"]) {
+        return;
+    }
+    if (![(id)buffer isKindOfClass:[VVMetalIndirectCommandBuffer class]] || ![(VVMetalIndirectCommandBuffer *)buffer resetRange:range]) {
+        [self failUnsupported:"resetCommandsInBuffer with an invalid buffer or range"];
+    }
 }
 
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
@@ -655,18 +702,35 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
                       destination:(id<MTLIndirectCommandBuffer>)destination
                  destinationIndex:(NSUInteger)destinationIndex
 {
-    [self failUnsupported:"copyIndirectCommandBuffer"];
+    if (![self canRecord:"copyIndirectCommandBuffer"]) {
+        return;
+    }
+    if (![(id)source isKindOfClass:[VVMetalIndirectCommandBuffer class]] ||
+        ![(id)destination isKindOfClass:[VVMetalIndirectCommandBuffer class]] ||
+        ![(VVMetalIndirectCommandBuffer *)source copyRange:sourceRange to:(VVMetalIndirectCommandBuffer *)destination
+                                                       at:destinationIndex]) {
+        [self failUnsupported:"copyIndirectCommandBuffer with invalid buffers or ranges"];
+    }
 }
 
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range
 {
 }
 
+// 카운터(WI-32.002): 앞 명령이 끝난 뒤의 시각을 쓴다. 장벽은 기록 사이에 늘 있으므로 withBarrier와 관계없이 같다.
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier
 {
-    [self failUnsupported:"sampleCountersInBuffer"];
+    if (![self canRecord:"sampleCountersInBuffer"]) {
+        return;
+    }
+    if (!VVMetalCounterIndexValid(sampleBuffer, sampleIndex)) {
+        [self failUnsupported:"sampleCountersInBuffer with an invalid sample buffer or index"];
+        return;
+    }
+    VVMetalCounterRecordReset(_recording, _recording.commandBuffer, sampleBuffer, sampleIndex);
+    VVMetalCounterRecordWrite(_recording, _recording.commandBuffer, sampleBuffer, sampleIndex, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }
 
 - (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -674,7 +738,25 @@ static BOOL copyCompatible(VVMetalTexture *source, VVMetalTexture *destination)
       destinationBuffer:(id<MTLBuffer>)destinationBuffer
       destinationOffset:(NSUInteger)destinationOffset
 {
-    [self failUnsupported:"resolveCounters"];
+    if (![self canRecord:"resolveCounters"]) {
+        return;
+    }
+    if (![(id)destinationBuffer isKindOfClass:[VVMetalBuffer class]] ||
+        destinationOffset + range.length * sizeof(MTLCounterResultTimestamp) > destinationBuffer.length ||
+        !VVMetalCounterRecordResolve(_recording, _recording.commandBuffer, sampleBuffer, range,
+                                     ((VVMetalBuffer *)destinationBuffer).vkBuffer, destinationOffset)) {
+        [self failUnsupported:"resolveCounters with an invalid range or buffer"];
+        return;
+    }
+    [_recording retainObject:destinationBuffer];
+}
+
+- (void)vvBeginPassCounters:(VVMetalPassCounters *)counters
+{
+    _passCounters = counters;
+    if ([self canRecord:"sampleBufferAttachments"]) {
+        [counters recordStartIn:_recording commandBuffer:_recording.commandBuffer];
+    }
 }
 
 // macOS 26 SDK에서 추가된 요구 메서드. 대상 macOS 15에서는 불리지 않는다.

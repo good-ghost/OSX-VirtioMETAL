@@ -105,6 +105,12 @@ const char *roleName(ArgumentRole role)
     case ArgumentRole::PointCoord: return "point_coord";
     case ArgumentRole::SampleId: return "sample_id";
     case ArgumentRole::SampleMaskIn: return "sample_mask";
+    case ArgumentRole::ViewportIndexIn: return "viewport_array_index";
+    case ArgumentRole::LayerIn: return "render_target_array_index";
+    case ArgumentRole::PositionInPatch: return "position_in_patch";
+    case ArgumentRole::PatchId: return "patch_id";
+    case ArgumentRole::PatchControlPointInput: return "patch_control_point_input";
+    case ArgumentRole::PatchInput: return "patch_input";
     case ArgumentRole::FragmentInput: return "fragment_input";
     case ArgumentRole::Texture: return "texture";
     case ArgumentRole::Sampler: return "sampler";

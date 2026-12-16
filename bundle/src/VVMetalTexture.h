@@ -80,6 +80,8 @@ NS_ASSUME_NONNULL_BEGIN
 // 셰이더가 받는 종류와 다르면 이유(texture buffer, 다중 표본). Vulkan은 이 둘이 다르면 정의하지 않은 동작이다.
 - (nullable NSString *)mismatchWithBinding:(VVMetalShaderBinding)binding;
 - (VkImageView)attachmentViewForLevel:(NSUInteger)level slice:(NSUInteger)slice;
+// 층으로 그리기(WI-32.006): slice부터 layers개 층을 담은 2D 배열 뷰(layers가 1이면 위와 같음). 범위를 넘으면 VK_NULL_HANDLE.
+- (VkImageView)attachmentViewForLevel:(NSUInteger)level slice:(NSUInteger)slice layers:(uint32_t)layers;
 @property(nonatomic, readonly) uint32_t imageWidth;   // mip 0 크기(이미지 기준)
 @property(nonatomic, readonly) uint32_t imageHeight;
 

@@ -775,8 +775,9 @@ static void test1D(id<MTLDevice> device, id<MTLCommandQueue> queue, uint32_t *se
 
 static void testRejections(id<MTLDevice> device)
 {
-    MTLTextureDescriptor *d = descriptor2D(MTLPixelFormatASTC_4x4_LDR, 8, 8, MTLStorageModeShared);
-    check([device newTextureWithDescriptor:d] == nil, @"ASTC rejected (only BC compressed formats are in the format table)");
+    // ASTC는 WI-32.005부터 올릴 때 풀어서 지원한다. ETC2·EAC는 여전히 형식 표에 없다
+    MTLTextureDescriptor *d = descriptor2D(MTLPixelFormatETC2_RGB8, 8, 8, MTLStorageModeShared);
+    check([device newTextureWithDescriptor:d] == nil, @"ETC2 rejected (BC and ASTC are the only compressed formats)");
     // A8Unorm은 표본용으로만(WI-15.007): 렌더 대상은 거절
     d = descriptor2D(MTLPixelFormatA8Unorm, 8, 8, MTLStorageModeShared);
     check([device newTextureWithDescriptor:d] != nil, @"A8Unorm sampled texture created");
