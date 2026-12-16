@@ -54,7 +54,7 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P30   | More Metal features for apps, shutdown hang, GPU job latency, installation and maintenance | 16 | 24.5 | 395.5 | **v0.16.0**: restart hang rate and VM configuration comparison (Q-35), QEMU 11 comparison (Q-36) and lower completion latency, BC textures, cube arrays, MSAA, occlusion queries and argument buffers (Q-37), uninstall and settings pane check, new macOS builds (Q-38), distribution decision (Q-39), then `main` merge and `v0.16.0` — done (2026-12-15, `v0.16.0`, no binary release. The QEMU 11 comparison WI-30.003 is deferred) |
 | P31   | Allowing WindowServer compositing on 26 | 7 | 9.5 | 405.0 | **v0.16.1**: investigation of the 26 compositing crash (the condition is menu bar elements at the start of the login session, no driver-side mitigation), Q-40 C (26 not allowed), `opencore-setup.sh` keeps SIP 0x203 — done (2026-12-16, `v0.16.1`, no binary release) |
 | P32   | More Metal features for apps | 9 | 15.0 | 420.0 | **v0.16.2**: more Metal features for allowed apps (timestamp counters, indirect command buffers, compute function tables, ASTC LDR, 3D BC and D24S8, multiple viewports, layered rendering, tessellation) — done (2026-12-17, `v0.16.2`, no binary release) |
-| P33   | Transparency effects (Dock blur, menu bar) revisited | 5 | 9.0 | 429.0 | **v0.30.0**: planned (user instruction 2026-12-15, order C→B→D) |
+| P33   | Transparency effects (Dock blur, menu bar) revisited | 5 | 9.0 | 429.0 | transparency effects revisited (new evidence survey, observation experiment), Q-42 decided (known limitation, binary analysis is a candidate for OSX-VirtioMETAL2) — done (2026-12-17, no 0.30.0 release because the only code change is observation test bits) |
 | Total |                      | 261   | 429.0   |       |                                            |
 
 ## 3. Working rules
@@ -1240,7 +1240,7 @@ The M9 verdict (METAL-DESIGN §10.6) left transparency effects as a known limita
 | [X]    | WI-33.002 | Feasibility decision (Q-42) | 1 |
 | [-]    | WI-33.003 | ~~Prototype (only if there is a basis)~~ (cancelled) | 4 |
 | [X]    | WI-33.004 | Retest and documentation | 1.5 |
-| [ ]    | WI-33.005 | Release 0.30.0 | 0.5 |
+| [-]    | WI-33.005 | ~~Release 0.30.0~~ (cancelled) | 0.5 |
 
 - WI-33.001
   - [X] METAL-ANALYSIS has new facts, with how they were checked, about the display pipe and backdrop (blur) compositing from the macOS 13 to 26 SDK headers, public symbols, runtime metadata and logs, and what differs from the M9 findings (NFR-020) (REQ-140, NFR-020, NFR-025) — 2026-12-17. MA-174: SDKs 15.4 and 26.2 (no 13 or 14 SDK available, so 15 onward) have identical graphics headers; the private stub names 30 user-space `IOAccelDisplayPipe*` functions; Intel and Paravirt Info.plists carry `IOAccelDisplayPipeCapabilities`; blur-related symbols and `CABackdropLayer` properties. With the capability property added, CoreDisplay on 15.8.3 with the switch on still reports no display pipe. Recommendation applied (user delegation 2026-12-16)
@@ -1251,7 +1251,7 @@ The M9 verdict (METAL-DESIGN §10.6) left transparency effects as a known limita
 - WI-33.004
   - [X] The result (working or confirmed limitation) matches METAL, README and INSTALL (ko/en), and full regressions on all supported builds have 0 failures (REQ-140, NFR-020, NFR-025) — 2026-12-17. MA-175: regressions on five builds match the baseline, switch-on fine on four builds. The confirmed limitation is reflected in METAL and README (ko/en) (INSTALL describes the off state and stays as is). Recommendation applied (user delegation 2026-12-16)
 - WI-33.005
-  - [ ] Regressions pass with the 0.30.0 build, `main` and `v0.30.0` exist in the development and public repositories, and the public release follows the Q-39 decision. If P33 changes no code, only the documents are updated and the release may be skipped according to Q-42 (REQ-140, NFR-020, NFR-025)
+  - [-] ~~Regressions pass with the 0.30.0 build, `main` and `v0.30.0` exist in the development and public repositories, and the public release follows the Q-39 decision. If P33 changes no code, only the documents are updated and the release may be skipped according to Q-42 (REQ-140, NFR-020, NFR-025)~~ — cancelled 2026-12-17 (user decision). P33's only code change is observation test bits enabled by a boot-arg, so nothing changes for users. The result (transparency effects are a known limitation) is already in the 0.16.2 public documents and release notes
 
 ### Version rule (user instruction 2026-12-15)
 
