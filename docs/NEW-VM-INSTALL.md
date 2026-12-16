@@ -8,7 +8,7 @@ VirtioVGA 0.9.0부터는 설치 패키지(`VirtioVGA-<버전>.pkg`)로 설치합
 
 | 항목 | 조건 |
 | ---- | ---- |
-| 게스트 | Intel(x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342`, 26.7.4 `25G429`(0.14.0부터, 15.8.4·26.7.4는 0.16.0부터, 빌드별 차이는 [INSTALL.md](INSTALL.md#지원-macos-빌드)) |
+| 게스트 | Intel(x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342`, 26.7.4 `25G429`(빌드별 차이는 [INSTALL.md](INSTALL.md#지원-macos-빌드)) |
 | 호스트 | QEMU/KVM(OSX-KVM). 디스플레이 장치가 `-device virtio-vga`(또는 `virtio-vga-gl`)여야 합니다 |
 | 부트로더 | OpenCore. 확인한 버전: 1.0.6. `Misc > Security > SecureBootModel`은 `Disabled`를 권합니다 |
 | 권한 | 게스트의 관리자 계정(sudo) |
@@ -111,7 +111,7 @@ sudo "/Library/Application Support/VirtioVGA/opencore-setup.sh"
 1. `EFI/OC/config.plist`가 있는 EFI 파티션을 찾아 마운트하고, 찾은 경로를 보여 준 뒤 계속할지 묻습니다. 찾지 못하면 `--efi disk0s1`처럼 장치를 지정해 주세요.
 2. `config.plist`를 `config.plist.bak-<시각>-virtiovga`로 백업합니다.
 3. 보조 kext `VirtioVGANdrvBlocker.kext`를 `EFI/OC/Kexts`에 복사하고 `Kernel > Add`에 항목을 넣습니다. 이 kext는 부팅 초기에 기존 화면 드라이버(IONDRV)가 virtio GPU에 붙지 않게 합니다.
-4. `csr-active-config`를 `0x201`(`01020000`, Kext Signing만 해제)로 설정합니다. 서명 없는 본 드라이버를 보조 kernel collection에서 로드하려면 필요합니다. 이미 0x203(Metal 번들을 쓰는 시험용 VM)이면 그대로 둡니다(0.16.1부터. 0.16.0까지는 0x201로 덮어써서 번들 설치가 막혔음).
+4. `csr-active-config`를 `0x201`(`01020000`, Kext Signing만 해제)로 설정합니다. 서명 없는 본 드라이버를 보조 kernel collection에서 로드하려면 필요합니다. 이미 0x203(Metal 번들을 쓰는 시험용 VM)이면 그대로 둡니다.
 
 바꿀 내용만 보려면 `--dry-run`을 붙여 실행합니다. 끝나면 출력 마지막 줄에 되돌리는 명령이 나옵니다. 백업 파일 이름을 적어 두세요.
 

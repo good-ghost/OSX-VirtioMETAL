@@ -11,7 +11,7 @@ OSX-VirtioMETAL (VirtioVGA) includes a macOS kernel extension (kext) and a Metal
 | 0.16.x | Yes |
 | 0.15.x and earlier | No (please update to the latest version) |
 
-From 0.14.0 the supported macOS builds are `22H730` (13.7.8), `23J631` (14.8.9), `24H241` (15.8.3) and `25G342` (26.7.3), and from 0.16.0 also `24H326` (15.8.4) and `25G429` (26.7.4), all x86_64. WindowServer compositing (experimental) can be turned on only on `24H241` through 0.14.0, on `22H730`, `23J631` and `24H241` from 0.15.0, and also on `24H326` from 0.16.0.
+The supported macOS builds are `22H730` (13.7.8), `23J631` (14.8.9), `24H241` (15.8.3), `24H326` (15.8.4), `25G342` (26.7.3) and `25G429` (26.7.4), all x86_64. WindowServer compositing (experimental) can be turned on on `22H730`, `23J631`, `24H241` and `24H326`.
 
 ## How to report
 

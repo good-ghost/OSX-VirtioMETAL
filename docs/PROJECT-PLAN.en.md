@@ -53,7 +53,7 @@ No deadline or overall duration constraint was given. Only man-day estimates for
 | P29   | Wider switch, mapping failures and performance, allowed-app compatibility, remaining defects | 19 | 27.5 | 371.0 | **v0.15.0**: per-build switch-on tests to open compositing on 13, 14 and 26 (Q-32), mapping failures and screen processing time with the switch on (Q-33), allowed-app compatibility (`supportsFamily:`, reflection, non-uniform threadgroups, Q-34), the disappearing 1:1 mode, the 13/14 default device, S3 on 26 and a script for adding builds, then `main` merge and `v0.15.0` — done (2026-12-14, `v0.15.0`, no binary release) |
 | P30   | More Metal features for apps, shutdown hang, GPU job latency, installation and maintenance | 16 | 24.5 | 395.5 | **v0.16.0**: restart hang rate and VM configuration comparison (Q-35), QEMU 11 comparison (Q-36) and lower completion latency, BC textures, cube arrays, MSAA, occlusion queries and argument buffers (Q-37), uninstall and settings pane check, new macOS builds (Q-38), distribution decision (Q-39), then `main` merge and `v0.16.0` — done (2026-12-15, `v0.16.0`, no binary release. The QEMU 11 comparison WI-30.003 is deferred) |
 | P31   | Allowing WindowServer compositing on 26 | 7 | 9.5 | 405.0 | **v0.16.1**: investigation of the 26 compositing crash (the condition is menu bar elements at the start of the login session, no driver-side mitigation), Q-40 C (26 not allowed), `opencore-setup.sh` keeps SIP 0x203 — done (2026-12-16, `v0.16.1`, no binary release) |
-| P32   | More Metal features for apps | 9 | 15.0 | 420.0 | **v0.16.2**: planned (user instruction 2026-12-15, order C→B→D) |
+| P32   | More Metal features for apps | 9 | 15.0 | 420.0 | **v0.16.2**: more Metal features for allowed apps (timestamp counters, indirect command buffers, compute function tables, ASTC LDR, 3D BC and D24S8, multiple viewports, layered rendering, tessellation) — done (2026-12-17, `v0.16.2`, no binary release) |
 | P33   | Transparency effects (Dock blur, menu bar) revisited | 5 | 9.0 | 429.0 | **v0.30.0**: planned (user instruction 2026-12-15, order C→B→D) |
 | Total |                      | 261   | 429.0   |       |                                            |
 
@@ -1208,7 +1208,7 @@ Adds features that allowed apps still get refused. Among the remaining `mtlcompa
 | [X]    | WI-32.006 | Render extensions (multiple viewports, layered rendering, tessellation) | 2.5 |
 | [X]    | WI-32.007 | Documentation update | 1 |
 | [X]    | WI-32.008 | Integrated retest | 1.5 |
-| [ ]    | WI-32.009 | Release 0.16.2 | 0.5 |
+| [X]    | WI-32.009 | Release 0.16.2 | 0.5 |
 
 - WI-32.001
   - [X] METAL-ANALYSIS lists the features used by system frameworks, test apps and public samples together with the guest device's Vulkan feature values, METAL-DESIGN has for each feature whether to add it, its test and the Vulkan features it needs, and Q-41 is decided (NFR-020) (REQ-139, NFR-019, NFR-020, NFR-026) — 2026-12-16. MA-165 (device feature values, system frameworks only ask about support), METAL-DESIGN §10.8, Q-41 B (user decision, add everything, ASTC and D24S8 through substitutes)
@@ -1227,7 +1227,8 @@ Adds features that allowed apps still get refused. Among the remaining `mtlcompa
 - WI-32.008
   - [X] Full regressions and new feature tests on all supported builds have 0 failures, switch-on on builds allowed for compositing shows no panic, crash or unsubmitted command buffer, and performance is no worse than v0.16.1 (REQ-139, NFR-019, NFR-020, NFR-026) — 2026-12-16. MA-172: five builds (13, 14, 15.8.3, 15.8.4, 26.7.4) match the regression baseline with `mtlfeature` 387 and 0 failures; switch-on on four builds with 0 panics, WindowServer crashes, boot-logo defects and unsubmitted buffers; 15.8.3 performance (idle CPU, mode switch GPU, tool times) equal to the v0.16.1 bundle. The verified environment in METAL is now 0.16.2
 - WI-32.009
-  - [ ] Regressions pass with the 0.16.2 build, `main` and `v0.16.2` exist in the development and public repositories, and the public release follows the Q-39 decision (REQ-139, NFR-019, NFR-020, NFR-026) — in progress (2026-12-17): version 0.16.2, retest on five builds with 0 failures (MA-173), release notes drafted. The public steps follow user confirmation
+  - [X] Regressions pass with the 0.16.2 build, `main` and `v0.16.2` exist in the development and public repositories, and the public release follows the Q-39 decision (REQ-139, NFR-019, NFR-020, NFR-026) — 2026-12-17. Version 0.16.2, retest on five builds with 0 failures (MA-173), public steps after user confirmation (2026-12-17)
+  - Public record (2026-12-17): development `main` fast-forwarded to `f85da69`, annotated tag `v0.16.2`. Public `main` got the export commit `b20a6d5` (74 files changed, 555 files, privacy check and broken links 0, the only new binaries are 4 converter test `.bc` files) and annotated tag `v0.16.2`. GitHub release `OSX-VirtioMETAL 0.16.2` published with notes only (ko/en, no binaries, Latest)
 
 ### P33. Transparency effects (Dock blur, menu bar) revisited
 

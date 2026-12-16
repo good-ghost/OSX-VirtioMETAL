@@ -8,7 +8,7 @@ Starting with VirtioVGA 0.9.0, installation is done with an installer package (`
 
 | Item | Condition |
 | ---- | ---- |
-| Guest | Intel (x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342` or 26.7.4 `25G429` (from 0.14.0; 15.8.4 and 26.7.4 from 0.16.0; per-build differences in [INSTALL.en.md](INSTALL.en.md#supported-macos-builds)) |
+| Guest | Intel (x86_64) macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342` or 26.7.4 `25G429` (per-build differences in [INSTALL.en.md](INSTALL.en.md#supported-macos-builds)) |
 | Host | QEMU/KVM (OSX-KVM). The display device must be `-device virtio-vga` (or `virtio-vga-gl`) |
 | Boot loader | OpenCore. Verified version: 1.0.6. `Disabled` is recommended for `Misc > Security > SecureBootModel` |
 | Privileges | An administrator account (sudo) on the guest |
@@ -111,7 +111,7 @@ The script does the following.
 1. Finds and mounts the EFI partition that contains `EFI/OC/config.plist`, shows the path it found, and asks whether to continue. If it cannot find it, specify the device, for example `--efi disk0s1`.
 2. Backs up `config.plist` to `config.plist.bak-<time>-virtiovga`.
 3. Copies the helper kext `VirtioVGANdrvBlocker.kext` to `EFI/OC/Kexts` and adds an entry to `Kernel > Add`. This kext keeps the existing display driver (IONDRV) from attaching to the virtio GPU early in boot.
-4. Sets `csr-active-config` to `0x201` (`01020000`, only Kext Signing disabled). This is needed to load the unsigned main driver from the auxiliary kernel collection. If it is already 0x203 (a test VM using the Metal bundle) it is left as is (from 0.16.1; through 0.16.0 it was overwritten with 0x201, which blocked bundle installs).
+4. Sets `csr-active-config` to `0x201` (`01020000`, only Kext Signing disabled). This is needed to load the unsigned main driver from the auxiliary kernel collection. If it is already 0x203 (a test VM using the Metal bundle) it is left as is.
 
 To see only what would change, run it with `--dry-run`. When it finishes, the last line of the output shows the command to revert. Write down the backup file name.
 

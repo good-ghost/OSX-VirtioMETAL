@@ -13,16 +13,16 @@ kext는 커널에서 돕니다. 설치·갱신할 때마다 §1의 준비를 먼
 
 | macOS | 빌드 | 2D 드라이버 | 인터럽트 | 허용한 앱의 Metal | WindowServer 합성(시험 기능) |
 | ----- | ---- | ----------- | -------- | ----------------- | ---------------------------- |
-| 13.7.8 Ventura | `22H730` | 됨 | 폴링 | 됨 | 허용(0.15.0부터) |
-| 14.8.9 Sonoma | `23J631` | 됨 | 폴링 | 됨 | 허용(0.15.0부터) |
+| 13.7.8 Ventura | `22H730` | 됨 | 폴링 | 됨 | 허용 |
+| 14.8.9 Sonoma | `23J631` | 됨 | 폴링 | 됨 | 허용 |
 | 15.8.3 Sequoia | `24H241` | 됨 | MSI-X | 됨 | 허용 |
-| 15.8.4 Sequoia | `24H326` | 됨 | MSI-X | 됨(0.16.0부터) | 허용(0.16.0부터) |
+| 15.8.4 Sequoia | `24H326` | 됨 | MSI-X | 됨 | 허용 |
 | 26.7.3 Tahoe | `25G342` | 됨 | MSI-X | 됨 | 허용하지 않음(켜면 WindowServer가 충돌) |
-| 26.7.4 Tahoe | `25G429` | 됨 | MSI-X | 됨(0.16.0부터) | 허용하지 않음(켜면 WindowServer가 충돌) |
+| 26.7.4 Tahoe | `25G429` | 됨 | MSI-X | 됨 | 허용하지 않음(켜면 WindowServer가 충돌) |
 
 - 모두 x86_64입니다. 위 빌드 밖에서는 2D 드라이버가 로드돼도 Metal 장치를 만들지 않습니다(빌드마다 비공개 인터페이스를 확인함). 같은 macOS 버전이라도 빌드가 다르면 지원 밖입니다.
 - 13·14는 PCI 계층이 MSI-X를 구성하지 않아 드라이버가 폴링(일이 있는 동안 1 ms, 쉴 때 10 ms)으로 동작합니다. 화면 속도는 같고 쉬는 동안 CPU 사용은 MSI-X와 비슷합니다.
-- WindowServer 합성은 빌드마다 켬 조건 시험을 통과한 빌드에서만 켤 수 있습니다(0.14.0은 15.8.3 `24H241`만, 0.15.0부터 13.7.8 `22H730`과 14.8.9 `23J631`도, 0.16.0부터 15.8.4 `24H326`도). 다른 빌드에서는 `metal-ws.sh on`과 설정 패널이 켜지 않습니다. 26.7.3과 26.7.4는 합성을 켜면 로그인할 때마다(로그인 7~8초 뒤, 메뉴 막대 항목이 붙을 때) WindowServer가 거의 매번 충돌해 로그인 세션이 끝나고 로그인 화면으로 돌아가므로 허용하지 않습니다. macOS Core Animation의 임시 표면 관리 안에서 나는 충돌이고, 우리 번들이 받는 요청은 15와 같으며 드라이버 쪽 응답을 바꿔도 막지 못했습니다(MA-142, MA-158, MA-161, Q-40 C 2026-12-16).
+- WindowServer 합성은 빌드마다 켬 조건 시험을 통과한 빌드(13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`)에서만 켤 수 있습니다. 다른 빌드에서는 `metal-ws.sh on`과 설정 패널이 켜지 않습니다. 26.7.3과 26.7.4는 합성을 켜면 로그인할 때마다(로그인 7~8초 뒤, 메뉴 막대 항목이 붙을 때) WindowServer가 거의 매번 충돌해 로그인 세션이 끝나고 로그인 화면으로 돌아가므로 허용하지 않습니다. macOS Core Animation의 임시 표면 관리 안에서 나는 충돌이고, 우리 번들이 받는 요청은 15와 같으며 드라이버 쪽 응답을 바꿔도 막지 못했습니다(MA-142, MA-158, MA-161, Q-40 C 2026-12-16).
 - 새 macOS 빌드를 점검해 목록에 더하는 순서는 [DEBUGGING.md](DEBUGGING.md) §4.1에 있습니다.
 - 10비트 동영상은 화면에 나오지 않습니다(빈 자리로 보임). Metal 번들이 없어도 같으며, macOS가 화면을 소프트웨어로 합성할 때의 한계로 보입니다. 14의 기본 배경이 10비트 동영상이라 로그인 뒤 배경이 사라지면 정지 이미지 배경으로 바꿉니다.
 
@@ -32,9 +32,9 @@ kext는 커널에서 돕니다. 설치·갱신할 때마다 §1의 준비를 먼
 | --------- | ---- | --------- | ---- |
 | `VirtioVGA.kext` (본 드라이버) | `/Library/Extensions` | 보조 kernel collection (`kmutil load -z -p` 후 재부팅) | virtio-gpu 장치 초기화, `IOFramebuffer`, 화면 전송, 커서, EDID |
 | `VirtioVGANdrvBlocker.kext` (보조) | `EFI/OC/Kexts` | OpenCore 주입 (Boot KC) | 부팅 초기에 GPU PCI 장치에 `AAPL,iokit-ignore-ndrv`를 붙여 IONDRV가 붙지 않게 합니다 |
-| `vvresize` (로그인 항목 이름 "VirtioVGA Dynamic Resize", 0.11.0부터 앱 번들 `VirtioVGA Dynamic Resize.app`) | pkg: `/Library/Application Support/VirtioVGA` + `/Library/LaunchAgents`, 개발용: `~/Library/Application Support/VirtioVGA` (`scripts/vvresize-agent.sh install`) | 로그인 때 시작 | 호스트 창 크기 자동 전환을 마무리합니다 (§5.4). 둘 중 하나만 둡니다 |
-| 도구 (pkg) | `/Library/Application Support/VirtioVGA` | — | `opencore-setup.sh`(OpenCore 설정), `uninstall.sh`(제거), `vvstat`(상태 조회), `metal-ws.sh`(WindowServer 합성 켬 조건 전환, 0.11.0), `metal-apps.sh`(Finder로 연 앱의 Metal 허용 목록, 0.13.0), `display-modes.sh`(HiDPI와 1:1 해상도를 모두 보이기, 0.15.0) |
-| 설정 패널 (pkg, 0.11.0) | `/Library/PreferencePanes/VirtioVGA.prefPane` | 시스템 설정 맨 아래 **VirtioVGA** | WindowServer Metal 합성(시험 기능)을 켜고 끄고, 상태·설명·되돌리는 방법을 보여 줍니다([METAL.md](METAL.md) §8). 개발용 설치: `prefpane/build.sh && sudo scripts/prefpane.sh install` |
+| `vvresize` (로그인 항목 이름 "VirtioVGA Dynamic Resize", 앱 번들 `VirtioVGA Dynamic Resize.app`) | pkg: `/Library/Application Support/VirtioVGA` + `/Library/LaunchAgents`, 개발용: `~/Library/Application Support/VirtioVGA` (`scripts/vvresize-agent.sh install`) | 로그인 때 시작 | 호스트 창 크기 자동 전환을 마무리합니다 (§5.4). 둘 중 하나만 둡니다 |
+| 도구 (pkg) | `/Library/Application Support/VirtioVGA` | — | `opencore-setup.sh`(OpenCore 설정), `uninstall.sh`(제거), `vvstat`(상태 조회), `metal-ws.sh`(WindowServer 합성 켬 조건 전환), `metal-apps.sh`(Finder로 연 앱의 Metal 허용 목록), `display-modes.sh`(HiDPI와 1:1 해상도를 모두 보이기) |
+| 설정 패널 (pkg) | `/Library/PreferencePanes/VirtioVGA.prefPane` | 시스템 설정 맨 아래 **VirtioVGA** | WindowServer Metal 합성(시험 기능)을 켜고 끄고, 상태·설명·되돌리는 방법을 보여 줍니다([METAL.md](METAL.md) §8). 개발용 설치: `prefpane/build.sh && sudo scripts/prefpane.sh install` |
 
 - 본 드라이버를 OpenCore로 주입하지 않는 이유: IOGraphicsFamily 심볼을 쓰는 kext는 OpenCore 주입으로 로드되지 않습니다(T-04).
 - SIP: `csr-active-config` = `01020000`(0x201, Kext Signing만 해제). 이보다 더 풀지 않습니다.
@@ -257,7 +257,7 @@ scripts/vvresize-agent.sh uninstall
 
 본 kext 자체를 빼야 하면: 안전 모드(boot-arg `-x` 또는 부팅 때 Shift)로 들어가 `sudo rm -rf /Library/Extensions/VirtioVGA.kext` 후 `sudo kmutil rebuild`, 그래도 안 되면 Recovery에서 `kmutil trigger-panic-medic --volume-root /Volumes/<볼륨>`. (둘 다 아직 실행해 보지 않았습니다.)
 
-Recovery에서도 OpenCore가 보조 kext(NdrvBlocker)를 주입합니다. Recovery마저 부팅되지 않으면 §7.2로 갑니다. 2026-12-05 Metal 시험용 overlay(kext 0.10.0)에서는 Recovery가 Apple 로고와 진행 막대에서 멈췄습니다(§10.5).
+Recovery에서도 OpenCore가 보조 kext(NdrvBlocker)를 주입합니다. Recovery마저 부팅되지 않으면 §7.2로 갑니다. 2026-12-05 Metal 시험용 overlay(개발 중인 kext)에서는 Recovery가 Apple 로고와 진행 막대에서 멈췄습니다(§10.5).
 
 ### 7.2 호스트 스냅샷 복원
 
@@ -301,8 +301,8 @@ sudo shutdown -r now
 | 디스플레이 잠자기 | 지원. 잠자기 동안 호스트 창에 "Display output is not active."가 보이고 키 입력으로 돌아옵니다 (WI-4.002) |
 | Metal·투명 효과 | 없습니다. 기본 상태에서는 2D 프레임버퍼만 쓰고 Metal 장치가 생기지 않습니다. Sequoia 같은 Metal 배경은 단색으로 대체되고 메뉴 막대·Dock은 불투명합니다 (Q-12, WI-5.007). 개발 중인 Metal 드라이버는 시험용 VM에서 허용한 프로세스에만 장치를 보이고, 시험 기능인 WindowServer 합성을 켜도 투명 효과는 나오지 않습니다(§10, [METAL.md](METAL.md) §8) |
 | 녹화 | 게스트 `screencapture -V`가 실패합니다. 화면 녹화는 호스트에서 합니다 |
-| 부팅 중 깜박임 | 진행 막대가 어느 정도 찼을 때 약 0.8초 동안 로고와 진행 막대가 사라졌다 다시 나타납니다. 드라이버가 화면을 넘겨받는 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 드라이버는 그 순간을 검게 보이게 합니다. 0.13.0은 이 순간을 로그인 직전 해상도 전환으로 옮겼지만, WindowServer가 부팅 때와 같은 해상도를 쓰면 화면 일부가 검게 남고 로그인 화면 색이 틀어지는 결함이 있었습니다. 0.14.0부터는 WindowServer의 첫 모드 설정(해상도가 같아도)에서 바로 넘겨받습니다. 0.13.0에서 그 결함이 보이면 boot-arg `vvideo_boot_hold=0`으로 피할 수 있습니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.17, WI-26.002, WI-27.006, WI-28.001, METAL-ANALYSIS MA-99·100·108·116·117) |
-| 1:1 해상도가 목록에 없음 | macOS의 HiDPI 설정(`DisplayResolutionEnabled`)이 켜져 있으면, EDID 기본 해상도(QEMU 창 크기, 처음 1280×800)보다 넓은 모드가 HiDPI로만 보입니다. `sudo "/Library/Application Support/VirtioVGA/display-modes.sh" on` 뒤 재부팅하면 1:1과 HiDPI가 모두 보입니다(0.15.0, MA-139). 되돌리기는 `off`입니다 |
+| 부팅 중 깜박임 | 진행 막대가 어느 정도 찼을 때 약 0.8초 동안 로고와 진행 막대가 사라졌다 다시 나타납니다. 드라이버가 화면을 넘겨받는 첫 SET_SCANOUT 직후 호스트(QEMU `virtio-vga-gl`, GTK GL 표시)가 화면을 잠깐 다르게 보여 주는 결함이 있어, 드라이버는 그 순간을 검게 보이게 합니다. 드라이버는 부팅 화면을 유지하다가 WindowServer의 첫 모드 설정(해상도가 같아도)에서 화면을 넘겨받습니다. boot-arg `vvideo_boot_hold=0`이면 부팅 화면을 유지하지 않고 처음부터 넘겨받습니다. 부팅·동작에는 영향이 없습니다 (REQ-035 v4.17, WI-26.002, WI-27.006, WI-28.001, METAL-ANALYSIS MA-99·100·108·116·117) |
+| 1:1 해상도가 목록에 없음 | macOS의 HiDPI 설정(`DisplayResolutionEnabled`)이 켜져 있으면, EDID 기본 해상도(QEMU 창 크기, 처음 1280×800)보다 넓은 모드가 HiDPI로만 보입니다. `sudo "/Library/Application Support/VirtioVGA/display-modes.sh" on` 뒤 재부팅하면 1:1과 HiDPI가 모두 보입니다(MA-139). 되돌리기는 `off`입니다 |
 | 창 최소화 애니메이션 | 2560×1600 HiDPI에서 최소화(Genie)가 3~10초 걸리고 끊겨 보입니다. Metal이 없어 WindowServer가 CPU로 그리기 때문입니다. 1280×800 1:1에서는 IONDRV와 비슷한 1~3초. 우회: 1:1 모드 또는 Dock 최소화 효과 "크기 조절" |
 
 ## 9. config.plist 백업 목록
@@ -396,14 +396,14 @@ sudo scripts/metal-bundle.sh purge
 - `purge`: 번들과 보관 폴더(`/Library/Application Support/VirtioMetal`)를 모두 지워 설치 전 상태로 되돌립니다.
 - `remove`·`purge`는 sudo만 확인합니다(WI-26.010). 드라이버를 끈 부팅(`-vvideooff`)에서도 지울 수 있습니다.
 - 어느 쪽이든 새로 시작하는 프로세스부터 적용되고, 모든 프로세스에 적용하려면 재부팅합니다.
-- 시험 기록(2026-12-04 overlay, 0.10.0, `vvideo_3d=1 vvideo_metal=1`): 설치 직후 새 프로세스에 번들 로드·장치 0개, 설치한 채 재부팅해도 로그인·WindowServer 정상·새 충돌 보고서 없음, 재설치(이전 판 보관) → `rollback` → `remove` → `purge` 뒤 재부팅하면 `tests/metal/p11-bundle-state.sh` 출력이 설치 전과 같음(폴더 수정 시각만 다름).
+- 시험 기록(2026-12-04 overlay, `vvideo_3d=1 vvideo_metal=1`): 설치 직후 새 프로세스에 번들 로드·장치 0개, 설치한 채 재부팅해도 로그인·WindowServer 정상·새 충돌 보고서 없음, 재설치(이전 판 보관) → `rollback` → `remove` → `purge` 뒤 재부팅하면 `tests/metal/p11-bundle-state.sh` 출력이 설치 전과 같음(폴더 수정 시각만 다름).
 - Metal 서비스까지 끄려면 boot-args에서 `vvideo_metal=1`을 빼고 재부팅합니다(§5.1). 그러면 번들이 남아 있어도 로드되지 않고 0.9.3과 같이 동작합니다(NFR-018, 2026-12-05 번들을 설치한 채·제거한 채 확인, METAL-ANALYSIS MA-48).
 
 ### 10.5 번들 때문에 로그인이 안 될 때
 
 번들이 허용되지 않은 프로세스에서 장치를 만들려다 실패하면 로그인 화면이 반복해서 사라질 수 있습니다(MA-17, WI-9.003에서 겪음).
 
-1. **SSH**(먼저 쓸 경로): 호스트 터미널에서 접속해 번들을 지우고 재부팅합니다. WindowServer가 망가져도 sshd는 동작합니다. WindowServer 켬 조건(`vvideo_metal_ws=1`)만 빼려면 `metal-bundle.sh remove` 대신 호스트에서 `scripts/host/vv-recover-m7.sh <사용자>@<게스트 IP>`를 씁니다(0.11.0, [METAL.md](METAL.md) §8.2).
+1. **SSH**(먼저 쓸 경로): 호스트 터미널에서 접속해 번들을 지우고 재부팅합니다. WindowServer가 망가져도 sshd는 동작합니다. WindowServer 켬 조건(`vvideo_metal_ws=1`)만 빼려면 `metal-bundle.sh remove` 대신 호스트에서 `scripts/host/vv-recover-m7.sh <사용자>@<게스트 IP>`를 씁니다([METAL.md](METAL.md) §8.2).
 
    ```bash
    ssh -t <사용자>@<게스트 IP> 'cd ~/Projects/OSX-VirtioMETAL && sudo scripts/metal-bundle.sh remove && sudo reboot'
