@@ -49,18 +49,94 @@ VirtioVGA 0.9.0부터는 설치 패키지(`VirtioVGA-<버전>.pkg`)로 설치합
 **virt-manager 사용 (`macOS-libvirt-Sequoia.xml`)**
 
 1. XML의 `$HOME/OSX-KVM/...` 경로 세 곳(`loader`, `nvram`, 디스크 `source`)을 실제 절대 경로로 바꿉니다. libvirt는 `$HOME` 같은 환경 변수를 풀어 주지 않습니다.
-2. `<filesystem>` 블록은 호스트 폴더(`/home/<user>/Temp`)를 virtiofs로 게스트에 공유하는 예시입니다. 쓰지 않으면 블록을 지우고, 쓰면 `source dir`를 자기 폴더로 바꿉니다.
+2. `<filesystem>` 블록은 호스트 폴더(예시 `/home/<user>/Temp`)를 virtiofs로 게스트에 공유하는 예시입니다. 쓰지 않으면 블록을 지우고, 쓰면 `source dir`를 자기 폴더로 바꿉니다. 여러 폴더를 붙이려면 `<address>`의 `slot`을 1씩 늘려 더합니다. `<uuid>`와 `<mac address>`는 예시 VM의 값이므로 지우거나 바꿉니다(지우면 libvirt가 새로 만듭니다).
 3. `<gl rendernode="/dev/dri/renderD128"/>`가 호스트의 GPU 렌더 노드와 맞는지 확인합니다(`ls /dev/dri`).
-4. 도메인을 등록합니다.
+4. 3D·Metal(Venus)을 쓰려면 §1.2의 호스트 설정(`qemu.conf`)을 먼저 합니다. XML 쪽 설정은 예시에 들어 있습니다.
+5. 도메인을 등록합니다.
 
    ```bash
    virsh -c qemu:///system define macOS-libvirt-Sequoia.xml
    ```
 
-5. virt-manager(또는 virt-viewer)에서 `macOS` VM을 엽니다.
+6. virt-manager(또는 virt-viewer)에서 `macOS` VM을 엽니다.
 
 - 비디오, USB(xhci), 네트워크(virtio-net) 장치는 루트 버스(`pcie.0`)에 직접 둡니다. `pcie-root-port` 뒤에 두면 각각 "Display output is not active." 화면, 키보드·마우스 불능, Ethernet 연결 실패가 생겼습니다(XML 주석 참고).
-- 포트 포워딩(호스트 2222 → 게스트 22)은 libvirt에서 `passt` 백엔드로만 됩니다.
+- 네트워크는 libvirt `default` 네트워크(NAT)에 붙습니다. 게스트 SSH는 게스트 IP(`virsh -c qemu:///system domifaddr macOS`)로 접속합니다. `mac.sh`처럼 호스트 2222 → 게스트 22 포트 포워딩이 필요하면 `<interface type="user">`와 `passt` 백엔드를 씁니다(libvirt에서 user 네트워크의 포트 포워딩은 `passt`로만 됩니다).
+
+### 1.2 libvirt에서 3D·Metal(Venus) 쓰기
+
+게스트 Vulkan(`vvideo_3d`)과 Metal 번들은 호스트 `virtio-vga-gl`의 `blob`·`venus`·`hostmem`이 켜져 있어야 동작합니다. libvirt로 실행할 때는 XML만으로는 되지 않고 호스트 설정이 함께 필요합니다. 예시 [macOS-libvirt-Sequoia.xml](OSX-KVM/macOS-libvirt-Sequoia.xml)에는 아래 2~6이 들어 있습니다.
+
+1. **호스트 `qemu.conf`**: `/etc/libvirt/qemu.conf`에 다음 줄을 넣고 libvirt 데몬을 다시 시작합니다. 이 설정은 그 호스트의 모든 libvirt QEMU VM에 적용됩니다.
+
+   ```ini
+   seccomp_sandbox = 0
+   ```
+
+   ```bash
+   sudo systemctl restart libvirtd
+   ```
+
+   모듈형 데몬을 쓰는 배포판에서는 `virtqemud`를 다시 시작합니다.
+
+   ```bash
+   sudo systemctl restart virtqemud
+   ```
+
+2. **AppArmor 라벨**: `</devices>` 뒤, `<qemu:commandline>`과 `<qemu:override>` 앞에 둡니다. 기존 apparmor `seclabel`이 있으면 이것으로 바꿉니다. 이 VM에 대한 AppArmor 제한이 꺼집니다.
+
+   ```xml
+   <seclabel type='none' model='apparmor'/>
+   ```
+
+3. **공유 메모리** (`<domain>` 아래). `<filesystem>`의 virtiofs 공유 폴더도 이 설정을 씁니다.
+
+   ```xml
+     <memoryBacking>
+       <source type="memfd"/>
+       <access mode="shared"/>
+     </memoryBacking>
+   ```
+
+4. **화면과 비디오 장치** (`<devices>` 안). 화면은 SPICE GL(로컬 전용)이고 virt-manager·virt-viewer로 봅니다. `rendernode`는 호스트 GPU 렌더 노드(`ls /dev/dri`)와 맞추고, 비디오 장치는 루트 버스(`pcie.0`) slot 1에 둡니다(§1.1).
+
+   ```xml
+       <graphics type="spice">
+         <listen type="none"/>
+         <gl enable="yes" rendernode="/dev/dri/renderD128"/>
+       </graphics>
+       <video>
+         <model type="virtio" heads="1" primary="yes">
+           <acceleration accel3d="yes"/>
+         </model>
+         <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x0"/>
+       </video>
+   ```
+
+5. **`isa-applesmc` 빼기** (`<qemu:commandline>` 안). VirtualSMC와 함께 쓰면 종료·재시작이 가끔 멈춥니다(METAL-ANALYSIS MA-146). 예시는 주석으로 막아 두었습니다.
+
+   ```xml
+       <!--qemu:arg value="-device"/>
+       <qemu:arg value="isa-applesmc,osk=…"/-->
+   ```
+
+6. **`virtio-vga-gl` 속성** (`<qemu:override>`, 맨 끝). libvirt의 `<video>`에는 이 속성들이 없어 덮어쓰기로 넣습니다. `alias="video0"`는 위 `<video>` 장치의 libvirt 이름입니다. 예전 예시의 `<qemu:commandline>` `-set device.video0.…` 방식은 이것으로 바꿨습니다.
+
+   ```xml
+     <qemu:override>
+       <qemu:device alias="video0">
+         <qemu:frontend>
+           <qemu:property name="blob" type="bool" value="true"/>
+           <qemu:property name="hostmem" type="unsigned" value="536870912"/>
+           <qemu:property name="venus" type="bool" value="true"/>
+         </qemu:frontend>
+       </qemu:device>
+     </qemu:override>
+   ```
+
+   `hostmem`은 바이트 단위이고 536870912는 512 MiB입니다. README의 시험 환경은 256 MiB(`hostmem=256M`)입니다.
+
+설정한 뒤 `virsh -c qemu:///system define`으로 다시 등록하고 VM을 켭니다. 게스트 쪽 boot-arg와 확인 방법은 [INSTALL.md](INSTALL.md) §5.1(`vvideo_3d`)과 [METAL.md](METAL.md) §2에 있습니다.
 
 ## 2. 호스트에서 디스크 스냅샷 만들기
 

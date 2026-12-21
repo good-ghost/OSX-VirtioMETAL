@@ -49,18 +49,94 @@ If you build the VM with [OSX-KVM](https://github.com/kholia/OSX-KVM), you can u
 **virt-manager (`macOS-libvirt-Sequoia.xml`)**
 
 1. Replace the three `$HOME/OSX-KVM/...` paths in the XML (`loader`, `nvram`, and the disk `source`) with real absolute paths. libvirt does not expand environment variables such as `$HOME`.
-2. The `<filesystem>` block is an example that shares a host folder (`/home/<user>/Temp`) with the guest through virtiofs. Remove the block if you do not need it, or change `source dir` to your own folder.
+2. The `<filesystem>` block is an example that shares a host folder (example `/home/<user>/Temp`) with the guest through virtiofs. Remove the block if you do not need it, or change `source dir` to your own folder. To attach several folders, add each one with the `<address>` `slot` increased by 1. `<uuid>` and `<mac address>` are values of the example VM, so remove or change them (libvirt generates new ones when they are removed).
 3. Check that `<gl rendernode="/dev/dri/renderD128"/>` matches your host GPU render node (`ls /dev/dri`).
-4. Register the domain:
+4. To use 3D and Metal (Venus), first make the host setting (`qemu.conf`) in §1.2. The XML-side settings are already in the example.
+5. Register the domain:
 
    ```bash
    virsh -c qemu:///system define macOS-libvirt-Sequoia.xml
    ```
 
-5. Open the `macOS` VM in virt-manager (or virt-viewer).
+6. Open the `macOS` VM in virt-manager (or virt-viewer).
 
 - The video, USB (xhci) and network (virtio-net) devices sit directly on the root bus (`pcie.0`). Behind a `pcie-root-port` they caused, respectively, a "Display output is not active." screen, a non-working keyboard and mouse, and no Ethernet connection (see the XML comments).
-- Port forwarding (host 2222 → guest 22) works in libvirt only with the `passt` backend.
+- The network attaches to the libvirt `default` network (NAT). Connect to guest SSH by the guest IP (`virsh -c qemu:///system domifaddr macOS`). If you need host 2222 → guest 22 port forwarding as in `mac.sh`, use `<interface type="user">` with the `passt` backend (in libvirt, port forwarding on a user network works only with `passt`).
+
+### 1.2 Using 3D and Metal (Venus) with libvirt
+
+Guest Vulkan (`vvideo_3d`) and the Metal bundle work only when `blob`, `venus` and `hostmem` are enabled on the host `virtio-vga-gl`. When running under libvirt, the XML alone is not enough; host settings are also needed. The example [macOS-libvirt-Sequoia.xml](OSX-KVM/macOS-libvirt-Sequoia.xml) contains items 2 to 6 below.
+
+1. **Host `qemu.conf`**: add the following line to `/etc/libvirt/qemu.conf` and restart the libvirt daemon. This setting applies to every libvirt QEMU VM on that host.
+
+   ```ini
+   seccomp_sandbox = 0
+   ```
+
+   ```bash
+   sudo systemctl restart libvirtd
+   ```
+
+   On distributions that use the modular daemons, restart `virtqemud`.
+
+   ```bash
+   sudo systemctl restart virtqemud
+   ```
+
+2. **AppArmor label**: place it after `</devices>` and before `<qemu:commandline>` and `<qemu:override>`. If an apparmor `seclabel` already exists, replace it with this one. AppArmor confinement is turned off for this VM.
+
+   ```xml
+   <seclabel type='none' model='apparmor'/>
+   ```
+
+3. **Shared memory** (under `<domain>`). The virtiofs shared folder in `<filesystem>` also uses this setting.
+
+   ```xml
+     <memoryBacking>
+       <source type="memfd"/>
+       <access mode="shared"/>
+     </memoryBacking>
+   ```
+
+4. **Display and video device** (inside `<devices>`). The display is SPICE GL (local only), viewed with virt-manager or virt-viewer. Match `rendernode` to the host GPU render node (`ls /dev/dri`), and put the video device on the root bus (`pcie.0`) at slot 1 (§1.1).
+
+   ```xml
+       <graphics type="spice">
+         <listen type="none"/>
+         <gl enable="yes" rendernode="/dev/dri/renderD128"/>
+       </graphics>
+       <video>
+         <model type="virtio" heads="1" primary="yes">
+           <acceleration accel3d="yes"/>
+         </model>
+         <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x0"/>
+       </video>
+   ```
+
+5. **Leave out `isa-applesmc`** (inside `<qemu:commandline>`). Used together with VirtualSMC, shutdown and restart sometimes hang (METAL-ANALYSIS MA-146). The example has it commented out.
+
+   ```xml
+       <!--qemu:arg value="-device"/>
+       <qemu:arg value="isa-applesmc,osk=…"/-->
+   ```
+
+6. **`virtio-vga-gl` properties** (`<qemu:override>`, at the end). libvirt's `<video>` has no such properties, so they are added through an override. `alias="video0"` is the libvirt name of the `<video>` device above. This replaces the `<qemu:commandline>` `-set device.video0.…` method of the earlier example.
+
+   ```xml
+     <qemu:override>
+       <qemu:device alias="video0">
+         <qemu:frontend>
+           <qemu:property name="blob" type="bool" value="true"/>
+           <qemu:property name="hostmem" type="unsigned" value="536870912"/>
+           <qemu:property name="venus" type="bool" value="true"/>
+         </qemu:frontend>
+       </qemu:device>
+     </qemu:override>
+   ```
+
+   `hostmem` is in bytes; 536870912 is 512 MiB. The test environment in the README uses 256 MiB (`hostmem=256M`).
+
+After these settings, register the domain again with `virsh -c qemu:///system define` and start the VM. Guest boot-args and how to check are in [INSTALL.en.md](INSTALL.en.md) §5.1 (`vvideo_3d`) and [METAL.en.md](METAL.en.md) §2.
 
 ## 2. Create a disk snapshot on the host
 

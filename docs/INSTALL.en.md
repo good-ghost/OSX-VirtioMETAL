@@ -168,7 +168,7 @@ sudo /usr/libexec/PlistBuddy -c "Set :NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C
 | `vvideo_autoresize` | 0 / 1 | Info.plist value | Automatic host window-size switching (§5.4) |
 | `vvideo_log` | 0 / 1 / 2 | 1 | Log level (0 error, 1 info, 2 debug) |
 | `vvideo_irq` | 0 / 1 / 2 | 0 | Interrupt mode (MSI-X / INTx / Poll). On this device, 1 falls back to Poll |
-| `vvideo_3d` | 0 / 1 | 0 | Experimental (0.9.3 and later): turns on guest Vulkan (Venus). The host needs `venus=on,blob=on,hostmem=`; if the conditions are not met it works in 2D. See [VULKAN.en.md](VULKAN.en.md) for how to use it |
+| `vvideo_3d` | 0 / 1 | 0 | Experimental (0.9.3 and later): turns on guest Vulkan (Venus). The host needs `venus=on,blob=on,hostmem=` (under libvirt, host settings such as `seccomp_sandbox = 0` in `qemu.conf` are also needed, [NEW-VM-INSTALL.en.md](NEW-VM-INSTALL.en.md) §1.2); if the conditions are not met it works in 2D. See [VULKAN.en.md](VULKAN.en.md) for how to use it |
 | `vvideo_fail` | 1 / 2 / 3 | none | For testing: injects a failure at the transport layer, device initialization, or framebuffer stage (to check that it falls back to IONDRV) |
 | `vvideo_test_reset` | 1, 2 | none | For testing: after 30 seconds, 1 simulates a device reset and 2 leaves commands unnotified until recovery to check the timeout and recovery (0.9.2 and later; while running, `vvctl reset 3`, 0.9.3 and later) |
 | `vvideo_test_pattern` | 1 | none | For testing: color bands for 15 seconds after 90 seconds |

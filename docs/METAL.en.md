@@ -44,7 +44,7 @@ What each version added and what is not accepted is in §4 "Shader scope". Using
 
 The installation details are in [INSTALL.en.md](INSTALL.en.md) §10. Only the order is given here.
 
-1. **Prepare a test VM.** Use a qcow2 overlay based on the original disk. The bundle is loaded into almost every GUI process (METAL-ANALYSIS MA-16), so a defect can spread to the whole system.
+1. **Prepare a test VM.** Use a qcow2 overlay based on the original disk. The bundle is loaded into almost every GUI process (METAL-ANALYSIS MA-16), so a defect can spread to the whole system. The host QEMU `virtio-vga-gl` needs `venus=on,blob=on,hostmem=`. Under libvirt, make the host and XML settings in [NEW-VM-INSTALL.en.md](NEW-VM-INSTALL.en.md) §1.2.
 2. **Change SIP to 0x203** (OpenCore `csr-active-config` `03020000`). Metal looks for bundles only in `/Library/GPUBundles` and `/System/Library/Extensions`, and SIP's file system protection blocks `/Library/GPUBundles` (MA-10). AMFI stays on.
 3. **Add `vvideo_3d=1 vvideo_metal=1` to boot-args** ([INSTALL.en.md](INSTALL.en.md) §5.1). The kernel publishes the Metal service only when both are present.
 4. **Install the kext and the bundle of the same version.** Build the bundle with `scripts/build-bundle.sh release` and install it with `sudo scripts/metal-bundle.sh install`. The build needs Mesa Venus ([VULKAN.en.md](VULKAN.en.md) §3) and LLVM (`converter/llvm/build-llvm.sh`) first.

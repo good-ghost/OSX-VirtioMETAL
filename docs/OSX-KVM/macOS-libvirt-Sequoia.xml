@@ -1,7 +1,7 @@
 <!--
-  libvirt definition converted from the QEMU arguments of mac.sh (confirmed to boot normally on 2026-11-26).
-  The previous definition is in macOS-libvirt-Sequoia.xml.bak-20261126.
-  Apply: virsh -c qemu:///system define macOS-libvirt-Sequoia.xml
+  mac.sh(2026-11-26 정상 부팅 확인)의 QEMU 인자를 libvirt로 옮긴 정의.
+  이전 정의는 macOS-libvirt-Sequoia.xml.bak-20261126 에 있다.
+  적용: virsh -c qemu:///system define macOS-libvirt-Sequoia.xml
 -->
 <domain xmlns:qemu="http://libvirt.org/schemas/domain/qemu/1.0" type="kvm">
   <name>macOS</name>
@@ -15,7 +15,7 @@
     <source type="memfd"/>
     <access mode="shared"/>
   </memoryBacking>
-  <!-- mac.sh: -smp 8,cores=2,sockets=1 (threads=4) -->
+  <!-- mac.sh: -smp 4,cores=2,sockets=1 (threads=2) -->
   <vcpu placement="static">8</vcpu>
   <os>
     <!-- mac.sh: -machine pc-q35-10.0 -->
@@ -27,12 +27,12 @@
     <acpi/>
     <apic/>
   </features>
-  <!-- The actual CPU model is overridden by -cpu in qemu:commandline below. libvirt only handles the topology. -->
+  <!-- 실제 CPU 모델은 아래 qemu:commandline 의 -cpu 가 덮어쓴다. libvirt 에는 토폴로지만 맡긴다. -->
   <cpu mode="custom" match="exact" check="none">
     <model fallback="forbid">qemu64</model>
     <topology sockets="1" dies="1" clusters="1" cores="2" threads="4"/>
   </cpu>
-  <!-- mac.sh passes no timer options, so the QEMU defaults are used as is. -->
+  <!-- mac.sh 는 타이머 옵션을 주지 않는다. QEMU 기본값을 그대로 쓴다. -->
   <clock offset="utc"/>
   <on_poweroff>destroy</on_poweroff>
   <on_reboot>restart</on_reboot>
@@ -91,8 +91,8 @@
       <target chassis="8" port="0xf"/>
       <address type="pci" domain="0x0000" bus="0x00" slot="0x02" function="0x7"/>
     </controller>
-    <!-- mac.sh: -device qemu-xhci,id=xhci (instead of ehci/uhci) -->
-    <!-- Placed directly on the root bus (pcie.0) for the same reason as the video device. Behind a root port, the keyboard and mouse do not work in macOS (confirmed 2026-11-26). -->
+    <!-- mac.sh: -device qemu-xhci,id=xhci (ehci/uhci 대신) -->
+    <!-- 비디오와 같은 이유로 루트 버스(pcie.0)에 직접 둔다. root-port 뒤에 두면 macOS 에서 키보드·마우스가 동작하지 않는다(2026-11-26 확인). -->
     <controller type="usb" index="0" model="qemu-xhci">
       <address type="pci" domain="0x0000" bus="0x00" slot="0x03" function="0x0"/>
     </controller>
@@ -101,29 +101,26 @@
       <driver type="virtiofs"/>
       <source dir="/home/&lt;user&gt;/Temp"/>
       <target dir="Temp"/>
-      <!-- When a filesystem is added in libvirt it is attached at bus="0x01", slot="0x00",
-           but macOS only recognizes it at bus="0x00" slot="0x05" -->
+      <!-- libvirt에서 filesystem을 추가하면 bus="0x01", slot="0x00"로 붙는데,
+           macOS에서는 bus="0x00" slot="0x05" 로 해야 인식됨 -->
       <address type="pci" domain="0x0000" bus="0x00" slot="0x05" function="0x0"/>
     </filesystem>
-    <!-- To attach several filesystems, add each one with the <address> slot value increased by 1. -->
-    <!-- mac.sh: -netdev user,hostfwd=tcp::2222-:22 + virtio-net-pci, same MAC.
-         In libvirt, port forwarding on a user network works only with the passt backend. -->
-    <interface type="user">
-      <mac address="52:54:00:00:00:01"/> 
-      <backend type="passt"/>
-      <portForward proto="tcp">
-        <range start="2222" to="22"/>
-      </portForward>
+    <!-- 여러개의 filesystem을 연결할 경우 <address>의 slot 값을 1식 증가시키면서 추가하여야 함. -->
+    <!-- mac.sh: -netdev user,hostfwd=tcp::2222-:22 + virtio-net-pci, 같은 MAC.
+         libvirt 에서 user 네트워크의 포트 포워딩은 passt 백엔드로만 된다. -->
+    <interface type="network">
+      <mac address="52:54:00:00:00:01"/> <!-- 예시 값. 바꾸거나 이 줄을 지우면 libvirt가 새로 만듭니다 -->
+      <source network="default"/>
       <model type="virtio"/>
-      <!-- Placed directly on the root bus (pcie.0), as in mac.sh. Behind a root port, virtio-net becomes
-           modern-only and Ethernet does not connect in macOS (2026-11-26). -->
+      <!-- mac.sh 처럼 루트 버스(pcie.0)에 직접 둔다. root-port 뒤에 두면 virtio-net 이 modern 전용으로 바뀌어
+           macOS 에서 Ethernet 이 연결되지 않는다(2026-11-26). -->
       <address type="pci" domain="0x0000" bus="0x00" slot="0x04" function="0x0"/>
     </interface>
     <!-- mac.sh: -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 -->
     <input type="tablet" bus="usb"/>
     <input type="keyboard" bus="usb"/>
     <!-- mac.sh: -device virtio-vga-gl -display gtk,gl=on.
-         In libvirt this maps to SPICE GL (local only, listen none). View it with virt-manager/virt-viewer. -->
+         libvirt 에서는 SPICE GL(로컬 전용, listen none)로 대응한다. virt-manager/virt-viewer 로 본다. -->
     <graphics type="spice">
       <listen type="none"/>
       <gl enable="yes" rendernode="/dev/dri/renderD128"/>
@@ -138,30 +135,38 @@
       <model type="virtio" heads="1" primary="yes">
         <acceleration accel3d="yes"/>
       </model>
-      <!-- Placed directly on the root bus (pcie.0), as in mac.sh. Behind a pcie-root-port, the screen changes to
-           "Display output is not active." after the boot loader (confirmed 2026-11-26). -->
+      <!-- mac.sh 처럼 루트 버스(pcie.0)에 직접 둔다. pcie-root-port 뒤에 두면 부트로더 이후 화면이
+           "Display output is not active." 로 바뀐다(2026-11-26 확인). -->
       <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x0"/>
     </video>
     <memballoon model="none"/>
   </devices>
+  <!-- virtio-vga-gl property start -->
+  <!-- also need to set 'seccomp_sandbox = 0' in /etc/libvirt/qemu.conf, and restart libvirtd systemd service
+       sudo systemctl restart libvirtd   # if module y=type daemon - virtqemud -->
+  <seclabel type="none" model="apparmor"/>
+  <!-- virtio-vga-gl property end -->
   <qemu:commandline>
     <!-- isa-applesmc를 뺐다. VirtualSMC와 함께 쓰면 종료·재시작이 가끔 멈춘다(MA-146). 원래 줄은 mac-venus.sh.pre-wi30002에 있다. -->
     <!--qemu:arg value="-device"/>
     <qemu:arg value="isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"/-->
     <qemu:arg value="-smbios"/>
     <qemu:arg value="type=2"/>
-    <!-- The -cpu string from mac.sh as is (including MY_OPTIONS) -->
+    <!-- mac.sh 의 -cpu 문자열 그대로 (MY_OPTIONS 포함) -->
     <qemu:arg value="-cpu"/>
     <qemu:arg value="Skylake-Client-v4,-hle,-pcid,-rtm,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"/>
-    <!-- virtio-vga-gl arguments begin -->
-    <qemu:arg value='-set'/>
-    <qemu:arg value='device.video0.blob=on'/>
-    <qemu:arg value='-set'/>
-    <qemu:arg value='device.video0.hostmem=4G'/>
-    <qemu:arg value='-set'/>
-    <qemu:arg value='device.video0.venus=on'/>
-    <!-- virtio-vga-gl arguments end -->
     <qemu:arg value="-gdb"/>
     <qemu:arg value="tcp:127.0.0.1:1234"/>
   </qemu:commandline>
+  <qemu:override>
+    <!-- virtio-vga-gl arguments begin -->
+    <qemu:device alias="video0">
+      <qemu:frontend>
+        <qemu:property name="blob" type="bool" value="true"/>
+        <qemu:property name="hostmem" type="unsigned" value="536870912"/>
+        <qemu:property name="venus" type="bool" value="true"/>
+      </qemu:frontend>
+    </qemu:device>
+    <!-- virtio-vga-gl arguments end -->
+  </qemu:override>
 </domain>

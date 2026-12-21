@@ -44,7 +44,7 @@ macOS 게스트의 프로그램이 Metal API로 호스트 GPU를 쓰게 합니�
 
 설치 절차의 세부는 [INSTALL.md](INSTALL.md) §10에 있습니다. 순서만 적습니다.
 
-1. **시험용 VM을 준비합니다.** 원본 디스크를 바탕으로 한 qcow2 overlay를 씁니다. 번들은 거의 모든 GUI 프로세스에 로드되므로(METAL-ANALYSIS MA-16) 결함이 시스템 전체로 퍼질 수 있습니다.
+1. **시험용 VM을 준비합니다.** 원본 디스크를 바탕으로 한 qcow2 overlay를 씁니다. 번들은 거의 모든 GUI 프로세스에 로드되므로(METAL-ANALYSIS MA-16) 결함이 시스템 전체로 퍼질 수 있습니다. 호스트 QEMU의 `virtio-vga-gl`에 `venus=on,blob=on,hostmem=`이 있어야 합니다. libvirt로 실행하면 [NEW-VM-INSTALL.md](NEW-VM-INSTALL.md) §1.2의 호스트·XML 설정을 합니다.
 2. **SIP를 0x203으로 바꿉니다**(OpenCore `csr-active-config` `03020000`). Metal은 `/Library/GPUBundles`와 `/System/Library/Extensions`에서만 번들을 찾고, `/Library/GPUBundles`는 SIP의 파일 시스템 보호가 막습니다(MA-10). AMFI는 끄지 않습니다.
 3. **boot-args에 `vvideo_3d=1 vvideo_metal=1`을 넣습니다**([INSTALL.md](INSTALL.md) §5.1). 둘 다 있어야 커널이 Metal 서비스를 공개합니다.
 4. **같은 버전의 kext와 번들을 설치합니다.** 번들은 `scripts/build-bundle.sh release`로 만들고 `sudo scripts/metal-bundle.sh install`로 설치합니다. 빌드에는 Mesa Venus([VULKAN.md](VULKAN.md) §3)와 LLVM(`converter/llvm/build-llvm.sh`)이 먼저 있어야 합니다.

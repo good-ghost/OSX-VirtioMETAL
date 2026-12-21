@@ -36,7 +36,7 @@ OSX-KVM(QEMU/KVM)에서 실행되는 macOS 게스트에 **QEMU `virtio-vga-gl`(V
 
 - macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342`, 26.7.4 `25G429`(x86_64, 빌드별 차이는 [INSTALL](docs/INSTALL.md#지원-macos-빌드)), OpenCore, SIP `csr-active-config` 0x201(Metal 번들을 설치하는 시험용 VM은 0x203)
 - QEMU 10.0.13, virglrenderer 1.1.0, `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, GTK 디스플레이(`gl=on`)
-- 호스트 VM 구성 예시: [docs/OSX-KVM/](docs/OSX-KVM/)
+- 호스트 VM 구성 예시: [docs/OSX-KVM/](docs/OSX-KVM/). libvirt(virt-manager)로 3D·Metal을 쓰려면 호스트 `/etc/libvirt/qemu.conf`에 `seccomp_sandbox = 0`을 넣고 데몬을 다시 시작한 뒤, XML에 `<seclabel type='none' model='apparmor'/>`, 공유 메모리(`memfd`), SPICE GL과 `virtio` 3D 비디오, `<qemu:override>`의 `blob`·`venus`·`hostmem` 속성을 둡니다([NEW-VM-INSTALL](docs/NEW-VM-INSTALL.md) §1.2)
 
 ## 빌드
 

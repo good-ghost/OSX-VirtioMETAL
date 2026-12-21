@@ -36,7 +36,7 @@ The structure has three parts. The kernel (kext) publishes an `IOAccelerator` se
 
 - macOS 13.7.8 `22H730`, 14.8.9 `23J631`, 15.8.3 `24H241`, 15.8.4 `24H326`, 26.7.3 `25G342` and 26.7.4 `25G429` (x86_64, per-build differences in [INSTALL](docs/INSTALL.en.md#supported-macos-builds)), OpenCore, SIP `csr-active-config` 0x201 (0x203 on test VMs where the Metal bundle is installed)
 - QEMU 10.0.13, virglrenderer 1.1.0, `-device virtio-vga-gl,venus=on,blob=on,hostmem=256M`, GTK display (`gl=on`)
-- Example host VM configuration: [docs/OSX-KVM/](docs/OSX-KVM/)
+- Example host VM configuration: [docs/OSX-KVM/](docs/OSX-KVM/). To use 3D and Metal under libvirt (virt-manager), add `seccomp_sandbox = 0` to the host `/etc/libvirt/qemu.conf` and restart the daemon, then put `<seclabel type='none' model='apparmor'/>`, shared memory (`memfd`), SPICE GL with a `virtio` 3D video device, and the `blob`, `venus` and `hostmem` properties in `<qemu:override>` in the XML ([NEW-VM-INSTALL](docs/NEW-VM-INSTALL.en.md) §1.2)
 
 ## Build
 
